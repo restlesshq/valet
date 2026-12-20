@@ -247,6 +247,21 @@ describe("claiming an anonymous registration", () => {
     await refused(await poll(t, registration.claim_token), 400, "authorization_pending");
   });
 
+  it("asks the agent to send again when its request lost a race over the registration", async () => {
+    const { t, registration } = await start();
+    const save = t.storage.registrations.save;
+    t.storage.registrations.save = async () => {
+      throw new StaleWrite();
+    };
+    const response = await t.postJson("/agent/identity/claim", { claim_token: registration.claim_token, email: ALICE.email });
+    // A 503, which auth.md agents retry, and nothing for the owner to chase.
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("1");
+    expect(t.errors).toEqual([]);
+    t.storage.registrations.save = save;
+    expect((await t.postJson("/agent/identity/claim", { claim_token: registration.claim_token, email: ALICE.email })).status).toBe(200);
+  });
+
   it("cannot be claimed twice", async () => {
     const { t, registration, block } = await start();
     await t.approve(block, ALICE);

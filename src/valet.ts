@@ -4,6 +4,7 @@ import { createContext, type Context, type ValetConfig } from "./config.js";
 import { json } from "./http.js";
 import { forward } from "./forward/forwarder.js";
 import { metadata, resourceMetadata } from "./metadata.js";
+import { StaleWrite } from "./storage.js";
 import { forwardedOpenApi, poppyDocument } from "./poppy/document.js";
 import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
 import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
@@ -86,6 +87,10 @@ export function createValet(config: ValetConfig): Valet {
       try {
         return await handler(ctx, request);
       } catch (error) {
+        // Two requests changed one record at once and this one lost. It is safe to send again.
+        if (error instanceof StaleWrite) {
+          return json(503, { error: "temporarily_unavailable", error_description: "Try again." }, { "retry-after": "1" });
+        }
         // What went wrong goes to the owner's log, never to the caller.
         ctx.onError(error);
         return json(500, { error: "server_error" });
