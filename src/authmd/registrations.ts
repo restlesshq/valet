@@ -24,8 +24,11 @@ export function endpoints(ctx: Pick<Context, "issuer">) {
 /** Lower-cased and trimmed, or null when it does not look like an email. */
 export function normalizeEmail(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const email = value.trim().toLowerCase();
+  // Only A to Z is folded. Folding all of Unicode would make two different mailboxes compare
+  // equal: the Kelvin sign, for one, lower-cases to a plain "k".
+  const email = value.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  if (/[\x00-\x1f\x7f]/.test(email)) return null;
   return email;
 }
 
@@ -39,6 +42,7 @@ export function newRegistration(ctx: Context, kind: RegistrationKind, scopes: st
   const now = ctx.now();
   return {
     id: randomToken("reg", 16),
+    issuer: ctx.issuer,
     version: 0,
     kind,
     createdAt: now,
@@ -92,7 +96,8 @@ export async function mintIdentityAssertion(ctx: Context, registration: Registra
   const exp = now + ctx.lifetimes.identityAssertionSeconds;
   const claims: Record<string, unknown> = {
     iss: ctx.issuer,
-    aud: ctx.issuer,
+    // Addressed to the token endpoint, so a verifier that only checks `aud` never takes it for a pass.
+    aud: endpoints(ctx).token,
     sub: registration.id,
     jti: base64url(randomBytes(16)),
     iat: now,

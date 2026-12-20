@@ -9,11 +9,14 @@ import { ISSUER, JWT_BEARER, makeSigner, setup } from "../testing/harness.js";
 import type { Valet } from "../valet.js";
 
 /** A Valet stand-in that reports what it was handed. */
-function echo(respond?: (request: Request) => Response): Valet & { seen: Request[] } {
+function echo(respond?: (request: Request) => Response): Valet & { seen: Request[]; addresses: (string | undefined)[] } {
   const seen: Request[] = [];
+  const addresses: (string | undefined)[] = [];
   return {
     seen,
+    addresses,
     async handle(request) {
+      addresses.push(adapterClientIp(request));
       seen.push(request.clone());
       return respond ? respond(request) : Response.json({ ok: true });
     },
@@ -75,8 +78,8 @@ describe("nodeListener", () => {
   it("takes the caller's address from the socket, not from a header the caller sent", async () => {
     const valet = echo();
     const base = await listen(valet);
-    await fetch(`${base}/x`, { headers: { "x-valet-client-ip": "203.0.113.9" } });
-    expect(adapterClientIp(valet.seen[0]!)).toBe("127.0.0.1");
+    await fetch(`${base}/x`, { headers: { "x-valet-client-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.9" } });
+    expect(valet.addresses).toEqual(["127.0.0.1"]);
   });
 
   it("sends the status, headers, each cookie and a streamed body back", async () => {
@@ -130,10 +133,10 @@ describe("lambdaHandler", () => {
 
   it("puts cookies back in a header and takes the address from the gateway", async () => {
     const valet = echo();
-    const sent = event({ cookies: ["a=1", "b=2"], headers: { "X-Valet-Client-Ip": "203.0.113.9" } });
+    const sent = event({ cookies: ["a=1", "b=2"], headers: { "X-Valet-Client-Ip": "203.0.113.9", "X-Forwarded-For": "203.0.113.9" } });
     await lambdaHandler(valet, { origin: ISSUER })(sent);
     expect(valet.seen[0]!.headers.get("cookie")).toBe("a=1; b=2");
-    expect(adapterClientIp(valet.seen[0]!)).toBe("198.51.100.7");
+    expect(valet.addresses).toEqual(["198.51.100.7"]);
   });
 
   it("decodes a base64 body, and passes a plain one through", async () => {

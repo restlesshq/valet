@@ -76,6 +76,7 @@ async function issue(
   const refreshToken = base64url(randomBytes(32)) + (carried ? `.${carried}` : "");
   await ctx.storage.grants.createRefreshToken({
     tokenHash: await sha256Hex(refreshToken),
+    issuer: ctx.issuer,
     clientId: grant.clientId,
     person: grant.person,
     scopes: grant.scopes,

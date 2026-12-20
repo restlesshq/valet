@@ -55,6 +55,8 @@ export const ALGORITHMS = [
   "EdDSA", "Ed25519",
 ];
 
+const MAX_IDENTIFIER_LENGTH = 512;
+
 export interface Peeked {
   header: ProtectedHeaderParameters;
   claims: JWTPayload;
@@ -166,6 +168,8 @@ export async function verifyWithKeys(
   const { sub, jti, exp, iat, aud } = claims;
   if (typeof sub !== "string" || !sub || typeof jti !== "string" || !jti) throw new AssertionError("missing_claim");
   if (typeof exp !== "number" || typeof iat !== "number") throw new AssertionError("missing_claim");
+  // These end up in storage keys, tokens and logs, so they are kept to a sane size.
+  if (sub.length > MAX_IDENTIFIER_LENGTH || jti.length > MAX_IDENTIFIER_LENGTH) throw new AssertionError("invalid_claim");
   if (rules.singleAudience && typeof aud !== "string") throw new AssertionError("wrong_audience");
 
   const now = ctx.nowSeconds();

@@ -59,7 +59,7 @@ describe("memoryStorage", () => {
 
   it("hands out copies, so a caller cannot change what is stored", async () => {
     const storage = memoryStorage();
-    await storage.registrations.create({ id: "reg_1", version: 0, kind: "anonymous", createdAt: new Date(), epoch: 0, scopes: ["a"] });
+    await storage.registrations.create({ id: "reg_1", issuer: "https://valet.example", version: 0, kind: "anonymous", createdAt: new Date(), epoch: 0, scopes: ["a"] });
     const copy = await storage.registrations.find("reg_1");
     copy!.scopes.push("b");
     expect((await storage.registrations.find("reg_1"))!.scopes).toEqual(["a"]);

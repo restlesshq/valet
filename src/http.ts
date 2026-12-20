@@ -5,7 +5,7 @@ const NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
 export function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json", ...NO_STORE, ...headers },
+    headers: { "content-type": "application/json", "x-content-type-options": "nosniff", ...NO_STORE, ...headers },
   });
 }
 

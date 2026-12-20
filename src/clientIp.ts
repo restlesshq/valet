@@ -1,7 +1,13 @@
-/** The header an adapter puts the caller's address in, after removing any the caller sent. */
-export const CLIENT_IP_HEADER = "x-valet-client-ip";
+// The address an adapter saw the request come from. Kept beside the request, not in a header,
+// so nothing a caller sends can be mistaken for it.
+const addresses = new WeakMap<Request, string>();
 
-/** For `clientIp` in the config, when Valet runs behind one of the built-in adapters. */
+/** For an adapter: record where this request came from. */
+export function setClientIp(request: Request, address: string): void {
+  addresses.set(request, address);
+}
+
+/** The caller's address, when the request came through one of the built-in adapters. */
 export function adapterClientIp(request: Request): string | undefined {
-  return request.headers.get(CLIENT_IP_HEADER) ?? undefined;
+  return addresses.get(request);
 }

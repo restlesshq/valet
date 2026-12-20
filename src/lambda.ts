@@ -1,4 +1,4 @@
-import { CLIENT_IP_HEADER } from "./clientIp.js";
+import { setClientIp } from "./clientIp.js";
 import type { Valet } from "./valet.js";
 
 export { adapterClientIp } from "./clientIp.js";
@@ -34,17 +34,19 @@ export function lambdaHandler(valet: Valet, options: LambdaHandlerOptions) {
   return async (event: LambdaHttpEvent): Promise<LambdaHttpResult> => {
     const headers = new Headers();
     for (const [name, value] of Object.entries(event.headers ?? {})) {
-      if (value !== undefined && name.toLowerCase() !== CLIENT_IP_HEADER) headers.set(name, value);
+      if (value !== undefined) headers.set(name, value);
     }
     // Payload 2.0 moves cookies out of the headers.
     if (event.cookies?.length) headers.set("cookie", event.cookies.join("; "));
     const { method, sourceIp } = event.requestContext.http;
-    if (sourceIp) headers.set(CLIENT_IP_HEADER, sourceIp);
 
     const hasBody = method !== "GET" && method !== "HEAD" && event.body != null;
     const body = !hasBody ? undefined : event.isBase64Encoded ? Buffer.from(event.body!, "base64") : event.body!;
     const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
-    const response = await valet.handle(new Request(`${origin}${event.rawPath}${query}`, { method, headers, body }));
+    const request = new Request(`${origin}${event.rawPath}${query}`, { method, headers, body });
+    // The gateway reports the address. It is not read from any header.
+    if (sourceIp) setClientIp(request, sourceIp);
+    const response = await valet.handle(request);
 
     const result: LambdaHttpResult = { statusCode: response.status, headers: {}, cookies: [], body: "", isBase64Encoded: true };
     response.headers.forEach((value, name) => {

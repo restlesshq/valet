@@ -228,6 +228,7 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
   const code = base64url(randomBytes(32)) + (carried ? `.${carried.sealed}` : "");
   await ctx.storage.grants.createCode({
     codeHash: await sha256Hex(code),
+    issuer: ctx.issuer,
     clientId: checked.agent.clientId,
     person: { id: person.id, ...(person.email ? { email: person.email } : {}) },
     scopes,

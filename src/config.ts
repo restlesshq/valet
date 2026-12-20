@@ -1,9 +1,11 @@
+import { adapterClientIp } from "./clientIp.js";
 import type { Identity } from "./identity.js";
 import type { KeyCache } from "./jwt/issuerKeys.js";
-import { createKeyCache } from "./jwt/issuerKeys.js";
+import { createKeyCache, guardedKeyFetch } from "./jwt/issuerKeys.js";
 import type { Keys } from "./keys.js";
 import type { FetchAgentJson } from "./poppy/agentIdentity.js";
 import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
+import { scopedStorage } from "./scopedStorage.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import type { Principal } from "./token/accessToken.js";
 import { isIssuerIdentifier, isLoopbackHost } from "./trust.js";
@@ -113,11 +115,12 @@ export interface ValetConfig {
   upstreamFetch?: typeof fetch;
   lifetimes?: Partial<Lifetimes>;
   limits?: Partial<Limits>;
-  /** The caller's address, for per-address limits. Read it from a header you trust. */
+  /** The caller's address, for per-address limits. Defaults to what the built-in adapters report.
+   *  Behind a proxy, read the header that proxy sets, and no other. */
   clientIp?: (request: Request) => string | undefined;
   onEvent?: (event: ValetEvent) => void;
   onError?: (error: unknown) => void;
-  /** Used to fetch the keys of trusted issuers. */
+  /** Fetches the keys of trusted issuers. The default refuses private addresses and plain http. */
   fetch?: typeof fetch;
   /** Fetches a Personal Agent's metadata and keys. The default refuses private addresses. */
   agentFetch?: FetchAgentJson;
@@ -241,7 +244,7 @@ export function createContext(config: ValetConfig): Context {
     basePath: new URL(config.issuer).pathname.replace(/\/$/, ""),
     scopes: config.scopes,
     scopeNames,
-    storage: config.storage,
+    storage: scopedStorage(config.storage, config.issuer),
     keys: config.keys,
     identity: config.identity ?? null,
     keySignIn,
@@ -253,7 +256,7 @@ export function createContext(config: ValetConfig): Context {
     upstreamFetch: config.upstreamFetch ?? ((input, init) => fetch(input, init)),
     lifetimes: { ...DEFAULT_LIFETIMES, ...config.lifetimes },
     limits: { ...DEFAULT_LIMITS, ...config.limits },
-    clientIp: config.clientIp ?? (() => undefined),
+    clientIp: config.clientIp ?? adapterClientIp,
     // A listener that throws must not turn an issued token into a 500.
     emit(event) {
       try {
@@ -263,7 +266,7 @@ export function createContext(config: ValetConfig): Context {
       }
     },
     onError,
-    keyCache: config.keyCache ?? createKeyCache(config.fetch),
+    keyCache: config.keyCache ?? createKeyCache(config.fetch ?? guardedKeyFetch(local)),
     agentFetch: config.agentFetch ?? createAgentFetcher({ allowLoopback: local }),
     local,
     now,

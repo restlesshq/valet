@@ -19,7 +19,7 @@ export async function identityAssertionGrant(ctx: Context, form: URLSearchParams
   try {
     claims = await verifyWithKeys(ctx, form.get("assertion")!, createLocalJWKSet(await ctx.keys.jwks()), {
       issuer: ctx.issuer,
-      audiences: [ctx.issuer],
+      audiences: [endpoints(ctx).token],
       singleAudience: true,
       types: [ID_JAG_TYPE],
       maxSeconds: ctx.lifetimes.identityAssertionSeconds,

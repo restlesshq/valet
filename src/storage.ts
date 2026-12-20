@@ -60,6 +60,8 @@ export class StaleWrite extends Error {
 /** An auth.md registration: one agent, and the person it acts for once claimed. */
 export interface Registration {
   id: string;
+  /** The Valet issuer this belongs to. It is never honored at another. */
+  issuer: string;
   /** Raised by storage on every save. A save of a copy with an older number is refused. */
   version: number;
   kind: RegistrationKind;
@@ -83,6 +85,8 @@ export interface Registration {
 
 /** What a person approved for one agent when it signed in (Poppy). */
 export interface Grant {
+  /** The Valet issuer that made this grant. It is never honored at another. */
+  issuer: string;
   /** The agent's `client_id`: the URL of its metadata. */
   clientId: string;
   person: { id: string; email?: string };
@@ -117,6 +121,8 @@ export interface GrantStore {
 
 /** A person's API key for the API, encrypted before it gets here. */
 export interface StoredCredential {
+  /** The Valet issuer this key was stored under. */
+  issuer: string;
   /** The person's ID from the identity plug-in. */
   owner: string;
   sealed: string;

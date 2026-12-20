@@ -1,7 +1,6 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { KMSClient } from "@aws-sdk/client-kms";
 
-import { adapterClientIp } from "../clientIp.js";
 import type { OpenApiDocument, Scope, Upstream, ValetConfig } from "../config.js";
 import { lambdaHandler, type LambdaHttpEvent, type LambdaHttpResult } from "../lambda.js";
 import type { Platform, Provider } from "../storage.js";
@@ -71,7 +70,6 @@ export function awsHandler(config: AwsDeployConfig, options: AwsHandlerOptions) 
         ...(config.openapi ? { openapi: config.openapi } : {}),
         storage,
         keys,
-        clientIp: adapterClientIp,
         // Lambda sends what is logged to CloudWatch. Nothing here ever holds a key or a token.
         onError: (error) => console.error(error),
         onEvent: (happened) => console.log(JSON.stringify(happened)),

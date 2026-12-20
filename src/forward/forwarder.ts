@@ -16,7 +16,7 @@ const REJECTED = "The API did not accept the connected credential. The person mu
 // Never sent on: they belong to one hop, or they are ours and not the API's.
 const DROPPED_REQUEST_HEADERS = new Set([
   "authorization", "cookie", "host", "content-length", "accept-encoding", "expect",
-  "poppy-session", "poppy-version", "forwarded", "proxy-authorization", "x-valet-client-ip",
+  "poppy-session", "poppy-version", "forwarded", "proxy-authorization",
   "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
   // The scope check goes by the real method. These would let a GET ask the API for a DELETE.
   "x-http-method-override", "x-http-method", "x-method-override",

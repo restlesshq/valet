@@ -6,9 +6,11 @@ import { StaleWrite, type Registration, type Storage } from "../storage.js";
 export function storageContract(name: string, make: () => Promise<{ storage: Storage; advance(seconds: number): void }>) {
   const later = (seconds: number) => new Date(Date.parse("2026-12-19T12:00:00Z") + seconds * 1000);
   const unique = () => crypto.randomUUID();
+  const ISSUER = "https://valet.example";
 
   const registration = (over: Partial<Registration> = {}): Registration => ({
     id: `reg_${unique()}`,
+    issuer: ISSUER,
     version: 0,
     kind: "service_auth",
     createdAt: later(0),
@@ -44,6 +46,7 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       const codeHash = unique();
       const code = {
         codeHash,
+        issuer: ISSUER,
         clientId: "https://agent.example/agent.json",
         person: { id: "p1", email: "alice@example.com" },
         scopes: ["api.read"],
@@ -60,7 +63,7 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
 
     it("keeps a refresh token until it is taken, dates and optional fields intact", async () => {
       const { storage } = await make();
-      const token = { tokenHash: unique(), clientId: "c", person: { id: "p1" }, scopes: ["a", "b"], resource: "https://r/", expiresAt: later(3600) };
+      const token = { tokenHash: unique(), issuer: ISSUER, clientId: "c", person: { id: "p1" }, scopes: ["a", "b"], resource: "https://r/", expiresAt: later(3600) };
       await storage.grants.createRefreshToken(token);
       const found = await storage.grants.findRefreshToken(token.tokenHash);
       expect(found).toEqual(token);
@@ -169,9 +172,9 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
     it("keeps one stored credential per owner, until it is deleted", async () => {
       const { storage } = await make();
       const owner = `user ${unique()}`;
-      await storage.credentials.save({ owner, sealed: "s1", hint: "1234", updatedAt: later(0) });
-      await storage.credentials.save({ owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
-      expect(await storage.credentials.find(owner)).toEqual({ owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
+      await storage.credentials.save({ issuer: ISSUER, owner, sealed: "s1", hint: "1234", updatedAt: later(0) });
+      await storage.credentials.save({ issuer: ISSUER, owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
+      expect(await storage.credentials.find(owner)).toEqual({ issuer: ISSUER, owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
       await storage.credentials.delete(owner);
       expect(await storage.credentials.find(owner)).toBeNull();
     });

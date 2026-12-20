@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 
-import { CLIENT_IP_HEADER } from "./clientIp.js";
+import { setClientIp } from "./clientIp.js";
 import type { Valet } from "./valet.js";
 
 export { adapterClientIp } from "./clientIp.js";
@@ -21,11 +21,9 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions) {
     try {
       const headers = new Headers();
       for (const [name, value] of Object.entries(req.headers)) {
-        if (value === undefined || name === CLIENT_IP_HEADER) continue;
+        if (value === undefined) continue;
         headers.set(name, Array.isArray(value) ? value.join(", ") : value);
       }
-      // The address comes from the socket. Behind a proxy, set `clientIp` to read the proxy's header.
-      if (req.socket.remoteAddress) headers.set(CLIENT_IP_HEADER, req.socket.remoteAddress);
 
       const hasBody = req.method !== "GET" && req.method !== "HEAD";
       // Express cuts the mount path off `url` and keeps the whole path in `originalUrl`.
@@ -35,6 +33,9 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions) {
         headers,
         ...(hasBody ? { body: Readable.toWeb(req) as ReadableStream, duplex: "half" } : {}),
       } as RequestInit);
+
+      // The address comes from the socket. Behind a proxy, set `clientIp` to read the proxy's header.
+      if (req.socket.remoteAddress) setClientIp(request, req.socket.remoteAddress);
 
       const response = await valet.handle(request);
       res.statusCode = response.status;
