@@ -1,0 +1,73 @@
+{
+  "name": "@restlessai/valet",
+  "version": "0.0.0",
+  "description": "An open-source proxy that lets AI agents sign in to your API.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/restlesshq/valet.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./lambda": {
+      "types": "./dist/lambda.d.ts",
+      "default": "./dist/lambda.js"
+    },
+    "./aws": {
+      "types": "./dist/aws/index.d.ts",
+      "default": "./dist/aws/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build:aws": "esbuild deploy/aws/handler.ts --bundle --platform=node --target=node22 --format=esm --outfile=deploy/aws/dist/index.mjs \"--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\""
+  },
+  "dependencies": {
+    "guarded-fetch": "^0.3.0",
+    "jose": "^6.3.1"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1194.0",
+    "@aws-sdk/client-kms": "^3.1194.0",
+    "@aws-sdk/lib-dynamodb": "^3.1194.0",
+    "@types/node": "^22.20.8",
+    "dynalite": "^4.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "@aws-sdk/client-dynamodb": "^3",
+    "@aws-sdk/client-kms": "^3",
+    "@aws-sdk/lib-dynamodb": "^3"
+  },
+  "peerDependenciesMeta": {
+    "@aws-sdk/client-dynamodb": {
+      "optional": true
+    },
+    "@aws-sdk/client-kms": {
+      "optional": true
+    },
+    "@aws-sdk/lib-dynamodb": {
+      "optional": true
+    }
+  }
+}

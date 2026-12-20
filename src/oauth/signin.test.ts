@@ -1,0 +1,424 @@
+import { beforeAll, describe, expect, it } from "vitest";
+
+import { sha256Base64url } from "../encoding.js";
+import { ALICE, ISSUER, RESOURCE, body, setup, testIdentity, type Harness } from "../testing/harness.js";
+import { makeTestAgent, serveAgents, type TestAgent } from "../testing/testAgent.js";
+
+const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const DAY = 24 * 3600;
+
+let agent: TestAgent;
+let other: TestAgent;
+let challenge: string;
+// The agents sign with the harness clock of whichever test is running.
+let clock: Harness["clock"];
+
+beforeAll(async () => {
+  agent = await makeTestAgent({ audience: ISSUER, now: () => clock.seconds() });
+  other = await makeTestAgent({ host: "other.example", audience: ISSUER, now: () => clock.seconds() });
+  challenge = await sha256Base64url(VERIFIER);
+});
+
+function start(options: Parameters<typeof setup>[0] = {}) {
+  const agentFetch = serveAgents(agent, other);
+  const t = setup({ identity: testIdentity, agentFetch, ...options });
+  clock = t.clock;
+  return { ...t, agentFetch };
+}
+type Started = ReturnType<typeof start>;
+
+const query = (over: Record<string, string> = {}) => ({
+  response_type: "code",
+  client_id: agent.clientId,
+  redirect_uri: agent.redirectUri,
+  state: "s1",
+  code_challenge: challenge,
+  code_challenge_method: "S256",
+  scope: "api.read api.write",
+  ...over,
+});
+
+const signedIn = { "x-test-person": JSON.stringify(ALICE) };
+
+const get = (t: Started, over?: Record<string, string>, headers: Record<string, string> = signedIn) =>
+  t.valet.handle(new Request(`${ISSUER}/oauth/authorize?${new URLSearchParams(query(over))}`, { headers }));
+
+function post(t: Started, fields: [string, string][], over?: Record<string, string>, headers: Record<string, string> = {}) {
+  const form = new URLSearchParams([...Object.entries(query(over)), ...fields]);
+  return t.valet.handle(
+    new Request(`${ISSUER}/oauth/authorize`, {
+      method: "POST",
+      headers: { origin: ISSUER, "sec-fetch-site": "same-origin", ...signedIn, ...headers },
+      body: form,
+    }),
+  );
+}
+
+const location = (response: Response) => new URL(response.headers.get("location") ?? "");
+
+/** Approve with the given scopes ticked, and return the code the agent is sent. */
+async function approve(t: Started, scopes: string[], over?: Record<string, string>) {
+  const response = await post(t, [["action", "allow"], ...scopes.map((name): [string, string] => ["grant_scope", name])], over);
+  return location(response).searchParams.get("code")!;
+}
+
+const exchange = async (t: Started, code: string, fields: Record<string, string> = {}, as: TestAgent | null = agent) =>
+  t.token({
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: agent.redirectUri,
+    code_verifier: VERIFIER,
+    ...(as ? await as.assertion() : {}),
+    ...fields,
+  });
+
+const refresh = async (t: Started, refreshToken: string, fields: Record<string, string> = {}, as: TestAgent = agent) =>
+  t.token({ grant_type: "refresh_token", refresh_token: refreshToken, ...(await as.assertion()), ...fields });
+
+async function refusal(response: Response, status: number, error: string) {
+  expect(response.status).toBe(status);
+  expect((await body(response)).error).toBe(error);
+}
+
+describe("the consent page", () => {
+  it("names the agent, the domain it was fetched from, and each scope it asked for", async () => {
+    const t = start();
+    const response = await get(t);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain("Example Agent wants to connect to your Example API account");
+    expect(html).toContain("<strong>agent.example</strong>");
+    expect(html.match(/name="grant_scope"/g)).toHaveLength(2);
+    // Viewing starts ticked. Making changes is a box the person has to tick.
+    expect(html).toContain('name="grant_scope" value="api.read" checked>');
+    expect(html).toContain('name="grant_scope" value="api.write">');
+    expect(html).toContain("alice@example.com");
+  });
+
+  it("offers only what the agent asked for", async () => {
+    const t = start();
+    const html = await (await get(t, { scope: "api.read" })).text();
+    expect(html.match(/name="grant_scope"/g)).toHaveLength(1);
+    expect(html).not.toContain("Change your projects");
+  });
+
+  it("does not limit where its form may end, since the agent may redirect on again", async () => {
+    // A browser holds every hop after the post to `form-action`, and the agent chooses those hops.
+    const t = start();
+    const policy = (await get(t)).headers.get("content-security-policy")!;
+    expect(policy).not.toContain("form-action");
+    expect(policy).toContain("frame-ancestors 'none'");
+    expect(policy).toContain("default-src 'none'");
+  });
+
+  it("lets Deny be pressed with nothing filled in", async () => {
+    const html = await (await get(start())).text();
+    expect(html).toContain('name="action" value="deny" formnovalidate>');
+  });
+
+  it("sends a signed-out person to sign in, and back to the same request", async () => {
+    const t = start();
+    const response = await get(t, undefined, {});
+    expect(response.status).toBe(303);
+    const returnTo = new URL(location(response).searchParams.get("return_to")!);
+    expect(returnTo.origin + returnTo.pathname).toBe(`${ISSUER}/oauth/authorize`);
+    expect(Object.fromEntries(returnTo.searchParams)).toEqual(query());
+  });
+
+  it.each([
+    ["no scope", { scope: "" }],
+    ["a scope we do not offer", { scope: "api.read orders:write" }],
+  ])("sends %s back as invalid_scope, with our issuer", async (_name, over) => {
+    const destination = location(await get(start(), over));
+    expect(destination.origin + destination.pathname).toBe(agent.redirectUri);
+    expect(destination.searchParams.get("error")).toBe("invalid_scope");
+    expect(destination.searchParams.get("state")).toBe("s1");
+    expect(destination.searchParams.get("iss")).toBe(ISSUER);
+  });
+
+  it("sends back a resource we do not serve, a missing challenge and another response type", async () => {
+    const t = start();
+    const error = async (over: Record<string, string>) => location(await get(t, over)).searchParams.get("error");
+    expect(await error({ resource: "https://other.example/api" })).toBe("invalid_target");
+    expect(await error({ code_challenge: "" })).toBe("invalid_request");
+    expect(await error({ code_challenge_method: "plain" })).toBe("invalid_request");
+    expect(await error({ response_type: "token" })).toBe("unsupported_response_type");
+  });
+
+  it("refuses a redirect address the agent does not list, without redirecting to it", async () => {
+    const response = await get(start(), { redirect_uri: "https://evil.example/callback" });
+    expect(response.status).toBe(400);
+    expect(response.headers.get("location")).toBeNull();
+  });
+
+  it("refuses a client that is not an agent's URL, or is a public client", async () => {
+    const t = start();
+    expect((await get(t, { client_id: "client_abc" })).status).toBe(400);
+    expect(t.agentFetch.calls).toEqual([]);
+
+    const publicAgent = { documents: { ...agent.documents, [agent.clientId]: { ...(agent.documents[agent.clientId] as object), token_endpoint_auth_method: "none" } } };
+    const open = start({ agentFetch: serveAgents(publicAgent) });
+    expect((await get(open)).status).toBe(400);
+  });
+
+  it("keeps what a failed fetch saw off the page, and gives it to the owner", async () => {
+    const t = start({
+      agentFetch: async () => {
+        throw new Error("connect ECONNREFUSED 10.0.0.5:443");
+      },
+    });
+    const response = await get(t);
+    expect(response.status).toBe(400);
+    expect(await response.text()).not.toContain("ECONNREFUSED");
+    expect(t.events).toContainEqual({ type: "agent.refused", where: "authorize", detail: "connect ECONNREFUSED 10.0.0.5:443" });
+  });
+
+  it("does not exist when nobody can sign in", async () => {
+    const t = start({ identity: undefined });
+    expect((await get(t)).status).toBe(404);
+    expect((await post(t, [["action", "allow"]])).status).toBe(404);
+  });
+
+  it("cuts off an address whose agents keep failing to check out, and never a working one", async () => {
+    const t = start({ clientIp: () => "203.0.113.9" });
+    for (let i = 0; i < 40; i++) expect((await get(t)).status).toBe(200);
+
+    for (let i = 0; i < 30; i++) {
+      expect((await get(t, { client_id: `https://junk-${i}.example/agent.json` })).status).toBe(400);
+    }
+    expect((await get(t)).status).toBe(429);
+    t.clock.advance(60);
+    expect((await get(t)).status).toBe(200);
+  });
+});
+
+describe("the person's decision", () => {
+  it("grants only the scopes left ticked, and sends back a code, the state and our issuer", async () => {
+    const t = start();
+    const response = await post(t, [["action", "allow"], ["grant_scope", "api.read"]]);
+    expect(response.status).toBe(303);
+    const destination = location(response);
+    expect(destination.origin + destination.pathname).toBe(agent.redirectUri);
+    expect(destination.searchParams.get("state")).toBe("s1");
+    expect(destination.searchParams.get("iss")).toBe(ISSUER);
+
+    const token = await body(await exchange(t, destination.searchParams.get("code")!));
+    expect(token.scope).toBe("api.read");
+    expect(t.events).toContainEqual({
+      type: "signin.approved",
+      clientId: agent.clientId,
+      personId: "user_alice",
+      scopes: ["api.read"],
+    });
+  });
+
+  it("never grants a scope the agent did not ask for, even if the form ticks it", async () => {
+    const t = start();
+    const code = await approve(t, ["api.read", "api.write"], { scope: "api.read" });
+    expect((await body(await exchange(t, code))).scope).toBe("api.read");
+  });
+
+  it.each([
+    ["Deny", [["action", "deny"], ["grant_scope", "api.read"]]],
+    ["Allow with nothing ticked", [["action", "allow"]]],
+  ] as [string, [string, string][]][])("treats %s as a decline, with our issuer", async (_name, fields) => {
+    const destination = location(await post(start(), fields));
+    expect(destination.searchParams.get("error")).toBe("access_denied");
+    expect(destination.searchParams.get("code")).toBeNull();
+    expect(destination.searchParams.get("iss")).toBe(ISSUER);
+  });
+
+  it("refuses a decision posted from another site", async () => {
+    const t = start();
+    const allow: [string, string][] = [["action", "allow"], ["grant_scope", "api.read"]];
+    expect((await post(t, allow, undefined, { origin: "https://evil.example" })).status).toBe(403);
+    expect((await post(t, allow, undefined, { "sec-fetch-site": "same-site" })).status).toBe(403);
+    expect((await post(t, allow, undefined, { origin: "null" })).status).toBe(403);
+  });
+
+  it("asks a person whose session ended to sign in again, and grants nothing", async () => {
+    const t = start();
+    const response = await post(t, [["action", "allow"], ["grant_scope", "api.read"]], undefined, { "x-test-person": "" });
+    expect(response.status).toBe(401);
+    expect(response.headers.get("location")).toBeNull();
+  });
+});
+
+describe("the code exchange", () => {
+  it("gives a short-lived token that names the agent and the person, and a refresh token", async () => {
+    const t = start();
+    const response = await exchange(t, await approve(t, ["api.read", "api.write"]));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const token = await body(response);
+    expect(token).toMatchObject({ token_type: "Bearer", expires_in: 300, scope: "api.read api.write" });
+    expect(token.refresh_token).toEqual(expect.any(String));
+    expect(await t.valet.verifyAccessToken(token.access_token)).toMatchObject({
+      iss: ISSUER,
+      aud: RESOURCE,
+      sub: "person:user_alice",
+      client_id: agent.clientId,
+      valet: { standard: "poppy", client: agent.clientId, person: "user_alice" },
+    });
+  });
+
+  it("issues the token for the resource the request names", async () => {
+    const t = start();
+    const token = await body(await exchange(t, await approve(t, ["api.read"]), { resource: ISSUER }));
+    expect((await t.valet.verifyAccessToken(token.access_token))?.aud).toBe(ISSUER);
+  });
+
+  it("needs the agent's own assertion, though its client_id is public", async () => {
+    const t = start();
+    const code = await approve(t, ["api.read"]);
+    await refusal(await exchange(t, code, { client_id: agent.clientId }, null), 401, "invalid_client");
+    await refusal(await exchange(t, code, {}, other), 400, "invalid_grant");
+  });
+
+  it("answers a failed assertion with 401 invalid_client, and tells the owner why", async () => {
+    const t = start();
+    const code = await approve(t, ["api.read"]);
+    const junk = { client_assertion_type: "x", client_assertion: "junk" };
+    await refusal(await exchange(t, code, junk, null), 401, "invalid_client");
+    await refusal(await exchange(t, code, { client_id: other.clientId }), 401, "invalid_client");
+    const forged = await other.assertion({ iss: agent.clientId, sub: agent.clientId });
+    await refusal(await exchange(t, code, forged, null), 401, "invalid_client");
+    expect(t.events.filter((event) => event.type === "agent.refused")).toHaveLength(2);
+    // None of that spent the code.
+    expect((await exchange(t, code)).status).toBe(200);
+  });
+
+  it("cuts off an address that keeps sending assertions that fail, and never a working agent", async () => {
+    const t = start({ clientIp: () => "203.0.113.9" });
+    for (let i = 0; i < 40; i++) expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
+
+    const code = await approve(t, ["api.read"]);
+    const junk = { client_assertion_type: "x", client_assertion: "junk" };
+    for (let i = 0; i < 30; i++) await refusal(await exchange(t, "c", junk, null), 401, "invalid_client");
+    await refusal(await exchange(t, code), 429, "rate_limited");
+    t.clock.advance(60);
+    expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
+  });
+
+  it("redeems a code once, and not after it expires", async () => {
+    const t = start();
+    const code = await approve(t, ["api.read"]);
+    expect((await exchange(t, code)).status).toBe(200);
+    await refusal(await exchange(t, code), 400, "invalid_grant");
+
+    const late = await approve(t, ["api.read"]);
+    t.clock.advance(61);
+    await refusal(await exchange(t, late), 400, "invalid_grant");
+  });
+
+  it("checks the redirect address and the PKCE verifier", async () => {
+    const t = start();
+    const wrongRedirect = await exchange(t, await approve(t, ["api.read"]), { redirect_uri: "https://agent.example/other" });
+    await refusal(wrongRedirect, 400, "invalid_grant");
+    const wrongVerifier = await exchange(t, await approve(t, ["api.read"]), { code_verifier: "x".repeat(50) });
+    await refusal(wrongVerifier, 400, "invalid_grant");
+    await refusal(await exchange(t, ""), 400, "invalid_request");
+  });
+
+  it("refuses a resource we do not serve without spending the code", async () => {
+    const t = start();
+    const code = await approve(t, ["api.read"]);
+    await refusal(await exchange(t, code, { resource: "https://other.example/api" }), 400, "invalid_target");
+    expect((await exchange(t, code)).status).toBe(200);
+  });
+});
+
+describe("refreshing", () => {
+  const signIn = async (t: Started, scopes = ["api.read", "api.write"], over?: Record<string, string>) =>
+    (await body(await exchange(t, await approve(t, scopes, over), over?.resource ? { resource: over.resource } : {})))
+      .refresh_token as string;
+
+  it("replaces the refresh token each time it is used", async () => {
+    const t = start();
+    const first = await signIn(t);
+    const response = await refresh(t, first);
+    expect(response.status).toBe(200);
+    const next = await body(response);
+    expect(next.refresh_token).not.toBe(first);
+    await refusal(await refresh(t, first), 400, "invalid_grant");
+    expect((await refresh(t, next.refresh_token)).status).toBe(200);
+  });
+
+  it("narrows one access token and keeps the full grant on the new refresh token", async () => {
+    const t = start();
+    const narrowed = await body(await refresh(t, await signIn(t), { scope: "api.read" }));
+    expect(narrowed.scope).toBe("api.read");
+    expect((await t.valet.verifyAccessToken(narrowed.access_token))?.scope).toBe("api.read");
+    expect((await body(await refresh(t, narrowed.refresh_token))).scope).toBe("api.read api.write");
+  });
+
+  it("never widens, and a refused request does not cost the agent its sign-in", async () => {
+    const t = start();
+    const token = await signIn(t, ["api.read"]);
+    await refusal(await refresh(t, token, { scope: "api.read api.write" }), 400, "invalid_scope");
+    await refusal(await refresh(t, token, { resource: "https://other.example/api" }), 400, "invalid_target");
+    expect((await refresh(t, token)).status).toBe(200);
+  });
+
+  it("keeps a sign-in that named one resource to that resource", async () => {
+    const t = start();
+    const token = await signIn(t, ["api.read"], { resource: ISSUER });
+    await refusal(await refresh(t, token), 400, "invalid_target");
+    const kept = await body(await refresh(t, token, { resource: ISSUER }));
+    expect((await t.valet.verifyAccessToken(kept.access_token))?.aud).toBe(ISSUER);
+  });
+
+  it("belongs to the agent that signed in", async () => {
+    const t = start();
+    const token = await signIn(t);
+    await refusal(await refresh(t, token, {}, other), 400, "invalid_grant");
+  });
+
+  it("ends after thirty days without use", async () => {
+    const t = start();
+    const token = await signIn(t);
+    t.clock.advance(29 * DAY);
+    const used = await body(await refresh(t, token));
+    t.clock.advance(29 * DAY);
+    const again = await body(await refresh(t, used.refresh_token));
+    t.clock.advance(31 * DAY);
+    await refusal(await refresh(t, again.refresh_token), 400, "invalid_grant");
+  });
+});
+
+describe("revocation", () => {
+  const revoke = async (t: Started, token: string, as: TestAgent | null = agent, fields: Record<string, string> = {}) =>
+    t.valet.handle(
+      new Request(`${ISSUER}/oauth/revoke`, {
+        method: "POST",
+        body: new URLSearchParams({ token, ...(as ? await as.assertion() : {}), ...fields }),
+      }),
+    );
+  const signIn = async (t: Started) =>
+    (await body(await exchange(t, await approve(t, ["api.read"])))).refresh_token as string;
+
+  it("ends an agent's sign-in for its own assertion", async () => {
+    const t = start();
+    const token = await signIn(t);
+    const response = await revoke(t, token);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("");
+    await refusal(await refresh(t, token), 400, "invalid_grant");
+  });
+
+  it("leaves a token alone for another agent, and still answers 200", async () => {
+    const t = start();
+    const token = await signIn(t);
+    expect((await revoke(t, token, other)).status).toBe(200);
+    expect((await revoke(t, "made-up")).status).toBe(200);
+    expect((await refresh(t, token)).status).toBe(200);
+  });
+
+  it("needs the agent's assertion", async () => {
+    const t = start();
+    const token = await signIn(t);
+    await refusal(await revoke(t, token, null, { client_id: agent.clientId }), 401, "invalid_client");
+    await refusal(await revoke(t, ""), 400, "invalid_request");
+    expect((await refresh(t, token)).status).toBe(200);
+  });
+});

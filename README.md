@@ -2,7 +2,7 @@
 
 An open-source proxy that lets AI agents sign in to your API.
 
-> **Status: design stage.** There is no code here yet, and nothing in this repo is ready for production.
+> **Status: early development.** The first pieces exist (see [What exists today](#what-exists-today)). Nothing in this repo is ready for production, and every interface can still change.
 
 ## The idea
 
@@ -10,7 +10,7 @@ A valet key starts the car but will not open the trunk, and your real key stays 
 
 Valet does the same for an API. An agent gets a limited, short-lived pass. The person it works for decides how limited. The real API key stays locked away, and the API itself does not have to change.
 
-## What it will support
+## What it supports
 
 Valet puts three agent standards behind one token endpoint:
 
@@ -29,15 +29,89 @@ Valet puts three agent standards behind one token endpoint:
 
 Viewing and making changes are separate permissions. Making changes is off unless the person turns it on, and the API's owner can switch it off entirely.
 
-## Where it will run
+## Where it runs
 
-Valet is a small web service. It needs somewhere to run, a small database and a place to keep a secret key. The plan is to support:
+Valet is a small web service. It needs somewhere to run, a small database and a place to keep its keys.
 
-- **AWS**, from a deploy template
-- **A container**, for everywhere else
+- **AWS**, from [a deploy template](deploy/aws): a Lambda function, a DynamoDB table and two KMS keys
 - **Inside an existing Node app**, mounted as a route
+- **A container**, for everywhere else (not built yet)
 
 It will run with no outside service. [Restless](https://restless.ai) will run the same code as a hosted option for teams that would rather not deploy it.
+
+## What exists today
+
+All three standards, behind one token endpoint, and the forwarder:
+
+- **WAG:** a platform an admin registered signs a grant naming one agent, and the agent trades it for a pass.
+- **auth.md:** an agent registers with no person, with an email, or with a provider's signed statement (an ID-JAG). A person approves by signing in and typing a six-digit code.
+- **Poppy:** a person's assistant sends them to a consent page that names the assistant and the domain its identity came from. Every call the assistant then makes is signed with its own key, so a copied pass is useless.
+- **The forwarder:** a call to `/api/...` is checked, the pass is swapped for a credential your API already accepts, and the call is sent on. Reading needs a viewing permission. Anything else needs a permission that makes changes, which a person has to tick.
+
+Passes are signed JWTs (RS256 by default), and the keys to check them are published, so an API or a gateway can verify one without sharing a secret.
+
+Not built yet: the container image, token revocation for auth.md, and a way to map permissions to individual endpoints.
+
+Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs and encrypts with) and **identity** (who is approving).
+
+```ts
+import { createValet, generateSigningKey, localKeys, memoryStorage } from "@restlessai/valet";
+
+const valet = createValet({
+  issuer: "https://valet.example.com",
+  name: "Example API",
+  scopes: [
+    { name: "api.read", description: "View your projects" },
+    { name: "api.write", description: "Change your projects", write: true },
+  ],
+  // Your API. Agents call https://valet.example.com/api/... instead.
+  upstream: { url: "https://api.example.com/v1" },
+  storage: memoryStorage(),
+  keys: localKeys({
+    signingKey: await generateSigningKey(),
+    encryptionSecret: process.env.VALET_ENCRYPTION_SECRET,
+  }),
+});
+
+const response = await valet.handle(request);
+```
+
+That is a working setup with no sign-in system at all. A person approving an agent pastes their own API key on the consent page.
+
+Valet does not store that key. It locks it with a key of its own and hands the locked form to the agent to carry. The agent cannot open it, and each call it makes brings it back for Valet to open for that one call. The person's browser keeps the same locked form in a cookie, so they do not have to paste it again.
+
+From there you can:
+
+- **Bring your own sign-in** by passing `identity`. That also turns on the auth.md flows that need a verified email. People then have accounts, so a pasted key is kept, encrypted, in storage.
+- **Let agents sign people up** by adding `findByEmail` and `create` to your sign-in. An agent whose provider vouches for an email nobody has yet then gets a new account with no one confirming. An email that already has an account always needs its owner to confirm.
+- **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
+- **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
+
+To put it on the network, wrap it for where it runs:
+
+```ts
+import { createServer } from "node:http";
+import { nodeListener } from "@restlessai/valet/node";
+
+createServer(nodeListener(valet, { origin: "https://valet.example.com" })).listen(8080);
+```
+
+```ts
+import { lambdaHandler } from "@restlessai/valet/lambda";
+
+export const handler = lambdaHandler(valet, { origin: "https://valet.example.com" });
+```
+
+`memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
+
+## Development
+
+```sh
+npm install
+npm test
+npm run typecheck
+npm run build
+```
 
 ## License
 

@@ -1,0 +1,244 @@
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { storageContract } from "../testing/storageContract.js";
+import { sha256Base64url, sha256Hex } from "../encoding.js";
+import { startDynamo, startKms } from "../testing/fakeAws.js";
+import { Clock, ISSUER, JWT_BEARER, body, makeSigner, setup } from "../testing/harness.js";
+import { makeTestAgent, serveAgents } from "../testing/testAgent.js";
+import type { LambdaHttpEvent } from "../lambda.js";
+import { dynamoStorage } from "./dynamoStorage.js";
+import { awsHandler } from "./handler.js";
+import { kmsKeys } from "./kmsKeys.js";
+
+let dynamo: Awaited<ReturnType<typeof startDynamo>>;
+let kms: Awaited<ReturnType<typeof startKms>>;
+
+beforeAll(async () => {
+  [dynamo, kms] = await Promise.all([startDynamo(), startKms()]);
+});
+afterAll(() => Promise.all([dynamo.stop(), kms.stop()]));
+
+storageContract("dynamoStorage", async () => {
+  const clock = new Clock();
+  const storage = dynamoStorage({ client: dynamo.client, table: dynamo.table, now: clock.now });
+  return { storage, advance: (seconds) => clock.advance(seconds) };
+});
+
+describe("kmsKeys", () => {
+  const keys = () => kmsKeys({ client: kms.client, signingKeyId: kms.signingKeyId, encryptionKeyId: kms.encryptionKeyId });
+
+  it("signs a JWT that verifies under the key it publishes", async () => {
+    const adapter = keys();
+    const jwt = await adapter.signJwt({ iss: "https://valet.example", sub: "agent:acme:a1", exp: 4102444800 }, { typ: "at+jwt" });
+    const jwks = await adapter.jwks();
+    expect(jwks.keys[0]).toMatchObject({ kty: "RSA", alg: "RS256", use: "sig" });
+    expect(jwks.keys[0]).not.toHaveProperty("d");
+    expect(decodeProtectedHeader(jwt)).toEqual({ alg: "RS256", typ: "at+jwt", kid: jwks.keys[0]!.kid });
+    const { payload } = await jwtVerify(jwt, createLocalJWKSet(jwks), { typ: "at+jwt" });
+    expect(payload.sub).toBe("agent:acme:a1");
+  });
+
+  it("signs a token far larger than KMS takes as a message", async () => {
+    const adapter = keys();
+    const jwt = await adapter.signJwt({ pad: "x".repeat(10_000), exp: 4102444800 }, { typ: "at+jwt" });
+    await expect(jwtVerify(jwt, createLocalJWKSet(await adapter.jwks()))).resolves.toBeTruthy();
+  });
+
+  it("fetches the public key once", async () => {
+    const adapter = keys();
+    const before = kms.calls.filter((call) => call === "GetPublicKey").length;
+    await adapter.signJwt({ a: 1 }, { typ: "x" });
+    await adapter.signJwt({ a: 2 }, { typ: "x" });
+    await adapter.jwks();
+    expect(kms.calls.filter((call) => call === "GetPublicKey").length).toBe(before + 1);
+  });
+
+  it("locks a value so only the same context opens it", async () => {
+    const adapter = keys();
+    const sealed = await adapter.seal("sk_live_123", "user_alice");
+    expect(sealed).toMatch(/^kms1\./);
+    expect(sealed).not.toContain("sk_live");
+    expect(await adapter.open(sealed, "user_alice")).toBe("sk_live_123");
+    await expect(adapter.open(sealed, "user_mallory")).rejects.toThrow();
+    await expect(adapter.open("v1.abc.def", "user_alice")).rejects.toThrow(/not a sealed value/);
+  });
+
+  it("keeps an opened value briefly, to save a KMS call on each forwarded request", async () => {
+    const adapter = keys();
+    const sealed = await adapter.seal("sk_live_123", "user_alice");
+    const before = kms.calls.filter((call) => call === "Decrypt").length;
+    await adapter.open(sealed, "user_alice");
+    await adapter.open(sealed, "user_alice");
+    expect(kms.calls.filter((call) => call === "Decrypt").length).toBe(before + 1);
+
+    const uncached = kmsKeys({ client: kms.client, signingKeyId: kms.signingKeyId, encryptionKeyId: kms.encryptionKeyId, cacheSeconds: 0 });
+    await uncached.open(sealed, "user_alice");
+    await uncached.open(sealed, "user_alice");
+    expect(kms.calls.filter((call) => call === "Decrypt").length).toBe(before + 3);
+  });
+
+  it("never sends a person's ID to AWS as the encryption context", async () => {
+    // AWS logs the context in the clear, so what goes there must not name anyone.
+    const adapter = kmsKeys({ client: kms.client, signingKeyId: kms.signingKeyId, encryptionKeyId: kms.encryptionKeyId, cacheSeconds: 0 });
+    const before = kms.contexts.length;
+    const sealed = await adapter.seal("sk_live_123", "alice@example.com");
+    expect(await adapter.open(sealed, "alice@example.com")).toBe("sk_live_123");
+
+    const sent = kms.contexts.slice(before);
+    expect(sent).toHaveLength(2);
+    expect(JSON.stringify(sent)).not.toContain("alice");
+    expect(sent[0]).toEqual({ valet: await sha256Hex("alice@example.com") });
+    expect(sent[1]).toEqual(sent[0]);
+  });
+});
+
+describe("a Valet on DynamoDB and KMS", () => {
+  it("serves WAG, then a key sign-in and a forwarded call, with no API key in the table", async () => {
+    const acme = await makeSigner("https://acme.agents.platform.example");
+    const seen: string[] = [];
+    let clock: Clock;
+    const agent = await makeTestAgent({ audience: ISSUER, now: () => clock.seconds() });
+    const t = setup({
+      storage: dynamoStorage({
+        client: dynamo.client,
+        table: dynamo.table,
+        platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }],
+        // Storage and Valet must agree on the time, or a counter looks expired the moment it is made.
+        now: () => clock.now(),
+      }),
+      keys: kmsKeys({ client: kms.client, signingKeyId: kms.signingKeyId, encryptionKeyId: kms.encryptionKeyId }),
+      upstream: { url: "https://api.internal.example" },
+      upstreamFetch: (async (_input: RequestInfo | URL, init: RequestInit = {}) => {
+        seen.push(new Headers(init.headers).get("authorization") ?? "");
+        return Response.json({ ok: true });
+      }) as typeof fetch,
+      agentFetch: serveAgents(agent),
+    });
+    clock = t.clock;
+
+    // WAG, twice with one assertion: the replay record has to survive in the table.
+    const now = t.clock.seconds();
+    const assertion = await acme.sign({ iss: acme.issuer, sub: "a1", aud: ISSUER, iat: now, exp: now + 300, jti: crypto.randomUUID() });
+    const first = await t.token({ grant_type: JWT_BEARER, assertion });
+    expect(first.status).toBe(200);
+    expect(await t.valet.verifyAccessToken((await body(first)).access_token)).toMatchObject({ sub: "agent:acme:a1" });
+    expect((await body(await t.token({ grant_type: JWT_BEARER, assertion }))).error).toBe("invalid_grant");
+
+    // Key sign-in: paste a key, exchange the code, refresh, call the API.
+    const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const decision = await t.valet.handle(
+      new Request(`${ISSUER}/oauth/authorize`, {
+        method: "POST",
+        headers: { origin: ISSUER },
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: agent.clientId,
+          redirect_uri: agent.redirectUri,
+          code_challenge: await sha256Base64url(verifier),
+          code_challenge_method: "S256",
+          scope: "api.read",
+          action: "allow",
+          grant_scope: "api.read",
+          api_key: "sk_pasted_key",
+        }),
+      }),
+    );
+    expect(decision.status).toBe(303);
+    const code = new URL(decision.headers.get("location")!).searchParams.get("code")!;
+    const exchange = { grant_type: "authorization_code", code, redirect_uri: agent.redirectUri, code_verifier: verifier };
+    const tokens = await body(await t.token({ ...exchange, ...(await agent.assertion()) }));
+    expect((await body(await t.token({ ...exchange, ...(await agent.assertion()) }))).error).toBe("invalid_grant");
+    const refreshed = await body(
+      await t.token({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, ...(await agent.assertion()) }),
+    );
+
+    const session = await agent.sessionJwt({ method: "GET", url: `${ISSUER}/api/projects`, accessToken: refreshed.access_token });
+    const call = await t.valet.handle(
+      new Request(`${ISSUER}/api/projects`, {
+        headers: { authorization: `Bearer ${refreshed.access_token}`, "poppy-session": session, "poppy-version": "1.0" },
+      }),
+    );
+    expect(call.status).toBe(200);
+    expect(seen).toEqual(["Bearer sk_pasted_key"]);
+
+    // Everything the table holds, and none of it is the key or anything that opens to it.
+    const { ScanCommand } = await import("@aws-sdk/client-dynamodb");
+    const items = JSON.stringify((await dynamo.client.send(new ScanCommand({ TableName: dynamo.table }))).Items);
+    expect(items).not.toContain("sk_pasted");
+    expect(items).not.toContain("kms1.");
+    expect(items).not.toContain("credential#");
+  });
+});
+
+describe("awsHandler", () => {
+  const event = (path: string, over: Partial<LambdaHttpEvent> = {}, method = "GET"): LambdaHttpEvent => ({
+    rawPath: path,
+    headers: {},
+    requestContext: { domainName: "abc123.execute-api.us-east-1.amazonaws.com", http: { method, sourceIp: "198.51.100.7" } },
+    ...over,
+  });
+  const read = (result: { body: string }) => JSON.parse(Buffer.from(result.body, "base64").toString());
+  const env = () => ({ TABLE_NAME: dynamo.table, SIGNING_KEY_ID: kms.signingKeyId, ENCRYPTION_KEY_ID: kms.encryptionKeyId });
+  const config = {
+    name: "Example API",
+    upstream: { url: "https://api.internal.example" },
+    scopes: [{ name: "api.read", description: "View your projects" }],
+  };
+
+  it("uses the address API Gateway serves it on when none is configured", async () => {
+    const handler = awsHandler(config, { env: env(), dynamo: dynamo.client, kms: kms.client });
+    const metadata = read(await handler(event("/.well-known/oauth-authorization-server")));
+    expect(metadata.issuer).toBe("https://abc123.execute-api.us-east-1.amazonaws.com");
+    expect(metadata.authorization_endpoint).toBe("https://abc123.execute-api.us-east-1.amazonaws.com/oauth/authorize");
+    const jwks = read(await handler(event("/.well-known/jwks.json")));
+    expect(jwks.keys[0]).toMatchObject({ kty: "RSA", alg: "RS256" });
+  });
+
+  it("uses the configured address whatever domain the request arrived on", async () => {
+    const handler = awsHandler(config, {
+      env: { ...env(), VALET_ISSUER: "https://valet.example.com" },
+      dynamo: dynamo.client,
+      kms: kms.client,
+    });
+    expect(read(await handler(event("/.well-known/oauth-authorization-server"))).issuer).toBe("https://valet.example.com");
+  });
+
+  it("issues a WAG token to an agent of a platform named in the config file", async () => {
+    const acme = await makeSigner("https://acme.agents.platform.example");
+    const handler = awsHandler(
+      { ...config, platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }] },
+      { env: { ...env(), VALET_ISSUER: "https://valet.example.com" }, dynamo: dynamo.client, kms: kms.client },
+    );
+    const now = Math.floor(Date.now() / 1000);
+    const assertion = await acme.sign({ iss: acme.issuer, sub: "a1", aud: "https://valet.example.com", iat: now, exp: now + 300, jti: crypto.randomUUID() });
+    const result = await handler(
+      event(
+        "/oauth/token",
+        {
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: Buffer.from(new URLSearchParams({ grant_type: JWT_BEARER, assertion }).toString()).toString("base64"),
+          isBase64Encoded: true,
+        },
+        "POST",
+      ),
+    );
+    expect(result.statusCode).toBe(200);
+    expect(read(result)).toMatchObject({ token_type: "Bearer", scope: "api.read" });
+  });
+
+  it("lets the owner add what a file cannot hold", async () => {
+    const handler = awsHandler(config, {
+      env: env(),
+      dynamo: dynamo.client,
+      kms: kms.client,
+      extend: (base) => ({ ...base, credential: async () => "sk_owner_key" }),
+    });
+    // With the owner supplying the credential there is no key sign-in, so no authorize endpoint.
+    expect(read(await handler(event("/.well-known/oauth-authorization-server"))).authorization_endpoint).toBeUndefined();
+  });
+
+  it("says which setting is missing", () => {
+    expect(() => awsHandler(config, { env: { TABLE_NAME: "t" }, dynamo: dynamo.client, kms: kms.client })).toThrow(/SIGNING_KEY_ID/);
+  });
+});

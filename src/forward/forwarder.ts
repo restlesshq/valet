@@ -1,0 +1,198 @@
+import { isExpired } from "../authmd/registrations.js";
+import type { Context, CredentialRequest } from "../config.js";
+import { json, splitScope } from "../http.js";
+import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
+import { tooManyAgentFetches } from "../oauth/authorize.js";
+import { poppyAudiences } from "../poppy/document.js";
+import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
+import { verifyAccessToken, type AccessTokenClaims } from "../token/accessToken.js";
+import { loadKey, openCarriedKey } from "../vault.js";
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const DEFAULT_TIMEOUT_SECONDS = 25;
+const REJECTED = "The API did not accept the connected credential. The person must connect a new one.";
+
+// Never sent on: they belong to one hop, or they are ours and not the API's.
+const DROPPED_REQUEST_HEADERS = new Set([
+  "authorization", "cookie", "host", "content-length", "accept-encoding", "expect",
+  "poppy-session", "poppy-version", "forwarded", "proxy-authorization", "x-valet-client-ip",
+  "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
+  // The scope check goes by the real method. These would let a GET ask the API for a DELETE.
+  "x-http-method-override", "x-http-method", "x-method-override",
+]);
+
+// `set-cookie` is session material for the API's own site, and the body arrives already decoded.
+const DROPPED_RESPONSE_HEADERS = new Set([
+  "set-cookie", "content-encoding", "content-length",
+  "connection", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
+]);
+
+function challenge(ctx: Context, status: number, error: string | null, description: string, scope?: string): Response {
+  const parts = [
+    ...(error ? [`error="${error}"`] : []),
+    ...(scope ? [`scope="${scope}"`] : []),
+    `resource_metadata="${ctx.issuer}/.well-known/oauth-protected-resource"`,
+  ];
+  return json(
+    status,
+    { error: error ?? "unauthorized", error_description: description },
+    { "www-authenticate": `Bearer ${parts.join(", ")}` },
+  );
+}
+
+/** A refused Session header. 400, never 401: OAuth libraries read a 401 as a bad access token. */
+function sessionRefused(error: string, description: string): Response {
+  return json(400, { error, error_description: description });
+}
+
+/** Who the call is for. Null when an auth.md registration behind the token has ended. */
+async function callerOf(ctx: Context, claims: AccessTokenClaims): Promise<CredentialRequest | null> {
+  const scopes = splitScope(claims.scope);
+  const principal = claims.valet;
+  if (principal.standard === "wag") return { principal, scopes };
+  if (principal.standard === "poppy") return { principal, scopes, person: { id: principal.person } };
+
+  const registration = await ctx.storage.registrations.find(principal.registration);
+  // A claim raises the epoch, which is what ends the tokens issued before it.
+  if (!registration || isExpired(ctx, registration) || registration.epoch !== principal.epoch) return null;
+  return { principal, scopes, ...(registration.claimedBy ? { person: registration.claimedBy } : {}) };
+}
+
+/** The API's own credential for this caller: from the owner, from the token itself, or from storage. */
+async function credentialFor(ctx: Context, caller: CredentialRequest, claims: AccessTokenClaims): Promise<string | null> {
+  if (ctx.credential) return ctx.credential(caller);
+  if (!caller.person) return null;
+  if (!ctx.keySignIn) return loadKey(ctx, caller.person.id);
+  return claims.valet_key ? openCarriedKey(ctx, caller.person.id, claims.valet_key) : null;
+}
+
+/** The scopes that would allow this method. Reading needs a viewing scope, anything else a write scope. */
+function scopesFor(ctx: Context, method: string): string[] {
+  const writes = ctx.scopes.filter((scope) => scope.write).map((scope) => scope.name);
+  if (!SAFE_METHODS.has(method)) return writes;
+  const reads = ctx.scopes.filter((scope) => !scope.write).map((scope) => scope.name);
+  return reads.length > 0 ? reads : writes;
+}
+
+/** `<issuer>/api/...`: check the pass, swap in the API's own credential, and send the call on. */
+export async function forward(ctx: Context, request: Request, path: string): Promise<Response> {
+  const upstream = ctx.upstream;
+  if (!upstream) return json(404, { error: "not_found" });
+  const method = request.method.toUpperCase();
+  const { search } = new URL(request.url);
+
+  const bearer = /^Bearer\s+(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+  const claims = bearer ? await verifyAccessToken(ctx, bearer) : null;
+
+  // The Session header is optional, and never ignored: one that fails any check is refused.
+  const sessionJwt = request.headers.get("poppy-session");
+  let hasSession = false;
+  if (sessionJwt) {
+    if (await agentChecksBlocked(ctx, request)) return tooManyAgentFetches();
+    try {
+      await verifyPoppySession({
+        sessionJwt,
+        version: request.headers.get("poppy-version"),
+        method,
+        // The public URL the agent called, built from our issuer and never from the Host header.
+        url: `${ctx.issuer}/api${path}`,
+        audiences: poppyAudiences(ctx),
+        ...(bearer ? { accessToken: bearer } : {}),
+        // Undefined for a token that did not verify: that gets the 401 below, which an agent can act on.
+        ...(claims ? { tokenClientId: claims.valet.standard === "poppy" ? claims.valet.client : "" } : {}),
+        fetchJson: ctx.agentFetch,
+        now: ctx.nowSeconds(),
+      });
+      hasSession = true;
+    } catch (error) {
+      const known = error instanceof PoppySessionError;
+      if (known && error.detail) ctx.emit({ type: "agent.refused", where: "session", detail: error.detail });
+      if (!known) ctx.onError(error);
+      await agentCheckFailed(ctx, request);
+      return sessionRefused(known ? error.code : "invalid_session", known ? error.message : "Session verification failed");
+    }
+  }
+
+  const reading = SAFE_METHODS.has(method);
+  const needed = scopesFor(ctx, method);
+  if (!claims) {
+    if (bearer) return challenge(ctx, 401, "invalid_token", "The access token is not valid here or has expired.");
+    // An agent that showed a session is told what to ask for when it signs the person in.
+    return challenge(ctx, 401, null, "An access token is required.", hasSession ? needed.join(" ") : undefined);
+  }
+  // A token issued to an agent is useless without that agent's key, so a copied one gets nowhere.
+  if (claims.valet.standard === "poppy" && !hasSession) {
+    return sessionRefused("invalid_session", "This access token needs a Poppy-Session header");
+  }
+
+  const caller = await callerOf(ctx, claims);
+  if (!caller) return challenge(ctx, 401, "invalid_token", "The access token is no longer valid.");
+  if (!needed.some((scope) => caller.scopes.includes(scope))) {
+    const what = reading ? "view" : "make changes";
+    return challenge(ctx, 403, "insufficient_scope", `This token may not ${what}.`, needed.join(" "));
+  }
+
+  const credential = await credentialFor(ctx, caller, claims);
+  if (!credential) {
+    return json(403, {
+      error: "credential_required",
+      error_description: "No API credential is connected for this caller. The person must connect one by approving again.",
+    });
+  }
+
+  // Encoded dot segments are resolved by the URL parser, so the result is checked, not the input.
+  const base = new URL(upstream.url);
+  const basePath = base.pathname.replace(/\/$/, "");
+  const target = new URL(`${base.origin}${basePath}${path}${search}`);
+  if (target.origin !== base.origin || !(target.pathname === basePath || target.pathname.startsWith(`${basePath}/`))) {
+    return json(400, { error: "invalid_request", error_description: "The path leaves the API." });
+  }
+
+  const auth = upstream.auth ?? { header: "authorization", prefix: "Bearer " };
+  const headers = new Headers();
+  request.headers.forEach((value, name) => {
+    if (!DROPPED_REQUEST_HEADERS.has(name) && !name.startsWith("x-forwarded-")) headers.set(name, value);
+  });
+  try {
+    headers.set(auth.header, `${auth.prefix ?? ""}${credential}`);
+  } catch {
+    // Not passed to onError: the message would quote the credential.
+    return json(403, { error: "credential_rejected", error_description: REJECTED });
+  }
+
+  // The deadline is for the API to start answering. A long download or a stream is not cut short.
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), (upstream.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000);
+  let response: Response;
+  try {
+    response = await ctx.upstreamFetch(target, {
+      method,
+      headers,
+      ...(reading || !request.body ? {} : { body: request.body, duplex: "half" }),
+      // A redirect could aim the credential somewhere else, so it is handed back, not followed.
+      redirect: "manual",
+      signal: deadline.signal,
+    } as RequestInit);
+  } catch (error) {
+    const timedOut = deadline.signal.aborted || (error instanceof Error && error.name === "TimeoutError");
+    if (!timedOut) ctx.onError(error);
+    return timedOut
+      ? json(504, { error: "upstream_timeout", error_description: "The API did not respond in time." })
+      : json(502, { error: "upstream_unreachable", error_description: "The API could not be reached." });
+  } finally {
+    clearTimeout(timer);
+  }
+  ctx.emit({ type: "call.forwarded", subject: claims.sub, method, path, status: response.status });
+
+  // The API turned down its own credential. A 401 here would make the agent throw away a good token.
+  if (response.status === 401) {
+    void response.body?.cancel().catch(() => {});
+    return json(403, { error: "credential_rejected", error_description: REJECTED });
+  }
+
+  const relayed = new Headers();
+  response.headers.forEach((value, name) => {
+    if (!DROPPED_RESPONSE_HEADERS.has(name)) relayed.set(name, value);
+  });
+  return new Response(response.body, { status: response.status, headers: relayed });
+}

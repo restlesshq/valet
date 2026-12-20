@@ -1,0 +1,102 @@
+import { claimPage, completeClaim, startClaim } from "./authmd/claim.js";
+import { registerAgent } from "./authmd/register.js";
+import { createContext, type Context, type ValetConfig } from "./config.js";
+import { json } from "./http.js";
+import { forward } from "./forward/forwarder.js";
+import { metadata, resourceMetadata } from "./metadata.js";
+import { StaleWrite } from "./storage.js";
+import { forwardedOpenApi, poppyDocument } from "./poppy/document.js";
+import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
+import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
+import { tokenEndpoint } from "./token/endpoint.js";
+import { revokeEndpoint } from "./token/poppy.js";
+
+export interface Valet {
+  /** Answer one request. Paths are matched under the issuer's path. */
+  handle(request: Request): Promise<Response>;
+  /** The authorization server metadata, for a host that serves it elsewhere. */
+  metadata(): Record<string, unknown>;
+  /** Check an access token this Valet issued. Null when it does not verify. */
+  verifyAccessToken(token: string): Promise<AccessTokenClaims | null>;
+}
+
+type Handler = (ctx: Context, request: Request) => Promise<Response>;
+
+/** Discovery documents hold nothing secret, so any origin may read and cache them. */
+const publicJson = (body: unknown) =>
+  new Response(JSON.stringify(body), {
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "public, max-age=300",
+      "access-control-allow-origin": "*",
+    },
+  });
+
+const notFound = () => json(404, { error: "not_found" });
+
+const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
+  "/.well-known/oauth-authorization-server": { GET: async (ctx) => publicJson(metadata(ctx)) },
+  "/.well-known/oauth-protected-resource": { GET: async (ctx) => publicJson(resourceMetadata(ctx)) },
+  // Host-root discovery: the document speaks for a whole host, so a path mount does not serve it.
+  "/.well-known/poppy.json": {
+    GET: async (ctx) => (ctx.canSignIn && ctx.basePath === "" ? publicJson(poppyDocument(ctx)) : notFound()),
+  },
+  "/openapi.json": {
+    GET: async (ctx) => {
+      const document = await forwardedOpenApi(ctx);
+      return document ? publicJson(document) : notFound();
+    },
+  },
+  "/.well-known/jwks.json": { GET: async (ctx) => publicJson(await ctx.keys.jwks()) },
+  "/oauth/authorize": { GET: authorizePage, POST: authorizeDecision },
+  "/oauth/token": { POST: tokenEndpoint },
+  "/oauth/revoke": { POST: revokeEndpoint },
+  "/agent/identity": { POST: registerAgent },
+  "/agent/identity/claim": { POST: startClaim },
+  "/agent/identity/claim/complete": { POST: completeClaim },
+  "/claim": { GET: claimPage },
+};
+
+/** Build the request handler for one API. */
+export function createValet(config: ValetConfig): Valet {
+  const ctx = createContext(config);
+
+  return {
+    async handle(request) {
+      const { pathname } = new URL(request.url);
+      if (!pathname.startsWith(`${ctx.basePath}/`)) return notFound();
+      const local = pathname.slice(ctx.basePath.length);
+
+      // Everything under /api is the owner's API, in any method.
+      if (local === "/api" || local.startsWith("/api/")) {
+        try {
+          return await forward(ctx, request, local.slice("/api".length));
+        } catch (error) {
+          ctx.onError(error);
+          return json(500, { error: "server_error" });
+        }
+      }
+
+      const route = ROUTES[local];
+      if (!route) return notFound();
+
+      // Own keys only, or a method named "constructor" would find a handler.
+      const handler = Object.hasOwn(route, request.method) ? route[request.method as "GET" | "POST"] : undefined;
+      if (!handler) return json(405, { error: "method_not_allowed" }, { allow: Object.keys(route).join(", ") });
+
+      try {
+        return await handler(ctx, request);
+      } catch (error) {
+        // Two requests changed one record at once and this one lost. It is safe to send again.
+        if (error instanceof StaleWrite) {
+          return json(503, { error: "temporarily_unavailable", error_description: "Try again." }, { "retry-after": "1" });
+        }
+        // What went wrong goes to the owner's log, never to the caller.
+        ctx.onError(error);
+        return json(500, { error: "server_error" });
+      }
+    },
+    metadata: () => metadata(ctx),
+    verifyAccessToken: (token) => verifyAccessToken(ctx, token),
+  };
+}

@@ -1,0 +1,88 @@
+const MAX_BODY_BYTES = 64 * 1024;
+
+const NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
+
+export function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...NO_STORE, ...headers },
+  });
+}
+
+/** An error in the shape RFC 6749 section 5.2 gives the token endpoint. */
+export function oauthError(error: string, description: string, status = 400): Response {
+  return json(status, { error, error_description: description });
+}
+
+/** A trusted issuer's keys did not load. The same request may work on a retry. */
+export function keysUnavailable(): Response {
+  return json(
+    503,
+    { error: "temporarily_unavailable", error_description: "The issuer's keys could not be fetched. Try again shortly." },
+    { "retry-after": "30" },
+  );
+}
+
+/** Thrown by the body readers. Carries the response to send. */
+export class BadRequest extends Error {
+  constructor(readonly description: string) {
+    super(description);
+  }
+}
+
+async function readText(request: Request): Promise<string> {
+  const reader = request.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let text = "";
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel();
+      throw new BadRequest("The request body is too large.");
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
+function mediaType(request: Request): string {
+  return (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+}
+
+/** Read a form body. A parameter sent twice is refused (RFC 6749 section 3.2). */
+export async function readForm(request: Request, repeatable: string[] = []): Promise<URLSearchParams> {
+  if (mediaType(request) !== "application/x-www-form-urlencoded") {
+    throw new BadRequest("The body must be application/x-www-form-urlencoded.");
+  }
+  const form = new URLSearchParams(await readText(request));
+  for (const name of new Set(form.keys())) {
+    if (!repeatable.includes(name) && form.getAll(name).length > 1) {
+      throw new BadRequest(`The parameter "${name}" was sent more than once.`);
+    }
+  }
+  return form;
+}
+
+export async function readJson(request: Request): Promise<Record<string, unknown>> {
+  if (mediaType(request) !== "application/json") throw new BadRequest("The body must be application/json.");
+  let body: unknown;
+  try {
+    body = JSON.parse(await readText(request));
+  } catch (error) {
+    if (error instanceof BadRequest) throw error;
+    throw new BadRequest("The body is not valid JSON.");
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new BadRequest("The body must be a JSON object.");
+  }
+  return body as Record<string, unknown>;
+}
+
+/** Split a space-delimited scope string into its names. */
+export function splitScope(scope: string): string[] {
+  return scope.split(" ").filter(Boolean);
+}

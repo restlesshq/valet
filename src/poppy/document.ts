@@ -1,0 +1,90 @@
+import type { Context } from "../config.js";
+
+export const POPPY_PROTOCOL_VERSION = "1.0";
+
+/** The Company identifier a Session JWT names as `aud` (Poppy 3.2): always `https://<host>`. */
+export function poppyCompanyIdentifier(issuer: string): string {
+  return `https://${new URL(issuer).host.toLowerCase()}`;
+}
+
+/** What a Session JWT's `aud` may be. On a local http issuer the identifier differs from the
+ *  issuer, and an agent may compute either. */
+export function poppyAudiences(ctx: Pick<Context, "issuer" | "local">): string[] {
+  const identifier = poppyCompanyIdentifier(ctx.issuer);
+  return ctx.local && identifier !== ctx.issuer ? [identifier, ctx.issuer] : [ctx.issuer];
+}
+
+/** The discovery document served at `/.well-known/poppy.json`. It speaks for the host that serves it. */
+export function poppyDocument(ctx: Context): Record<string, unknown> {
+  const describe = <T>(value: (scope: Context["scopes"][number]) => T) =>
+    Object.fromEntries(ctx.scopes.map((scope) => [scope.name, value(scope)]));
+  return {
+    protocol_version: POPPY_PROTOCOL_VERSION,
+    // The domain is the serving host, with its port when that is not 443.
+    organization: { name: ctx.name, domain: new URL(ctx.issuer).host.toLowerCase() },
+    // No `issuer` here: the host's protected resource metadata names the one authorization server.
+    auth: {
+      scopes: describe((scope) => scope.description),
+      scope_hints: describe((scope) => ({
+        changes: scope.changes ?? (scope.write ? "irreversible" : "none"),
+        personal_data: scope.personalData ?? true,
+      })),
+    },
+    // Only what exists is listed, so nothing here answers 404.
+    apis:
+      ctx.openapi && ctx.upstream
+        ? [
+            {
+              type: "openapi",
+              url: `${ctx.issuer}/openapi.json`,
+              description: `Every ${ctx.name} endpoint, with its parameters and responses`,
+            },
+          ]
+        : [],
+  };
+}
+
+type Json = Record<string, unknown>;
+
+const isObject = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
+const each = (value: unknown): Json[] => (isObject(value) ? Object.values(value).filter(isObject) : []);
+
+/** A link may name its own server, which would send the agent around Valet. */
+function cleanLinks(links: unknown): void {
+  for (const link of each(links)) delete link.server;
+}
+
+/** Remove `servers` from a path item, its operations, and whatever they nest. */
+function cleanPathItem(item: Json): void {
+  delete item.servers;
+  for (const operation of each(item)) {
+    delete operation.servers;
+    for (const response of each(operation.responses)) cleanLinks(response.links);
+    for (const callback of each(operation.callbacks)) each(callback).forEach(cleanPathItem);
+  }
+}
+
+/** The owner's OpenAPI document with every server pointed at Valet, wherever one can be named. */
+export async function forwardedOpenApi(ctx: Context): Promise<Json | null> {
+  if (!ctx.openapi || !ctx.upstream) return null;
+  const document = structuredClone(await ctx.openapi());
+  const forwarder = new URL(`${ctx.issuer}/api`);
+
+  if (typeof document.swagger === "string") {
+    // Swagger 2.0 names its server in three fields instead of `servers`.
+    document.host = forwarder.host;
+    document.basePath = forwarder.pathname;
+    document.schemes = [forwarder.protocol.replace(":", "")];
+  } else {
+    document.servers = [{ url: forwarder.toString() }];
+  }
+
+  each(document.paths).forEach(cleanPathItem);
+  each(document.webhooks).forEach(cleanPathItem);
+  const components = isObject(document.components) ? document.components : {};
+  each(components.pathItems).forEach(cleanPathItem);
+  for (const callback of each(components.callbacks)) each(callback).forEach(cleanPathItem);
+  for (const response of each(components.responses)) cleanLinks(response.links);
+  cleanLinks(components.links);
+  return document;
+}

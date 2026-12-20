@@ -1,0 +1,11 @@
+{
+  "name": "Example API",
+  "upstream": {
+    "url": "https://api.example.com/v1"
+  },
+  "scopes": [
+    { "name": "api.read", "description": "View your projects" },
+    { "name": "api.write", "description": "Change your projects", "write": true }
+  ],
+  "platforms": []
+}
