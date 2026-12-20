@@ -84,6 +84,21 @@ From there you can:
 - **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
 
+To put it on the network, wrap it for where it runs:
+
+```ts
+import { createServer } from "node:http";
+import { nodeListener } from "@restlessai/valet/node";
+
+createServer(nodeListener(valet, { origin: "https://valet.example.com" })).listen(8080);
+```
+
+```ts
+import { lambdaHandler } from "@restlessai/valet/lambda";
+
+export const handler = lambdaHandler(valet, { origin: "https://valet.example.com" });
+```
+
 `memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
 
 ## Development

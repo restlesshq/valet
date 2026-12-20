@@ -15,7 +15,7 @@ const REJECTED = "The API did not accept the connected credential. The person mu
 // Never sent on: they belong to one hop, or they are ours and not the API's.
 const DROPPED_REQUEST_HEADERS = new Set([
   "authorization", "cookie", "host", "content-length", "accept-encoding", "expect",
-  "poppy-session", "poppy-version", "forwarded", "proxy-authorization",
+  "poppy-session", "poppy-version", "forwarded", "proxy-authorization", "x-valet-client-ip",
   "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
 ]);
 

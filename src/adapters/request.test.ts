@@ -1,0 +1,142 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { lambdaHandler, type LambdaHttpEvent } from "../lambda.js";
+import { adapterClientIp, nodeListener } from "../node.js";
+import { ISSUER, JWT_BEARER, makeSigner, setup } from "../testing/harness.js";
+import type { Valet } from "../valet.js";
+
+/** A Valet stand-in that reports what it was handed. */
+function echo(respond?: (request: Request) => Response): Valet & { seen: Request[] } {
+  const seen: Request[] = [];
+  return {
+    seen,
+    async handle(request) {
+      seen.push(request.clone());
+      return respond ? respond(request) : Response.json({ ok: true });
+    },
+    metadata: () => ({}),
+    verifyAccessToken: async () => null,
+  };
+}
+
+describe("nodeListener", () => {
+  let server: Server | undefined;
+  afterEach(() => new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve())));
+
+  async function listen(valet: Valet) {
+    server = createServer(nodeListener(valet, { origin: ISSUER }));
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  it("builds the request from the public origin, never the Host header", async () => {
+    const valet = echo();
+    const base = await listen(valet);
+    await fetch(`${base}/oauth/token?x=1`, { method: "POST", headers: { host: "evil.example" }, body: "grant_type=x" });
+    expect(valet.seen[0]!.url).toBe(`${ISSUER}/oauth/token?x=1`);
+    expect(valet.seen[0]!.method).toBe("POST");
+    expect(await valet.seen[0]!.text()).toBe("grant_type=x");
+  });
+
+  it("takes the caller's address from the socket, not from a header the caller sent", async () => {
+    const valet = echo();
+    const base = await listen(valet);
+    await fetch(`${base}/x`, { headers: { "x-valet-client-ip": "203.0.113.9" } });
+    expect(adapterClientIp(valet.seen[0]!)).toBe("127.0.0.1");
+  });
+
+  it("sends the status, headers, each cookie and a streamed body back", async () => {
+    const valet = echo(() => {
+      const headers = new Headers({ "content-type": "text/plain", "x-one": "1" });
+      headers.append("set-cookie", "a=1; Path=/");
+      headers.append("set-cookie", "b=2; Path=/");
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("first,"));
+          controller.enqueue(new TextEncoder().encode("last"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 201, headers });
+    });
+    const response = await fetch(`${await listen(valet)}/x`);
+    expect(response.status).toBe(201);
+    expect(response.headers.get("x-one")).toBe("1");
+    expect(response.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+    expect(await response.text()).toBe("first,last");
+  });
+
+  it("serves a real Valet end to end", async () => {
+    const acme = await makeSigner("https://acme.agents.platform.example");
+    const t = setup({ platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }] });
+    const base = await listen(t.valet);
+    const now = t.clock.seconds();
+    const assertion = await acme.sign({ iss: acme.issuer, sub: "a1", aud: ISSUER, iat: now, exp: now + 300, jti: "j1" });
+    const response = await fetch(`${base}/oauth/token`, { method: "POST", body: new URLSearchParams({ grant_type: JWT_BEARER, assertion }) });
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { scope: string }).scope).toBe("api.read");
+  });
+});
+
+describe("lambdaHandler", () => {
+  const event = (over: Partial<LambdaHttpEvent> = {}, method = "GET"): LambdaHttpEvent => ({
+    rawPath: "/.well-known/jwks.json",
+    rawQueryString: "",
+    headers: { host: "abc123.execute-api.us-east-1.amazonaws.com", accept: "application/json" },
+    requestContext: { http: { method, sourceIp: "198.51.100.7" } },
+    ...over,
+  });
+
+  it("builds the request from the public origin, the raw path and the raw query", async () => {
+    const valet = echo();
+    await lambdaHandler(valet, { origin: ISSUER })(event({ rawPath: "/api/projects", rawQueryString: "q=a%20b&limit=2" }));
+    expect(valet.seen[0]!.url).toBe(`${ISSUER}/api/projects?q=a%20b&limit=2`);
+    expect(valet.seen[0]!.headers.get("accept")).toBe("application/json");
+  });
+
+  it("puts cookies back in a header and takes the address from the gateway", async () => {
+    const valet = echo();
+    const sent = event({ cookies: ["a=1", "b=2"], headers: { "X-Valet-Client-Ip": "203.0.113.9" } });
+    await lambdaHandler(valet, { origin: ISSUER })(sent);
+    expect(valet.seen[0]!.headers.get("cookie")).toBe("a=1; b=2");
+    expect(adapterClientIp(valet.seen[0]!)).toBe("198.51.100.7");
+  });
+
+  it("decodes a base64 body, and passes a plain one through", async () => {
+    const valet = echo();
+    const handler = lambdaHandler(valet, { origin: ISSUER });
+    await handler(event({ rawPath: "/oauth/token", body: Buffer.from("grant_type=x&a=b+c").toString("base64"), isBase64Encoded: true }, "POST"));
+    await handler(event({ rawPath: "/oauth/token", body: "grant_type=y" }, "POST"));
+    expect(await valet.seen[0]!.text()).toBe("grant_type=x&a=b+c");
+    expect(await valet.seen[1]!.text()).toBe("grant_type=y");
+  });
+
+  it("returns the status, headers, cookies and a base64 body that survives binary", async () => {
+    const bytes = new Uint8Array([0, 255, 1, 254, 2]);
+    const valet = echo(() => {
+      const headers = new Headers({ "content-type": "application/octet-stream" });
+      headers.append("set-cookie", "a=1; Path=/");
+      headers.append("set-cookie", "b=2; Path=/");
+      return new Response(bytes, { status: 206, headers });
+    });
+    const result = await lambdaHandler(valet, { origin: ISSUER })(event());
+    expect(result).toMatchObject({
+      statusCode: 206,
+      headers: { "content-type": "application/octet-stream" },
+      cookies: ["a=1; Path=/", "b=2; Path=/"],
+      isBase64Encoded: true,
+    });
+    expect(result.headers["set-cookie"]).toBeUndefined();
+    expect([...Buffer.from(result.body, "base64")]).toEqual([...bytes]);
+  });
+
+  it("serves a real Valet", async () => {
+    const t = setup();
+    const result = await lambdaHandler(t.valet, { origin: ISSUER })(event({ rawPath: "/.well-known/oauth-authorization-server" }));
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(Buffer.from(result.body, "base64").toString()).issuer).toBe(ISSUER);
+  });
+});
