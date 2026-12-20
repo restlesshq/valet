@@ -171,9 +171,17 @@ describe("forwarding a call", () => {
     const token = await t.workloadToken();
     // The URL parser resolves encoded dot segments, so this never reaches the forwarder.
     expect((await t.call("GET", "/a/%2e%2e/%2e%2e/oauth/token", { token })).status).not.toBe(200);
+    // These the parser leaves alone, and an API that decodes before routing would climb out.
+    for (const path of ["/a/..%2f..%2fadmin", "/a/..%2F..%2Fadmin", "/a/..%5c..%5cadmin", "/a/%2e%2e%2fadmin", "/a%00/b", "/a/%E0%A4%A"]) {
+      await refused(await t.call("GET", path, { token }), 400, "invalid_request");
+    }
     expect(t.calls).toEqual([]);
-    await t.call("GET", "/a/..%2f..%2fadmin", { token });
-    expect(t.calls.every((seen) => new URL(seen.url).pathname.startsWith("/v1/"))).toBe(true);
+  });
+
+  it("still forwards an encoded slash that is part of a name", async () => {
+    const t = start();
+    await t.call("GET", "/projects/group%2Fname/issues", { token: await t.workloadToken() });
+    expect(t.calls[0]!.url).toBe(`${UPSTREAM}/projects/group%2Fname/issues`);
   });
 
   it("does not exist until the owner names an API", async () => {
@@ -249,6 +257,22 @@ describe("what is sent on", () => {
     expect(sent).not.toMatch(/method/i);
   });
 
+  it("does not pass on headers an API might trust for the caller's address or the real path", async () => {
+    const t = start();
+    const spoofed = {
+      "X-Real-IP": "10.0.0.1",
+      "True-Client-IP": "10.0.0.1",
+      "CF-Connecting-IP": "10.0.0.1",
+      "X-Client-IP": "10.0.0.1",
+      "X-Original-URL": "/admin",
+      "X-Rewrite-URL": "/admin",
+      "X-Forwarded-Host": "evil.example",
+      Forwarded: "for=10.0.0.1",
+    };
+    await t.call("GET", "/projects", { token: await t.workloadToken(), headers: { ...spoofed, "x-trace": "kept" } });
+    expect(Object.keys(t.calls[0]!.headers).sort()).toEqual(["authorization", "x-trace"]);
+  });
+
   it("refuses a credential that cannot be a header, without repeating it", async () => {
     const t = start({ credential: async () => "sk_a\nb" });
     const response = await t.call("GET", "/projects", { token: await t.workloadToken() });
@@ -257,8 +281,67 @@ describe("what is sent on", () => {
     expect(JSON.stringify(t.errors.map(String))).not.toContain("sk_a");
   });
 
+  it("will not send the credential over plain http unless told the link is private", () => {
+    expect(() => start({ upstream: { url: "http://api.example.com/v1" } })).toThrow(/unencrypted/);
+    expect(() => start({ upstream: { url: "http://api.internal:8080", allowInsecure: true } })).not.toThrow();
+    expect(() => start({ upstream: { url: "http://localhost:8080" } })).not.toThrow();
+    expect(() => start({ upstream: { url: "https://user:pass@api.example.com" } })).toThrow(/user name/);
+  });
+
   it("wants a real header name for the credential", () => {
     expect(() => start({ upstream: { url: UPSTREAM, auth: { header: "x api key" } } })).toThrow(/header name/);
+  });
+});
+
+describe("what comes back", () => {
+  it("never shows the agent the key, even from an API that echoes its request", async () => {
+    const t = start({}, (seen) =>
+      new Response(JSON.stringify({ youSent: seen.headers }), {
+        headers: { "content-type": "application/json", "x-debug-auth": seen.headers.authorization! },
+      }),
+    );
+    const response = await t.call("GET", "/debug", { token: await t.workloadToken() });
+    const text = await response.text();
+    expect(text).toContain('"authorization":"Bearer [redacted]"');
+    expect(text).not.toContain("sk_owner_key");
+    expect(response.headers.get("x-debug-auth")).toBe("Bearer [redacted]");
+  });
+
+  it("finds the key when it arrives split across two pieces of the body", async () => {
+    const t = start({}, () => {
+      const pieces = ["key is sk_own", "er_key, twice: sk_owner_k", "ey", "."];
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const piece of pieces) controller.enqueue(new TextEncoder().encode(piece));
+          controller.close();
+        },
+      });
+      return new Response(stream);
+    });
+    const response = await t.call("GET", "/debug", { token: await t.workloadToken() });
+    expect(await response.text()).toBe("key is [redacted], twice: [redacted].");
+  });
+
+  it("replaces the API's caching and content rules with its own", async () => {
+    const t = start({}, () =>
+      new Response("<script>alert(1)</script>", {
+        headers: {
+          "content-type": "text/html",
+          "cache-control": "public, max-age=3600",
+          expires: "Thu, 01 Jan 2099 00:00:00 GMT",
+          "content-security-policy": "default-src *",
+          "clear-site-data": '"cookies"',
+        },
+      }),
+    );
+    const response = await t.call("GET", "/page", { token: await t.workloadToken() });
+    // Fetched with one person's credential: a cache in front of Valet must not serve it to another.
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("expires")).toBeNull();
+    // And never a page that runs on the address where the sign-in cookie lives.
+    expect(response.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("clear-site-data")).toBeNull();
   });
 });
 

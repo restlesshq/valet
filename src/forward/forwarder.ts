@@ -4,6 +4,7 @@ import { json, splitScope } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { poppyAudiences } from "../poppy/document.js";
+import { redactStream, redactText } from "./redact.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
 import { verifyAccessToken, type AccessTokenClaims } from "../token/accessToken.js";
 import { loadKey, openCarriedKey } from "../vault.js";
@@ -19,13 +20,40 @@ const DROPPED_REQUEST_HEADERS = new Set([
   "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
   // The scope check goes by the real method. These would let a GET ask the API for a DELETE.
   "x-http-method-override", "x-http-method", "x-method-override",
+  // Some servers route on these instead of the real path, which would step around the base path.
+  "x-original-url", "x-rewrite-url", "x-original-uri", "x-original-host", "x-host",
+  // An API may trust these for an address allowlist or a rate limit. The agent wrote them.
+  "x-real-ip", "x-client-ip", "x-cluster-client-ip", "true-client-ip", "cf-connecting-ip", "fastly-client-ip",
 ]);
 
 // `set-cookie` is session material for the API's own site, and the body arrives already decoded.
+// The caching and content rules are replaced with Valet's own, below.
 const DROPPED_RESPONSE_HEADERS = new Set([
-  "set-cookie", "content-encoding", "content-length",
+  "set-cookie", "set-cookie2", "content-encoding", "content-length", "clear-site-data",
   "connection", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
+  "cache-control", "expires", "pragma", "age", "content-security-policy", "content-security-policy-report-only",
+  "x-content-type-options",
 ]);
+
+// An answer was fetched with one person's credential, so no shared cache may keep it. And it
+// must never run as a page on Valet's own address, which is where the sign-in cookie lives.
+const RELAYED_RESPONSE_HEADERS = {
+  "cache-control": "private, no-store",
+  "x-content-type-options": "nosniff",
+  "content-security-policy": "default-src 'none'; sandbox",
+};
+
+/** True for a path that, once decoded, climbs out of where it started or hides a separator. */
+function isUnsafePath(path: string): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    return true;
+  }
+  // A server that decodes before routing would read "..%2f" as a step up, and "%5c" as a slash.
+  return /[\\\x00-\x1f\x7f]/.test(decoded) || decoded.split("/").some((segment) => segment === ".." || segment === ".");
+}
 
 function challenge(ctx: Context, status: number, error: string | null, description: string, scope?: string): Response {
   const parts = [
@@ -140,11 +168,13 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     });
   }
 
-  // Encoded dot segments are resolved by the URL parser, so the result is checked, not the input.
+  // The parser resolves plain dot segments, so the result is checked. Encoded ones it leaves
+  // for the API to decode, so those are refused before they are sent.
   const base = new URL(upstream.url);
   const basePath = base.pathname.replace(/\/$/, "");
   const target = new URL(`${base.origin}${basePath}${path}${search}`);
-  if (target.origin !== base.origin || !(target.pathname === basePath || target.pathname.startsWith(`${basePath}/`))) {
+  const inside = target.pathname === basePath || target.pathname.startsWith(`${basePath}/`);
+  if (target.origin !== base.origin || !inside || isUnsafePath(path)) {
     return json(400, { error: "invalid_request", error_description: "The path leaves the API." });
   }
 
@@ -190,9 +220,13 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     return json(403, { error: "credential_rejected", error_description: REJECTED });
   }
 
+  // An API that echoes its request, in a debug page or an error, would hand the agent the key.
+  // So the key is taken out of everything passed back, headers and body.
   const relayed = new Headers();
   response.headers.forEach((value, name) => {
-    if (!DROPPED_RESPONSE_HEADERS.has(name)) relayed.set(name, value);
+    if (!DROPPED_RESPONSE_HEADERS.has(name)) relayed.set(name, redactText(value, credential));
   });
-  return new Response(response.body, { status: response.status, headers: relayed });
+  for (const [name, value] of Object.entries(RELAYED_RESPONSE_HEADERS)) relayed.set(name, value);
+  const body = response.body ? redactStream(response.body, credential) : null;
+  return new Response(body, { status: response.status, headers: relayed });
 }

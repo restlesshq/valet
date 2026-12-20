@@ -6,7 +6,7 @@ import type { FetchAgentJson } from "./poppy/agentIdentity.js";
 import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import type { Principal } from "./token/accessToken.js";
-import { isIssuerIdentifier } from "./trust.js";
+import { isIssuerIdentifier, isLoopbackHost } from "./trust.js";
 
 /** One permission an agent can hold. */
 export interface Scope {
@@ -26,6 +26,8 @@ export interface Upstream {
   url: string;
   /** Where the credential goes. Defaults to `Authorization: Bearer <key>`. */
   auth?: { header: string; prefix?: string };
+  /** Allow an `http:` address. The credential then crosses that link unencrypted, so it must be private. */
+  allowInsecure?: boolean;
   timeoutSeconds?: number;
 }
 
@@ -213,6 +215,13 @@ export function createContext(config: ValetConfig): Context {
       throw new Error("Valet: upstream.url must be an http or https URL.");
     }
     if (upstream.search || upstream.hash) throw new Error("Valet: upstream.url must not have a query or fragment.");
+    if (upstream.username || upstream.password) throw new Error("Valet: upstream.url must not hold a user name or password.");
+    if (upstream.protocol === "http:" && !isLoopbackHost(upstream.hostname) && !config.upstream.allowInsecure) {
+      throw new Error(
+        "Valet: upstream.url is http, so the API's credential would cross the network unencrypted. " +
+          "Use https, or set upstream.allowInsecure if that link is private.",
+      );
+    }
     const header = config.upstream.auth?.header;
     if (header !== undefined && !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(header)) {
       throw new Error("Valet: upstream.auth.header is not a valid header name.");
