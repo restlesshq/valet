@@ -44,21 +44,47 @@ export function poppyDocument(ctx: Context): Record<string, unknown> {
   };
 }
 
-/** The owner's OpenAPI document with `servers` pointed at Valet, at every level it can appear. */
-export async function forwardedOpenApi(ctx: Context): Promise<Record<string, unknown> | null> {
+type Json = Record<string, unknown>;
+
+const isObject = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
+const each = (value: unknown): Json[] => (isObject(value) ? Object.values(value).filter(isObject) : []);
+
+/** A link may name its own server, which would send the agent around Valet. */
+function cleanLinks(links: unknown): void {
+  for (const link of each(links)) delete link.server;
+}
+
+/** Remove `servers` from a path item, its operations, and whatever they nest. */
+function cleanPathItem(item: Json): void {
+  delete item.servers;
+  for (const operation of each(item)) {
+    delete operation.servers;
+    for (const response of each(operation.responses)) cleanLinks(response.links);
+    for (const callback of each(operation.callbacks)) each(callback).forEach(cleanPathItem);
+  }
+}
+
+/** The owner's OpenAPI document with every server pointed at Valet, wherever one can be named. */
+export async function forwardedOpenApi(ctx: Context): Promise<Json | null> {
   if (!ctx.openapi || !ctx.upstream) return null;
   const document = structuredClone(await ctx.openapi());
-  document.servers = [{ url: `${ctx.issuer}/api` }];
-  const paths = document.paths;
-  if (paths && typeof paths === "object") {
-    for (const item of Object.values(paths as Record<string, unknown>)) {
-      if (!item || typeof item !== "object") continue;
-      // A path or operation with its own `servers` would send the agent around Valet.
-      delete (item as Record<string, unknown>).servers;
-      for (const operation of Object.values(item as Record<string, unknown>)) {
-        if (operation && typeof operation === "object") delete (operation as Record<string, unknown>).servers;
-      }
-    }
+  const forwarder = new URL(`${ctx.issuer}/api`);
+
+  if (typeof document.swagger === "string") {
+    // Swagger 2.0 names its server in three fields instead of `servers`.
+    document.host = forwarder.host;
+    document.basePath = forwarder.pathname;
+    document.schemes = [forwarder.protocol.replace(":", "")];
+  } else {
+    document.servers = [{ url: forwarder.toString() }];
   }
+
+  each(document.paths).forEach(cleanPathItem);
+  each(document.webhooks).forEach(cleanPathItem);
+  const components = isObject(document.components) ? document.components : {};
+  each(components.pathItems).forEach(cleanPathItem);
+  for (const callback of each(components.callbacks)) each(callback).forEach(cleanPathItem);
+  for (const response of each(components.responses)) cleanLinks(response.links);
+  cleanLinks(components.links);
   return document;
 }

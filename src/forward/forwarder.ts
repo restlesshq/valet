@@ -1,7 +1,7 @@
 import { isExpired } from "../authmd/registrations.js";
 import type { Context, CredentialRequest } from "../config.js";
 import { json, splitScope } from "../http.js";
-import { overAgentFetchLimit } from "../limit.js";
+import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { poppyAudiences } from "../poppy/document.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
@@ -10,10 +10,11 @@ import { loadKey } from "../vault.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const DEFAULT_TIMEOUT_SECONDS = 25;
+const REJECTED = "The API did not accept the connected credential. The person must connect a new one.";
 
 // Never sent on: they belong to one hop, or they are ours and not the API's.
 const DROPPED_REQUEST_HEADERS = new Set([
-  "authorization", "cookie", "host", "content-length", "accept-encoding",
+  "authorization", "cookie", "host", "content-length", "accept-encoding", "expect",
   "poppy-session", "poppy-version", "forwarded", "proxy-authorization",
   "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
 ]);
@@ -77,7 +78,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   const sessionJwt = request.headers.get("poppy-session");
   let hasSession = false;
   if (sessionJwt) {
-    if (await overAgentFetchLimit(ctx, request)) return tooManyAgentFetches();
+    if (await agentChecksBlocked(ctx, request)) return tooManyAgentFetches();
     try {
       await verifyPoppySession({
         sessionJwt,
@@ -97,6 +98,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
       const known = error instanceof PoppySessionError;
       if (known && error.detail) ctx.emit({ type: "agent.refused", where: "session", detail: error.detail });
       if (!known) ctx.onError(error);
+      await agentCheckFailed(ctx, request);
       return sessionRefused(known ? error.code : "invalid_session", known ? error.message : "Session verification failed");
     }
   }
@@ -145,8 +147,16 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   request.headers.forEach((value, name) => {
     if (!DROPPED_REQUEST_HEADERS.has(name) && !name.startsWith("x-forwarded-")) headers.set(name, value);
   });
-  headers.set(auth.header, `${auth.prefix ?? ""}${credential}`);
+  try {
+    headers.set(auth.header, `${auth.prefix ?? ""}${credential}`);
+  } catch {
+    // Not passed to onError: the message would quote the credential.
+    return json(403, { error: "credential_rejected", error_description: REJECTED });
+  }
 
+  // The deadline is for the API to start answering. A long download or a stream is not cut short.
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), (upstream.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000);
   let response: Response;
   try {
     response = await ctx.upstreamFetch(target, {
@@ -155,24 +165,23 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
       ...(reading || !request.body ? {} : { body: request.body, duplex: "half" }),
       // A redirect could aim the credential somewhere else, so it is handed back, not followed.
       redirect: "manual",
-      signal: AbortSignal.timeout((upstream.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000),
+      signal: deadline.signal,
     } as RequestInit);
   } catch (error) {
-    const timedOut = error instanceof Error && error.name === "TimeoutError";
+    const timedOut = deadline.signal.aborted || (error instanceof Error && error.name === "TimeoutError");
     if (!timedOut) ctx.onError(error);
     return timedOut
       ? json(504, { error: "upstream_timeout", error_description: "The API did not respond in time." })
       : json(502, { error: "upstream_unreachable", error_description: "The API could not be reached." });
+  } finally {
+    clearTimeout(timer);
   }
   ctx.emit({ type: "call.forwarded", subject: claims.sub, method, path, status: response.status });
 
   // The API turned down its own credential. A 401 here would make the agent throw away a good token.
   if (response.status === 401) {
     void response.body?.cancel().catch(() => {});
-    return json(403, {
-      error: "credential_rejected",
-      error_description: "The API did not accept the connected credential. The person must connect a new one.",
-    });
+    return json(403, { error: "credential_rejected", error_description: REJECTED });
   }
 
   const relayed = new Headers();

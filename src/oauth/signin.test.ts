@@ -102,11 +102,18 @@ describe("the consent page", () => {
     expect(html).not.toContain("Change your projects");
   });
 
-  it("lets its form end at the agent's redirect address and nowhere else", async () => {
+  it("does not limit where its form may end, since the agent may redirect on again", async () => {
+    // A browser holds every hop after the post to `form-action`, and the agent chooses those hops.
     const t = start();
     const policy = (await get(t)).headers.get("content-security-policy")!;
-    expect(policy).toContain("form-action 'self' https://agent.example;");
+    expect(policy).not.toContain("form-action");
     expect(policy).toContain("frame-ancestors 'none'");
+    expect(policy).toContain("default-src 'none'");
+  });
+
+  it("lets Deny be pressed with nothing filled in", async () => {
+    const html = await (await get(start())).text();
+    expect(html).toContain('name="action" value="deny" formnovalidate>');
   });
 
   it("sends a signed-out person to sign in, and back to the same request", async () => {
@@ -172,9 +179,13 @@ describe("the consent page", () => {
     expect((await post(t, [["action", "allow"]])).status).toBe(404);
   });
 
-  it("limits how often one address can make us fetch an agent's documents", async () => {
+  it("cuts off an address whose agents keep failing to check out, and never a working one", async () => {
     const t = start({ clientIp: () => "203.0.113.9" });
-    for (let i = 0; i < 30; i++) expect((await get(t)).status).toBe(200);
+    for (let i = 0; i < 40; i++) expect((await get(t)).status).toBe(200);
+
+    for (let i = 0; i < 30; i++) {
+      expect((await get(t, { client_id: `https://junk-${i}.example/agent.json` })).status).toBe(400);
+    }
     expect((await get(t)).status).toBe(429);
     t.clock.advance(60);
     expect((await get(t)).status).toBe(200);
@@ -275,6 +286,18 @@ describe("the code exchange", () => {
     expect(t.events.filter((event) => event.type === "agent.refused")).toHaveLength(2);
     // None of that spent the code.
     expect((await exchange(t, code)).status).toBe(200);
+  });
+
+  it("cuts off an address that keeps sending assertions that fail, and never a working agent", async () => {
+    const t = start({ clientIp: () => "203.0.113.9" });
+    for (let i = 0; i < 40; i++) expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
+
+    const code = await approve(t, ["api.read"]);
+    const junk = { client_assertion_type: "x", client_assertion: "junk" };
+    for (let i = 0; i < 30; i++) await refusal(await exchange(t, "c", junk, null), 401, "invalid_client");
+    await refusal(await exchange(t, code), 429, "rate_limited");
+    t.clock.advance(60);
+    expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
   });
 
   it("redeems a code once, and not after it expires", async () => {

@@ -228,6 +228,27 @@ describe("what a pass allows", () => {
   });
 });
 
+describe("what is sent on", () => {
+  it("leaves out Expect, which a large upload adds and the next hop cannot honor", async () => {
+    const t = start();
+    await t.call("POST", "/upload", { token: await t.workloadToken(), headers: { expect: "100-continue" }, body: "data" });
+    expect(t.calls[0]!.headers.expect).toBeUndefined();
+    expect(t.calls[0]!.body).toBe("data");
+  });
+
+  it("refuses a credential that cannot be a header, without repeating it", async () => {
+    const t = start({ credential: async () => "sk_a\nb" });
+    const response = await t.call("GET", "/projects", { token: await t.workloadToken() });
+    await refused(response, 403, "credential_rejected");
+    expect(t.calls).toEqual([]);
+    expect(JSON.stringify(t.errors.map(String))).not.toContain("sk_a");
+  });
+
+  it("wants a real header name for the credential", () => {
+    expect(() => start({ upstream: { url: UPSTREAM, auth: { header: "x api key" } } })).toThrow(/header name/);
+  });
+});
+
 describe("when the API misbehaves", () => {
   it("turns the API's 401 into a 403, so the agent keeps its good token", async () => {
     const t = start({}, () => new Response("bad key", { status: 401, headers: { "www-authenticate": "Bearer" } }));
@@ -245,11 +266,36 @@ describe("when the API misbehaves", () => {
     expect(t.errors).toHaveLength(1);
   });
 
-  it("answers 504 when the API takes too long", async () => {
-    const t = start({}, () => {
-      throw new DOMException("The operation timed out.", "TimeoutError");
-    });
+  it("answers 504 when the API does not start answering in time", async () => {
+    const api = upstreamApi();
+    const never = ((_input: RequestInfo | URL, init: RequestInit = {}) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      })) as typeof fetch;
+    const t = start({ upstream: { url: UPSTREAM, timeoutSeconds: 0.05 }, upstreamFetch: never });
     expect((await t.call("GET", "/projects", { token: await t.workloadToken() })).status).toBe(504);
+    expect(api.calls).toEqual([]);
+    expect(t.errors).toEqual([]);
+  });
+
+  it("does not cut off an answer that has started, however long its body takes", async () => {
+    let signal: AbortSignal | undefined;
+    const slow = (async (_input: RequestInfo | URL, init: RequestInit = {}) => {
+      signal = init.signal ?? undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode("first,"));
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          controller.enqueue(new TextEncoder().encode("last"));
+          controller.close();
+        },
+      });
+      return new Response(stream);
+    }) as typeof fetch;
+    const t = start({ upstream: { url: UPSTREAM, timeoutSeconds: 0.05 }, upstreamFetch: slow });
+    const response = await t.call("GET", "/stream", { token: await t.workloadToken() });
+    expect(await response.text()).toBe("first,last");
+    expect(signal!.aborted).toBe(false);
   });
 });
 
@@ -397,6 +443,18 @@ describe("a signed-in Personal Agent", () => {
     await refused(await callAs(t, "GET", "/projects", token), 401, "invalid_token");
   });
 
+  it("is never slowed for making many calls, while junk sessions from one address are cut off", async () => {
+    const t = pasted({ clientIp: (request) => request.headers.get("x-ip") ?? "198.51.100.1" });
+    const { token } = await signIn(t);
+    for (let i = 0; i < 40; i++) expect((await callAs(t, "GET", "/projects", token)).status).toBe(200);
+
+    const junk = { "poppy-session": "junk", "poppy-version": "1.0", "x-ip": "203.0.113.9" };
+    for (let i = 0; i < 30; i++) await refused(await t.call("GET", "/projects", { headers: junk }), 400, "invalid_session");
+    await refused(await t.call("GET", "/projects", { headers: junk }), 429, "rate_limited");
+    // The working agent, at its own address, is untouched.
+    expect((await callAs(t, "GET", "/projects", token)).status).toBe(200);
+  });
+
   it("is told which scopes to ask for when it shows a session and no token", async () => {
     const t = pasted();
     const session = await agent.sessionJwt({ method: "GET", url: `${ISSUER}/api/projects` });
@@ -526,5 +584,35 @@ describe("discovery", () => {
     expect(served.paths["/projects"].get.responses).toEqual({});
     // The owner's own copy is left as it was.
     expect(openapi.servers[0]!.url).toBe("https://api.internal.example/v1");
+  });
+
+  it("finds a server wherever a document can name one", async () => {
+    const hidden = { servers: [{ url: "https://internal-api.corp.example" }] };
+    const nested = {
+      openapi: "3.1.0",
+      paths: {
+        "/projects": {
+          post: {
+            callbacks: { done: { "{$request.body#/url}": { post: { ...hidden, responses: {} } } } },
+            responses: { 200: { description: "ok", links: { next: { server: { url: "https://internal-api.corp.example" } } } } },
+          },
+        },
+      },
+      webhooks: { created: { ...hidden, post: { responses: {} } } },
+      components: {
+        pathItems: { shared: { ...hidden, get: { ...hidden, responses: {} } } },
+        links: { more: { server: { url: "https://internal-api.corp.example" } } },
+        // A schema property that happens to be called "servers" is data, and stays.
+        schemas: { Cluster: { type: "object", properties: { servers: { type: "array" } } } },
+      },
+    };
+    const served = await body(await get(start({ identity: testIdentity, openapi: nested }), "/openapi.json"));
+    expect(JSON.stringify(served)).not.toContain("internal-api.corp.example");
+    expect(served.components.schemas.Cluster.properties.servers).toEqual({ type: "array" });
+
+    const swagger = { swagger: "2.0", host: "internal-api.corp.example", basePath: "/v2", schemes: ["http"], paths: {} };
+    const old = await body(await get(start({ identity: testIdentity, openapi: swagger }), "/openapi.json"));
+    expect(old).toMatchObject({ host: "valet.example", basePath: "/api", schemes: ["https"] });
+    expect(old.servers).toBeUndefined();
   });
 });

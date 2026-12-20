@@ -5,6 +5,11 @@ function clean(key: string): string {
   return key.trim().replace(/^Bearer\s+/i, "");
 }
 
+/** A key goes out in a header, so it must be printable ASCII. A stray ellipsis or line break is not. */
+export function isSendable(key: string): boolean {
+  return key.length <= 4096 && /^[\x20-\x7E]+$/.test(key);
+}
+
 /** True when each person supplies their own key, which is the case unless the owner supplies one. */
 export function usesPastedKeys(ctx: Pick<Context, "upstream" | "credential">): boolean {
   return ctx.upstream !== null && ctx.credential === null;
@@ -40,10 +45,15 @@ export async function keyHint(ctx: Context, owner: string): Promise<string | nul
 }
 
 /** On approval: keep a pasted key, or make sure one is already there. Nothing to do when the owner supplies it. */
-export async function connectKey(ctx: Context, owner: string, pasted: string | null): Promise<"ok" | "missing" | "failed"> {
+export async function connectKey(
+  ctx: Context,
+  owner: string,
+  pasted: string | null,
+): Promise<"ok" | "missing" | "invalid" | "failed"> {
   if (!usesPastedKeys(ctx)) return "ok";
   const key = (pasted ?? "").trim();
   if (!key) return (await keyHint(ctx, owner)) ? "ok" : "missing";
+  if (!isSendable(key)) return "invalid";
   try {
     await storeKey(ctx, owner, key);
     return "ok";
@@ -54,4 +64,5 @@ export async function connectKey(ctx: Context, owner: string, pasted: string | n
 }
 
 export const KEY_MISSING = "Paste your API key to continue.";
+export const KEY_INVALID = "That does not look like an API key. Copy it again, with nothing before or after it.";
 export const KEY_NOT_STORED = "Your API key could not be stored securely, so nothing was approved. Try again.";

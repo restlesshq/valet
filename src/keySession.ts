@@ -7,10 +7,10 @@ import { ALGORITHMS } from "./jwt/assertion.js";
 
 const SESSION_TYPE = "valet-session+jwt";
 
-// With no sign-in configured, the pasted key is the identity. This cookie is how a browser
-// is remembered, so a person coming back sees their key as already connected.
+// With no sign-in configured, the pasted key is the identity, and this cookie remembers a browser.
+// `__Host-` means a browser only takes it from this exact host, so a sibling site cannot plant one.
 function cookieName(ctx: Pick<Context, "local">): string {
-  return ctx.local ? "valet_session" : "__Secure-valet_session";
+  return ctx.local ? "valet_session" : "__Host-valet_session";
 }
 
 /** Who is approving under key sign-in. `isNew` means this browser has not been seen before. */
@@ -19,12 +19,14 @@ export interface KeyApprover {
   isNew: boolean;
 }
 
+/** The cookie's value. Two cookies of the same name mean one was planted, so neither is used. */
 function readCookie(request: Request, name: string): string | null {
-  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
-    const [key, ...value] = part.trim().split("=");
-    if (key === name) return value.join("=");
-  }
-  return null;
+  const values = (request.headers.get("cookie") ?? "")
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith(`${name}=`))
+    .map((part) => part.slice(name.length + 1));
+  return values.length === 1 ? values[0]! : null;
 }
 
 /** The person this browser is remembered as, or a new one. A cookie that fails any check is ignored. */
@@ -56,7 +58,8 @@ export async function keySessionCookie(ctx: Context, personId: string): Promise<
     { iss: ctx.issuer, aud: ctx.issuer, sub: personId, iat: now, exp: now + seconds },
     { typ: SESSION_TYPE },
   );
-  const attributes = [`Path=${ctx.basePath || "/"}`, `Max-Age=${seconds}`, "HttpOnly", "SameSite=Lax"];
+  // `__Host-` requires the whole host as the path, and no Domain.
+  const attributes = ["Path=/", `Max-Age=${seconds}`, "HttpOnly", "SameSite=Lax"];
   if (!ctx.local) attributes.push("Secure");
   return `${cookieName(ctx)}=${jwt}; ${attributes.join("; ")}`;
 }

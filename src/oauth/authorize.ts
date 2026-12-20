@@ -3,10 +3,10 @@ import { base64url, randomBytes, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, splitScope } from "../http.js";
 import type { Person } from "../identity.js";
 import { keyApprover, keySessionCookie, type KeyApprover } from "../keySession.js";
-import { overAgentFetchLimit } from "../limit.js";
+import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
 import { resources } from "../token/accessToken.js";
-import { KEY_MISSING, KEY_NOT_STORED, connectKey, keyHint, usesPastedKeys } from "../vault.js";
+import { KEY_INVALID, KEY_MISSING, KEY_NOT_STORED, connectKey, keyHint, usesPastedKeys } from "../vault.js";
 import { isAgentClientId, redirectUriAllowed, resolveAgentClient, type AgentClient } from "./agentClient.js";
 import { isValidChallenge } from "./pkce.js";
 
@@ -53,7 +53,7 @@ async function validate(ctx: Context, request: Request, params: AuthParams): Pro
   });
   if (!isAgentClientId(params.client_id, ctx.local)) return refuse(400, "The client is not known here.");
   // Resolving an agent fetches a URL the caller chose.
-  if (await overAgentFetchLimit(ctx, request)) return refuse(429, "Too many requests. Try again in a minute.");
+  if (await agentChecksBlocked(ctx, request)) return refuse(429, "Too many requests. Try again in a minute.");
 
   let agent: AgentClient;
   try {
@@ -61,6 +61,7 @@ async function validate(ctx: Context, request: Request, params: AuthParams): Pro
   } catch (error) {
     // What our fetch of the agent's URL saw goes to the owner, never to the page.
     ctx.emit({ type: "agent.refused", where: "authorize", detail: error instanceof Error ? error.message : "error" });
+    await agentCheckFailed(ctx, request);
     return refuse(400, "This agent's client metadata could not be used.");
   }
   if (!params.redirect_uri || !redirectUriAllowed(agent, params.redirect_uri)) {
@@ -127,13 +128,14 @@ ${hidden}
 <ul>${rows}</ul>
 ${key}
 <div class="row">
-<button class="quiet" type="submit" name="action" value="deny">Deny</button>
+<button class="quiet" type="submit" name="action" value="deny" formnovalidate>Deny</button>
 <button type="submit" name="action" value="allow">Allow</button>
 </div>
 </form>
 <p class="muted">Only continue if you just asked this agent to connect. Access lasts until the agent disconnects, or ${days} days without use.</p>`,
-    // The form ends in a redirect to the agent, which the page's own rules must allow.
-    [new URL(params.redirect_uri).origin],
+    // The post ends at the agent, which may redirect again to anywhere. A browser holds the whole
+    // chain to `form-action`, so this one page goes without it.
+    true,
   );
 }
 
@@ -189,7 +191,10 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
 
   // The key is stored before the code exists, so no grant ever implies a key we failed to keep.
   const connected = await connectKey(ctx, person.id, form.get("api_key"));
-  if (connected === "missing") return consentPage(ctx, params, checked.agent, checked.scopes, person, KEY_MISSING);
+  if (connected === "missing" || connected === "invalid") {
+    const why = connected === "missing" ? KEY_MISSING : KEY_INVALID;
+    return consentPage(ctx, params, checked.agent, checked.scopes, person, why);
+  }
   if (connected === "failed") return notice(500, "Nothing was approved", KEY_NOT_STORED);
 
   const code = base64url(randomBytes(32));

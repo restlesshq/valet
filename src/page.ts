@@ -36,11 +36,11 @@ a { color: #111; }
 .error { padding: 10px 12px; border: 1px solid #b00020; color: #b00020; }
 `;
 
-/** A whole page. `body` is trusted HTML, so escape anything a caller supplied. `formTargets`
- *  are origins a form may end up at: a browser applies the rule to redirects after a post too. */
-export function page(status: number, title: string, body: string, formTargets: string[] = []): Response {
+/** A whole page. `body` is trusted HTML, so escape anything a caller supplied. `formLeaves` is
+ *  for a form whose post ends in a redirect to another site, which `form-action` would block. */
+export function page(status: number, title: string, body: string, formLeaves = false): Response {
   const nonce = base64url(randomBytes(16));
-  const formAction = ["'self'", ...formTargets].join(" ");
+  const formAction = formLeaves ? "" : " form-action 'self';";
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -67,7 +67,7 @@ ${body}
       "referrer-policy": "same-origin",
       "x-frame-options": "DENY",
       "x-content-type-options": "nosniff",
-      "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
+      "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}';${formAction} frame-ancestors 'none'; base-uri 'none'`,
     },
   });
 }

@@ -102,7 +102,9 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     const decision = await decide(t, { api_key: "sk_first_key" });
     expect(decision.status).toBe(303);
     const cookie = decision.headers.get("set-cookie")!;
-    expect(cookie).toMatch(/^__Secure-valet_session=/);
+    // `__Host-` is what stops a sibling site planting a cookie of its own here.
+    expect(cookie).toMatch(/^__Host-valet_session=/);
+    expect(cookie).not.toContain("Domain");
     for (const attribute of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=2592000"]) {
       expect(cookie).toContain(attribute);
     }
@@ -135,6 +137,23 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     expect(t.seen).toEqual(["Bearer sk_first_key", "Bearer sk_second_key"]);
   });
 
+  it("uses neither cookie when a browser sends two, since one of them was planted", async () => {
+    const t = start();
+    const mine = cookiePair(await decide(t, { api_key: "sk_first_key" }));
+    const theirs = cookiePair(await decide(t, { api_key: "sk_second_key" }));
+    expect(await (await consent(t, `${theirs}; ${mine}`)).text()).not.toContain("is connected");
+    expect((await decide(t, {}, `${theirs}; ${mine}`)).status).toBe(400);
+  });
+
+  it("refuses a pasted value that could not be sent as a key", async () => {
+    const t = start();
+    for (const pasted of ["sk_a\nb", "sk_abc\u2026", "sk_\u200babc"]) {
+      const response = await decide(t, { api_key: pasted });
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("That does not look like an API key.");
+    }
+  });
+
   it("treats a forged or expired cookie as a new browser", async () => {
     const t = start();
     const cookie = cookiePair(await decide(t, { api_key: "sk_first_key" }));
@@ -150,7 +169,7 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     const t = start();
     const decision = await decide(t, { api_key: "sk_first_key" });
     const token = await tokenFrom(t, decision);
-    const asCookie = `__Secure-valet_session=${token}`;
+    const asCookie = `__Host-valet_session=${token}`;
     expect(await (await consent(t, asCookie)).text()).not.toContain("is connected");
 
     const session = cookiePair(decision).split("=")[1]!;

@@ -1,7 +1,7 @@
 import type { Context } from "../config.js";
 import { base64url, randomBytes, sha256Hex } from "../encoding.js";
 import { BadRequest, oauthError, readForm, splitScope } from "../http.js";
-import { overAgentFetchLimit } from "../limit.js";
+import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { ClientAssertionError, verifyClientAssertion } from "../oauth/clientAssertion.js";
 import { verifyPkceS256 } from "../oauth/pkce.js";
@@ -16,7 +16,7 @@ async function identifyClient(ctx: Context, request: Request, form: URLSearchPar
   const assertion = form.get("client_assertion");
   if (!assertion || !ctx.canSignIn) return refused;
   // Checking an assertion fetches a URL the caller chose.
-  if (await overAgentFetchLimit(ctx, request)) return { ok: false, response: tooManyAgentFetches() };
+  if (await agentChecksBlocked(ctx, request)) return { ok: false, response: tooManyAgentFetches() };
   try {
     const { clientId } = await verifyClientAssertion({
       assertionType: form.get("client_assertion_type") ?? "",
@@ -32,6 +32,7 @@ async function identifyClient(ctx: Context, request: Request, form: URLSearchPar
   } catch (error) {
     const detail = error instanceof ClientAssertionError ? error.detail || error.message : "error";
     ctx.emit({ type: "agent.refused", where: "token", detail });
+    await agentCheckFailed(ctx, request);
     return refused;
   }
 }

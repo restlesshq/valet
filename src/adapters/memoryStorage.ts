@@ -140,6 +140,10 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
         counters.set(key, counter);
         return counter.total;
       },
+      async read(key) {
+        const counter = counters.get(key);
+        return counter && counter.expiresAt > now() ? counter.total : 0;
+      },
     },
   };
 }

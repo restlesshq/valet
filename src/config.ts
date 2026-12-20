@@ -70,7 +70,7 @@ export interface Limits {
   providerRegistrationsPerHourPerIp: number;
   /** Wrong codes allowed before a claim link stops working. */
   userCodeAttempts: number;
-  /** Requests a minute from one address that can cost a fetch of a URL the caller chose. */
+  /** Failed checks of an agent's documents or signature, a minute from one address, before it is cut off. */
   agentFetchesPerMinutePerIp: number;
 }
 
@@ -211,6 +211,10 @@ export function createContext(config: ValetConfig): Context {
       throw new Error("Valet: upstream.url must be an http or https URL.");
     }
     if (upstream.search || upstream.hash) throw new Error("Valet: upstream.url must not have a query or fragment.");
+    const header = config.upstream.auth?.header;
+    if (header !== undefined && !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(header)) {
+      throw new Error("Valet: upstream.auth.header is not a valid header name.");
+    }
   }
   const openapi = config.openapi;
   const keySignIn = !config.identity && !!config.upstream && !config.credential;

@@ -27,7 +27,32 @@ export async function overLimit(ctx: Context, request: Request, name: string, li
   }
 }
 
-/** The limit on requests that make Valet fetch a URL the caller chose. */
-export function overAgentFetchLimit(ctx: Context, request: Request): Promise<boolean> {
-  return overLimit(ctx, request, "agent-fetch", { windowSeconds: 60, perIp: ctx.limits.agentFetchesPerMinutePerIp });
+// Fetching an agent's documents means fetching a URL the caller chose. A source is cut off
+// after too many requests that failed that way. Ones that verify are never counted.
+async function strikeKey(ctx: Context, request: Request): Promise<{ key: string; expiresAt: Date } | null> {
+  const ip = ctx.clientIp(request);
+  if (!ip) return null;
+  const minute = Math.floor(ctx.nowSeconds() / 60);
+  return { key: `agent-strikes:${minute}:${await sha256Hex(ip)}`, expiresAt: new Date((minute + 1) * 60_000) };
+}
+
+/** True when this address has had too many agent checks fail in the last minute. */
+export async function agentChecksBlocked(ctx: Context, request: Request): Promise<boolean> {
+  try {
+    const strike = await strikeKey(ctx, request);
+    return !!strike && (await ctx.storage.counters.read(strike.key)) >= ctx.limits.agentFetchesPerMinutePerIp;
+  } catch (error) {
+    ctx.onError(error);
+    return false;
+  }
+}
+
+/** Record that a check of an agent's documents or signature failed for this address. */
+export async function agentCheckFailed(ctx: Context, request: Request): Promise<void> {
+  try {
+    const strike = await strikeKey(ctx, request);
+    if (strike) await ctx.storage.counters.increment(strike.key, strike.expiresAt);
+  } catch (error) {
+    ctx.onError(error);
+  }
 }

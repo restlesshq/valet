@@ -50,7 +50,10 @@ describe("memoryStorage", () => {
     const later = new Date(clock.ms + 60_000);
     expect(await Promise.all([counters.increment("a", later), counters.increment("a", later)])).toEqual([1, 2]);
     expect(await counters.increment("b", later)).toBe(1);
+    expect(await counters.read("a")).toBe(2);
+    expect(await counters.read("never")).toBe(0);
     clock.advance(61);
+    expect(await counters.read("a")).toBe(0);
     expect(await counters.increment("a", new Date(clock.ms + 60_000))).toBe(1);
   });
 

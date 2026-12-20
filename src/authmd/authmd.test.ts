@@ -141,6 +141,7 @@ describe("claiming an anonymous registration", () => {
     const response = await t.claimPage(block, ALICE);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(response.headers.get("content-security-policy")).toContain("form-action 'self';");
     // Under "no-referrer" a browser posts the form with "Origin: null", and it is refused.
     expect(response.headers.get("referrer-policy")).toBe("same-origin");
     const html = await response.text();

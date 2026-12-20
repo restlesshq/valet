@@ -153,6 +153,8 @@ export interface RegistrationStore {
 export interface CounterStore {
   /** Add one and return the new total. This must be atomic. */
   increment(key: string, expiresAt: Date): Promise<number>;
+  /** The current total, or 0 for a counter that does not exist or has expired. */
+  read(key: string): Promise<number>;
 }
 
 /** Plug point: everything Valet remembers between requests. */

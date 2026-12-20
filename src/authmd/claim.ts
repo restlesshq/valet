@@ -4,7 +4,7 @@ import { BadRequest, json, readForm, readJson } from "../http.js";
 import type { Person } from "../identity.js";
 import type { ClaimAttempt, Registration } from "../storage.js";
 import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
-import { KEY_MISSING, KEY_NOT_STORED, connectKey, keyHint, usesPastedKeys } from "../vault.js";
+import { KEY_INVALID, KEY_MISSING, KEY_NOT_STORED, connectKey, isSendable, keyHint, usesPastedKeys } from "../vault.js";
 import { profileError } from "./register.js";
 import { codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
 
@@ -166,9 +166,10 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   if (!isIntendedPerson(person, registration)) return wrongAccount(person);
 
   // A missing key is asked for before the code is tried, so it does not cost one of the tries.
-  const pastedKey = form.get("api_key");
-  if (usesPastedKeys(ctx) && !(pastedKey ?? "").trim() && !(await keyHint(ctx, person.id))) {
-    return claimForm(ctx, open, person, token!, KEY_MISSING);
+  const pastedKey = (form.get("api_key") ?? "").trim();
+  if (usesPastedKeys(ctx)) {
+    if (!pastedKey && !(await keyHint(ctx, person.id))) return claimForm(ctx, open, person, token!, KEY_MISSING);
+    if (pastedKey && !isSendable(pastedKey)) return claimForm(ctx, open, person, token!, KEY_INVALID);
   }
 
   // Every submission counts, right or wrong: six digits are only safe behind a lockout.
