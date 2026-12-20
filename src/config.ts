@@ -47,6 +47,8 @@ export interface Lifetimes {
   /** How long an auth.md identity assertion can be exchanged for tokens. */
   identityAssertionSeconds: number;
   authCodeSeconds: number;
+  /** How long a browser is remembered when the pasted key is the sign-in. */
+  keySessionSeconds: number;
   /** A refresh token unused for this long stops working. */
   refreshTokenSeconds: number;
   claimWindowSeconds: number;
@@ -92,7 +94,8 @@ export interface ValetConfig {
   scopes: Scope[];
   storage: Storage;
   keys: Keys;
-  /** Without it nobody can approve, so only WAG and anonymous agents get in. */
+  /** Who is approving. Without it the pasted API key is the sign-in, and auth.md's
+   *  email and provider flows are off, because nobody's email is ever verified. */
   identity?: Identity;
   /** Let agents register with no person behind them, limited to these read scopes. */
   anonymous?: { scopes: string[] };
@@ -123,6 +126,7 @@ const DEFAULT_LIFETIMES: Lifetimes = {
   accessTokenSeconds: 300,
   identityAssertionSeconds: 3600,
   authCodeSeconds: 60,
+  keySessionSeconds: 30 * 24 * 3600,
   refreshTokenSeconds: 30 * 24 * 3600,
   claimWindowSeconds: 24 * 3600,
   userCodeSeconds: 600,
@@ -153,6 +157,10 @@ export interface Context {
   storage: Storage;
   keys: Keys;
   identity: Identity | null;
+  /** True when the pasted key is the sign-in: no identity plug-in, and each person brings a key. */
+  keySignIn: boolean;
+  /** True when a Personal Agent can sign a person in, by either means. */
+  canSignIn: boolean;
   anonymousScopes: string[] | null;
   upstream: Upstream | null;
   credential: CredentialSource | null;
@@ -205,6 +213,7 @@ export function createContext(config: ValetConfig): Context {
     if (upstream.search || upstream.hash) throw new Error("Valet: upstream.url must not have a query or fragment.");
   }
   const openapi = config.openapi;
+  const keySignIn = !config.identity && !!config.upstream && !config.credential;
   const local = config.issuer.startsWith("http:");
   const now = config.now ?? (() => new Date());
   const onEvent = config.onEvent;
@@ -220,6 +229,8 @@ export function createContext(config: ValetConfig): Context {
     storage: config.storage,
     keys: config.keys,
     identity: config.identity ?? null,
+    keySignIn,
+    canSignIn: keySignIn || !!config.identity,
     anonymousScopes,
     upstream: config.upstream ?? null,
     credential: config.credential ?? null,

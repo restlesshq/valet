@@ -38,7 +38,7 @@ const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
   "/.well-known/oauth-protected-resource": { GET: async (ctx) => publicJson(resourceMetadata(ctx)) },
   // Host-root discovery: the document speaks for a whole host, so a path mount does not serve it.
   "/.well-known/poppy.json": {
-    GET: async (ctx) => (ctx.identity && ctx.basePath === "" ? publicJson(poppyDocument(ctx)) : notFound()),
+    GET: async (ctx) => (ctx.canSignIn && ctx.basePath === "" ? publicJson(poppyDocument(ctx)) : notFound()),
   },
   "/openapi.json": {
     GET: async (ctx) => {

@@ -2,6 +2,7 @@ import type { Context } from "../config.js";
 import { base64url, randomBytes, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, splitScope } from "../http.js";
 import type { Person } from "../identity.js";
+import { keyApprover, keySessionCookie, type KeyApprover } from "../keySession.js";
 import { overAgentFetchLimit } from "../limit.js";
 import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
 import { resources } from "../token/accessToken.js";
@@ -119,7 +120,7 @@ async function consentPage(
     // The name is what the agent calls itself. The domain is where its identity was fetched from.
     `${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
 <p><strong>${escapeHtml(name)}</strong>, an AI agent at <strong>${escapeHtml(domain)}</strong>, is asking for the access below.</p>
-<p class="muted">You are signed in as ${escapeHtml(person.email ?? person.id)}.</p>
+${ctx.keySignIn ? "" : `<p class="muted">You are signed in as ${escapeHtml(person.email ?? person.id)}.</p>`}
 <form method="post" action="${escapeHtml(`${ctx.issuer}/oauth/authorize`)}">
 ${hidden}
 <h2>Allow it to</h2>
@@ -136,22 +137,29 @@ ${key}
   );
 }
 
+/** Who is approving: the signed-in person, or under key sign-in whoever this browser is. */
+async function approver(ctx: Context, request: Request): Promise<KeyApprover | null> {
+  if (!ctx.identity) return keyApprover(ctx, request);
+  const person = await ctx.identity.current(request);
+  return person ? { person, isNew: false } : null;
+}
+
 /** GET /oauth/authorize: check the request, make sure someone is signed in, and ask them. */
 export async function authorizePage(ctx: Context, request: Request): Promise<Response> {
-  if (!ctx.identity) return notice(404, "Not found", "This page does not exist.");
+  if (!ctx.canSignIn) return notice(404, "Not found", "This page does not exist.");
   const params = readParams(new URL(request.url).searchParams);
   const checked = await validate(ctx, request, params);
   if (!checked.ok) return checked.response;
 
-  const person = await ctx.identity.current(request);
-  if (!person) return redirect(ctx.identity.signInUrl(`${ctx.issuer}/oauth/authorize?${queryOf(params)}`));
+  const who = await approver(ctx, request);
+  if (!who) return redirect(ctx.identity!.signInUrl(`${ctx.issuer}/oauth/authorize?${queryOf(params)}`));
   // Shown on every request. Remembering consent would let a forwarded link sign an agent in.
-  return consentPage(ctx, params, checked.agent, checked.scopes, person);
+  return consentPage(ctx, params, checked.agent, checked.scopes, who.person);
 }
 
 /** POST /oauth/authorize: the person chose. Only this mints a code, so a silent grant is impossible. */
 export async function authorizeDecision(ctx: Context, request: Request): Promise<Response> {
-  if (!ctx.identity) return notice(404, "Not found", "This page does not exist.");
+  if (!ctx.canSignIn) return notice(404, "Not found", "This page does not exist.");
   const site = request.headers.get("sec-fetch-site");
   if (request.headers.get("origin") !== new URL(ctx.issuer).origin || (site && site !== "same-origin")) {
     return notice(403, "This request was refused", "Approve or deny from the page your agent sent you to.");
@@ -168,8 +176,9 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
   const checked = await validate(ctx, request, params);
   if (!checked.ok) return checked.response;
 
-  const person = await ctx.identity.current(request);
-  if (!person) return signedOut(ctx.identity.signInUrl(`${ctx.issuer}/oauth/authorize?${queryOf(params)}`));
+  const who = await approver(ctx, request);
+  if (!who) return signedOut(ctx.identity!.signInUrl(`${ctx.issuer}/oauth/authorize?${queryOf(params)}`));
+  const { person } = who;
 
   // The agent gets the scopes it asked for that were left ticked. None ticked is a decline.
   const ticked = new Set(form.getAll("grant_scope"));
@@ -195,7 +204,10 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
     expiresAt: new Date(ctx.now().getTime() + ctx.lifetimes.authCodeSeconds * 1000),
   });
   ctx.emit({ type: "signin.approved", clientId: checked.agent.clientId, personId: person.id, scopes });
-  return redirectBack(ctx, params.redirect_uri, params.state, { code });
+  const back = redirectBack(ctx, params.redirect_uri, params.state, { code });
+  // A browser seen for the first time is remembered, so its key shows as connected next time.
+  if (ctx.keySignIn && who.isNew) back.headers.append("set-cookie", await keySessionCookie(ctx, person.id));
+  return back;
 }
 
 /** A 429 in the token endpoint's JSON shape, for the same limit. */

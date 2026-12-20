@@ -14,7 +14,7 @@ type Client = { ok: true; clientId: string } | { ok: false; response: Response }
 async function identifyClient(ctx: Context, request: Request, form: URLSearchParams): Promise<Client> {
   const refused = { ok: false as const, response: oauthError("invalid_client", "Client authentication failed.", 401) };
   const assertion = form.get("client_assertion");
-  if (!assertion || !ctx.identity) return refused;
+  if (!assertion || !ctx.canSignIn) return refused;
   // Checking an assertion fetches a URL the caller chose.
   if (await overAgentFetchLimit(ctx, request)) return { ok: false, response: tooManyAgentFetches() };
   try {

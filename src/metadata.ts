@@ -17,12 +17,13 @@ export function metadata(ctx: Context): Record<string, unknown> {
     token_endpoint: urls.token,
     jwks_uri: urls.jwks,
     // The jwt-bearer grant needs no client. A Personal Agent signs in with its own key.
-    token_endpoint_auth_methods_supported: ["none", ...(canApprove ? ["private_key_jwt"] : [])],
+    token_endpoint_auth_methods_supported: ["none", ...(ctx.canSignIn ? ["private_key_jwt"] : [])],
     grant_types_supported: [
       JWT_BEARER_GRANT,
-      ...(canApprove ? [CLAIM_GRANT, "authorization_code", "refresh_token"] : []),
+      ...(canApprove ? [CLAIM_GRANT] : []),
+      ...(ctx.canSignIn ? ["authorization_code", "refresh_token"] : []),
     ],
-    response_types_supported: canApprove ? ["code"] : [],
+    response_types_supported: ctx.canSignIn ? ["code"] : [],
     scopes_supported: ctx.scopes.map((scope) => scope.name),
     resource: ctx.resource,
     authorization_servers: [ctx.issuer],
@@ -31,7 +32,7 @@ export function metadata(ctx: Context): Record<string, unknown> {
 
   // What a Personal Agent needs to sign a person in (Poppy 4). The issuer must list each
   // resource back, or an agent that found us through one refuses us.
-  if (canApprove) {
+  if (ctx.canSignIn) {
     Object.assign(document, {
       authorization_endpoint: urls.authorize,
       revocation_endpoint: urls.revoke,

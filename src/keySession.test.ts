@@ -1,0 +1,187 @@
+import { beforeAll, describe, expect, it } from "vitest";
+
+import { sha256Base64url } from "./encoding.js";
+import { ISSUER, JWT_BEARER, body, setup } from "./testing/harness.js";
+import { makeTestAgent, serveAgents, type TestAgent } from "./testing/testAgent.js";
+
+const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+let agent: TestAgent;
+let clock: ReturnType<typeof setup>["clock"];
+
+beforeAll(async () => {
+  agent = await makeTestAgent({ audience: ISSUER, now: () => clock.seconds() });
+});
+
+/** The smallest useful setup: an API to forward to, and nothing else. No sign-in is configured. */
+function start(options: Parameters<typeof setup>[0] = {}) {
+  const seen: string[] = [];
+  const t = setup({
+    upstream: { url: "https://api.internal.example" },
+    upstreamFetch: (async (_input: RequestInfo | URL, init: RequestInit = {}) => {
+      seen.push(new Headers(init.headers).get("authorization") ?? "");
+      return Response.json({ ok: true });
+    }) as typeof fetch,
+    agentFetch: serveAgents(agent),
+    ...options,
+  });
+  clock = t.clock;
+  return { ...t, seen };
+}
+type Started = ReturnType<typeof start>;
+
+async function params(extra: Record<string, string> = {}) {
+  return new URLSearchParams({
+    response_type: "code",
+    client_id: agent.clientId,
+    redirect_uri: agent.redirectUri,
+    code_challenge: await sha256Base64url(VERIFIER),
+    code_challenge_method: "S256",
+    scope: "api.read",
+    ...extra,
+  });
+}
+
+const consent = async (t: Started, cookie?: string) =>
+  t.valet.handle(new Request(`${ISSUER}/oauth/authorize?${await params()}`, { headers: cookie ? { cookie } : {} }));
+
+async function decide(t: Started, fields: Record<string, string>, cookie?: string) {
+  return t.valet.handle(
+    new Request(`${ISSUER}/oauth/authorize`, {
+      method: "POST",
+      headers: { origin: ISSUER, ...(cookie ? { cookie } : {}) },
+      body: await params({ action: "allow", grant_scope: "api.read", ...fields }),
+    }),
+  );
+}
+
+/** The `name=value` part of a Set-Cookie header: what a browser would send back. */
+const cookiePair = (response: Response) => response.headers.get("set-cookie")!.split(";")[0]!;
+
+async function tokenFrom(t: Started, decision: Response) {
+  const code = new URL(decision.headers.get("location")!).searchParams.get("code")!;
+  const exchanged = await t.token({
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: agent.redirectUri,
+    code_verifier: VERIFIER,
+    ...(await agent.assertion()),
+  });
+  return (await body(exchanged)).access_token as string;
+}
+
+async function callApi(t: Started, token: string) {
+  const session = await agent.sessionJwt({ method: "GET", url: `${ISSUER}/api/projects`, accessToken: token });
+  return t.valet.handle(
+    new Request(`${ISSUER}/api/projects`, {
+      headers: { authorization: `Bearer ${token}`, "poppy-session": session, "poppy-version": "1.0" },
+    }),
+  );
+}
+
+describe("sign-in with no sign-in configured: the pasted key is the identity", () => {
+  it("asks whoever opens the page for their key, with no sign-in step", async () => {
+    const t = start();
+    const response = await consent(t);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('name="api_key" autocomplete="off" required');
+    expect(html).not.toContain("You are signed in as");
+  });
+
+  it("approves nothing without a key", async () => {
+    const t = start();
+    const response = await decide(t, {});
+    expect(response.status).toBe(400);
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(await response.text()).toContain("Paste your API key to continue.");
+  });
+
+  it("lets the agent call the API with the pasted key, and remembers the browser", async () => {
+    const t = start();
+    const decision = await decide(t, { api_key: "sk_first_key" });
+    expect(decision.status).toBe(303);
+    const cookie = decision.headers.get("set-cookie")!;
+    expect(cookie).toMatch(/^__Secure-valet_session=/);
+    for (const attribute of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=2592000"]) {
+      expect(cookie).toContain(attribute);
+    }
+
+    const token = await tokenFrom(t, decision);
+    expect((await callApi(t, token)).status).toBe(200);
+    expect(t.seen).toEqual(["Bearer sk_first_key"]);
+    expect((await t.valet.verifyAccessToken(token))?.sub).toMatch(/^person:key_/);
+  });
+
+  it("shows a returning browser its key as connected, and keeps it when the field is blank", async () => {
+    const t = start();
+    const cookie = cookiePair(await decide(t, { api_key: "sk_first_key" }));
+
+    expect(await (await consent(t, cookie)).text()).toContain("A key ending in <strong>_key</strong> is connected");
+    const again = await decide(t, {}, cookie);
+    expect(again.status).toBe(303);
+    // Already remembered, so no new cookie is set.
+    expect(again.headers.get("set-cookie")).toBeNull();
+    await callApi(t, await tokenFrom(t, again));
+    expect(t.seen).toEqual(["Bearer sk_first_key"]);
+  });
+
+  it("keeps two browsers' keys apart", async () => {
+    const t = start();
+    const first = await decide(t, { api_key: "sk_first_key" });
+    const second = await decide(t, { api_key: "sk_second_key" });
+    await callApi(t, await tokenFrom(t, first));
+    await callApi(t, await tokenFrom(t, second));
+    expect(t.seen).toEqual(["Bearer sk_first_key", "Bearer sk_second_key"]);
+  });
+
+  it("treats a forged or expired cookie as a new browser", async () => {
+    const t = start();
+    const cookie = cookiePair(await decide(t, { api_key: "sk_first_key" }));
+    const forged = `${cookie.slice(0, -4)}AAAA`;
+    expect(await (await consent(t, forged)).text()).not.toContain("is connected");
+    expect((await decide(t, {}, forged)).status).toBe(400);
+
+    t.clock.advance(31 * 24 * 3600);
+    expect(await (await consent(t, cookie)).text()).not.toContain("is connected");
+  });
+
+  it("does not take one of its own tokens for the cookie, or the cookie for a token", async () => {
+    const t = start();
+    const decision = await decide(t, { api_key: "sk_first_key" });
+    const token = await tokenFrom(t, decision);
+    const asCookie = `__Secure-valet_session=${token}`;
+    expect(await (await consent(t, asCookie)).text()).not.toContain("is connected");
+
+    const session = cookiePair(decision).split("=")[1]!;
+    expect(await t.valet.verifyAccessToken(session)).toBeNull();
+    const asAssertion = await t.token({ grant_type: JWT_BEARER, assertion: session });
+    expect((await body(asAssertion)).error).toBe("invalid_grant");
+  });
+
+  it("leaves auth.md's email flows off, since nobody's email is verified", async () => {
+    const t = start();
+    const registration = await t.postJson("/agent/identity", { type: "service_auth", login_hint: "alice@example.com" });
+    expect((await body(registration)).error).toBe("service_auth_not_enabled");
+    const metadata = t.valet.metadata();
+    expect(metadata.authorization_endpoint).toBe(`${ISSUER}/oauth/authorize`);
+    expect(metadata.grant_types_supported).toEqual([JWT_BEARER, "authorization_code", "refresh_token"]);
+    expect(metadata.agent_auth).toBeUndefined();
+  });
+
+  it("is not used when the owner supplies the credential, or on a plain http issuer's cookie", async () => {
+    const owned = start({ credential: async () => "sk_owner_key" });
+    expect((await consent(owned)).status).toBe(404);
+
+    const local = start({ issuer: "http://localhost:4000" });
+    const decision = await local.valet.handle(
+      new Request("http://localhost:4000/oauth/authorize", {
+        method: "POST",
+        headers: { origin: "http://localhost:4000" },
+        body: await params({ action: "allow", grant_scope: "api.read", api_key: "sk_first_key" }),
+      }),
+    );
+    expect(decision.headers.get("set-cookie")).toMatch(/^valet_session=/);
+    expect(decision.headers.get("set-cookie")).not.toContain("Secure");
+  });
+});
