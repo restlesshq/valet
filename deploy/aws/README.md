@@ -21,13 +21,14 @@ When a person pastes their key, Valet asks KMS to lock it and hands the locked f
 
 - The encryption key refuses to open a locked key (`kms:Decrypt`, `kms:ReEncryptFrom`).
 - The signing key refuses to sign (`kms:Sign`), so nobody else can mint a pass.
-- The table refuses to read or write rows. A row can stand for an approved sign-in, so writing one would be as good as minting a pass.
+- The table refuses to read or write rows, and to be exported, backed up or restored into a copy. A row can stand for an approved sign-in, so writing one would be as good as minting a pass.
 
 The role itself only works from inside this one function. Another function given the same role, or the role's credentials used anywhere else, reaches neither the keys nor the table.
 
 That still leaves people who can change the rules, and you should know who they are:
 
 - Anyone who may edit a key policy or the table's policy (`kms:PutKeyPolicy`, `dynamodb:PutResourcePolicy`). AWS records it in CloudTrail when they do.
+- Anyone who may edit the function's role: remove the policy that ties it to this function (`iam:DeleteRolePolicy`, `iam:PutRolePolicy`), or change who may assume it (`iam:UpdateAssumeRolePolicy`).
 - Anyone who can change the function: its code, its settings (`TABLE_NAME` could be pointed at another table), or its layers.
 - Anyone who can change the API Gateway integration, which sees a pasted key before it is locked.
 - Anyone who can disable or schedule deletion of a key. That opens nothing, but everyone would have to approve again.
@@ -84,6 +85,8 @@ Valet's address always comes from this setting. It is never read from a request.
 API Gateway lets through 50 requests a second, with bursts of 100, and tells callers beyond that to slow down. Change the `RequestsPerSecond` and `RequestBurst` parameters to suit your API.
 
 ## Taking it down
+
+Point-in-time recovery is on for the table, but restoring or exporting it is refused to everyone by the table's own policy. To restore, an administrator first edits that policy, which is logged.
 
 The table is protected against deletion, so deleting the stack stops there. Switch off deletion protection on the table first if you mean to remove everything. The two KMS keys are not deleted at once: AWS holds them for 30 days in case you change your mind.
 

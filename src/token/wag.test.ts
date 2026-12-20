@@ -282,6 +282,17 @@ describe("the workload authorization grant", () => {
     expect(responses.filter((response) => response.status === 200)).toHaveLength(2);
   });
 
+  it("does not spend an assertion it refuses at the cap", async () => {
+    const full = setup({ platforms: [platform({ maxAgents: 1 })] });
+    await grant(full, await acme.sign(claims(full, { sub: "first" })));
+    const assertion = await acme.sign(claims(full, { sub: "second" }));
+    const description = await refusal(await grant(full, assertion), "invalid_grant");
+    expect(description).toMatch(/limit of agents/);
+    // The admin raises the limit. The same assertion, still in date, now works.
+    full.storage.platforms.findByIssuer = async () => [platform({ maxAgents: 2 })];
+    expect((await grant(full, assertion)).status).toBe(200);
+  });
+
   it("caps new agents for a platform, and still serves the ones it knows", async () => {
     const t = setup({ platforms: [platform({ maxAgents: 1 })] });
     expect((await grant(t, await acme.sign(claims(t, { sub: "first" })))).status).toBe(200);

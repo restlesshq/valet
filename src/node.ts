@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import { setClientIp } from "./clientIp.js";
+import { isPrivateAddress } from "./trust.js";
 import type { Valet } from "./valet.js";
 
 export { adapterClientIp } from "./clientIp.js";
@@ -12,6 +13,21 @@ export interface NodeListenerOptions {
   origin: string;
   /** Told of a failure in the adapter itself. Failures inside Valet go to the config's `onError`. */
   onError?: (error: unknown) => void;
+  /** Behind a proxy, the header that proxy sets with the caller's address, such as
+   *  "x-forwarded-for". Its last entry is used: the one the proxy nearest to Valet wrote. */
+  clientIpHeader?: string;
+}
+
+/** The caller's address, or nothing when all that can be seen is a proxy. */
+function clientAddress(req: IncomingMessage, header: string | undefined): string | undefined {
+  if (header) {
+    const value = req.headers[header.toLowerCase()];
+    return (Array.isArray(value) ? value.join(",") : value)?.split(",").pop()?.trim() || undefined;
+  }
+  // A connection from this machine or a private network is a proxy, not a caller. Treating it
+  // as one would put every caller under one address, and one of them could use up its limits.
+  const peer = req.socket.remoteAddress;
+  return peer && !isPrivateAddress(peer) ? peer : undefined;
 }
 
 /** Turns a Valet into a listener for `http.createServer`, or a route in an existing Node app. */
@@ -42,8 +58,8 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions) {
     }
 
     try {
-      // The address comes from the socket. Behind a proxy, set `clientIp` to read the proxy's header.
-      if (req.socket.remoteAddress) setClientIp(request, req.socket.remoteAddress);
+      const address = clientAddress(req, options.clientIpHeader);
+      if (address) setClientIp(request, address);
 
       const response = await valet.handle(request);
       res.statusCode = response.status;

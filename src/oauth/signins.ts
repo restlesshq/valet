@@ -28,6 +28,12 @@ export function carriedIn(secret: string): string | undefined {
   return dot === -1 ? undefined : secret.slice(dot + 1);
 }
 
+/** False once the person or the agent behind a pass has been signed out everywhere. */
+export async function isCurrentPass(ctx: Context, personId: string, clientId: string, generation: Grant["generation"]): Promise<boolean> {
+  const now = await currentGeneration(ctx, personId, clientId);
+  return now.person === generation.person && now.client === generation.client;
+}
+
 /** End a sign-in. Its refresh tokens stop working, and so do the passes already issued from it. */
 export async function endSignIn(ctx: Context, family: string): Promise<void> {
   await ctx.storage.counters.increment(`signin-ended:${family}`, later(ctx, ctx.lifetimes.refreshTokenSeconds));
@@ -52,6 +58,11 @@ export async function endIfReused(ctx: Context, secret: string, hash: string): P
 
 const personKey = async (id: string) => `signin-generation:person:${await sha256Hex(id)}`;
 const clientKey = async (id: string) => `signin-generation:client:${await sha256Hex(id)}`;
+
+/** How many times this person has been signed out of everything. */
+export async function personGeneration(ctx: Context, personId: string): Promise<number> {
+  return ctx.storage.counters.read(await personKey(personId));
+}
 
 /** The generation a new sign-in for this person and agent belongs to. */
 export async function currentGeneration(ctx: Context, personId: string, clientId: string): Promise<Grant["generation"]> {

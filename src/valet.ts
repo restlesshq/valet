@@ -9,6 +9,7 @@ import { forwardedOpenApi, hasListedApi, poppyDocument } from "./poppy/document.
 import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
 import { signOutEverywhere } from "./oauth/signins.js";
 import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
+import { callerOf } from "./token/caller.js";
 import { tokenEndpoint } from "./token/endpoint.js";
 import { revokeEndpoint } from "./token/poppy.js";
 
@@ -17,10 +18,10 @@ export interface Valet {
   handle(request: Request): Promise<Response>;
   /** The authorization server metadata, for a host that serves it elsewhere. */
   metadata(): Record<string, unknown>;
-  /** Check an access token this Valet issued. Null when it does not verify. */
+  /** Check a pass this Valet issued. Null when it does not verify, or what it stood for has ended. */
   verifyAccessToken(token: string): Promise<AccessTokenClaims | null>;
-  /** End every sign-in of a person, or of an agent, by ID. For a disconnect button, a password
-   *  reset, or an agent whose key leaked. Passes already issued run out within their lifetime. */
+  /** End every sign-in of a person (Poppy and auth.md), or of an agent (Poppy), by ID. For a
+   *  disconnect button, a password reset, or an agent whose key leaked. Their passes stop working at once. */
   signOut(who: { person?: string; client?: string }): Promise<void>;
 }
 
@@ -102,7 +103,11 @@ export function createValet(config: ValetConfig): Valet {
       }
     },
     metadata: () => metadata(ctx),
-    verifyAccessToken: (token) => verifyAccessToken(ctx, token),
+    async verifyAccessToken(token) {
+      // The same answer the forwarder gives: a pass whose sign-in has ended is not valid here either.
+      const claims = await verifyAccessToken(ctx, token);
+      return claims && (await callerOf(ctx, claims)) ? claims : null;
+    },
     signOut: (who) => signOutEverywhere(ctx, who),
   };
 }

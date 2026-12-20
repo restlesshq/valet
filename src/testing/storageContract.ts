@@ -167,10 +167,10 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
     it("keeps agents by platform and subject together, and counts them per platform", async () => {
       const { storage } = await make();
       const [one, two] = [`p${unique()}`, `p${unique()}`];
-      await storage.agents.seen(one, "agent/1", later(0));
-      await storage.agents.seen(one, "agent/1", later(60));
-      await storage.agents.seen(one, "agent/2", later(0));
-      await storage.agents.seen(two, "agent/1", later(0));
+      await storage.agents.admit(one, "agent/1", later(0));
+      await storage.agents.admit(one, "agent/1", later(60));
+      await storage.agents.admit(one, "agent/2", later(0));
+      await storage.agents.admit(two, "agent/1", later(0));
       expect(await storage.agents.count(one)).toBe(2);
       expect(await storage.agents.count(two)).toBe(1);
       expect(await storage.agents.find(one, "agent/1")).toEqual({
@@ -180,6 +180,42 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
         lastSeenAt: later(60),
       });
       expect(await storage.agents.find(two, "agent/2")).toBeNull();
+    });
+
+    it("holds a platform to its cap when many new agents arrive together", async () => {
+      const { storage } = await make();
+      const platform = `p${unique()}`;
+      const admitted = await Promise.all(
+        Array.from({ length: 12 }, (_, i) => storage.agents.admit(platform, `agent-${i}`, later(0), 2)),
+      );
+      expect(admitted.filter(Boolean)).toHaveLength(2);
+      expect(await storage.agents.count(platform)).toBe(2);
+    });
+
+    it("counts one agent once however many of its requests arrive together, and knows it afterwards", async () => {
+      const { storage } = await make();
+      const platform = `p${unique()}`;
+      const same = await Promise.all(Array.from({ length: 6 }, () => storage.agents.admit(platform, "agent-1", later(0), 1)));
+      expect(same.every(Boolean)).toBe(true);
+      expect(await storage.agents.count(platform)).toBe(1);
+      // Full for anyone new, and still open to the agent it knows.
+      expect(await storage.agents.admit(platform, "agent-2", later(0), 1)).toBe(false);
+      expect(await storage.agents.admit(platform, "agent-1", later(60), 1)).toBe(true);
+      expect((await storage.agents.find(platform, "agent-1"))?.lastSeenAt).toEqual(later(60));
+    });
+
+    it("lets new agents in again when the cap is raised, however many were refused before", async () => {
+      const { storage } = await make();
+      const platform = `p${unique()}`;
+      expect(await storage.agents.admit(platform, "agent-1", later(0), 1)).toBe(true);
+      for (let i = 0; i < 20; i++) expect(await storage.agents.admit(platform, `refused-${i}`, later(0), 1)).toBe(false);
+      expect(await storage.agents.admit(platform, "agent-2", later(0), 3)).toBe(true);
+      expect(await storage.agents.admit(platform, "agent-3", later(0), 3)).toBe(true);
+      expect(await storage.agents.admit(platform, "agent-4", later(0), 3)).toBe(false);
+      expect(await storage.agents.count(platform)).toBe(3);
+      // With no cap, everyone is let in and still counted.
+      expect(await storage.agents.admit(platform, "agent-5", later(0))).toBe(true);
+      expect(await storage.agents.count(platform)).toBe(4);
     });
 
     it("keeps one stored credential per owner, until it is deleted", async () => {

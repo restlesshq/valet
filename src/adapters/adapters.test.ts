@@ -68,8 +68,8 @@ describe("memoryStorage", () => {
   it("keeps agents apart by platform and subject together", async () => {
     const { agents } = memoryStorage();
     const at = new Date();
-    await agents.seen("one", "a:b", at);
-    await agents.seen("one:a", "b", at);
+    await agents.admit("one", "a:b", at);
+    await agents.admit("one:a", "b", at);
     expect(await agents.count("one")).toBe(1);
     expect(await agents.find("one", "b")).toBeNull();
   });

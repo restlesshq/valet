@@ -4,7 +4,6 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
-  QueryCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 
@@ -23,6 +22,8 @@ export interface DynamoStorageOptions {
 }
 
 const SK = "-";
+/** Sorts apart from every agent, whose sort key is a hex digest. */
+const COUNT_SK = "#count";
 // DynamoDB removes expired items late, sometimes by days. This only bounds what is kept, and
 // every expiry that matters is checked again by the code that reads the record.
 const KEEP_AFTER_EXPIRY_SECONDS = 3600;
@@ -130,29 +131,58 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         return get<Agent>(`agents#${platformId}`, await sha256Hex(subject));
       },
       async count(platformId) {
-        let total = 0;
-        let start: Record<string, unknown> | undefined;
-        do {
-          const page = await db.send(
-            new QueryCommand({
-              TableName,
-              KeyConditionExpression: "pk = :pk",
-              ExpressionAttributeValues: { ":pk": `agents#${platformId}` },
-              Select: "COUNT",
-              ConsistentRead: true,
-              ExclusiveStartKey: start,
-            }),
-          );
-          total += page.Count ?? 0;
-          start = page.LastEvaluatedKey;
-        } while (start);
-        return total;
+        // Kept as one number beside the agents, so the cap never depends on reading every row.
+        const { Item } = await db.send(
+          new GetCommand({ TableName, Key: { pk: `agents#${platformId}`, sk: COUNT_SK }, ConsistentRead: true }),
+        );
+        return Number(Item?.total ?? 0);
       },
-      async seen(platformId, subject, at) {
+      async admit(platformId, subject, at, max) {
         const key = { pk: `agents#${platformId}`, sk: await sha256Hex(subject) };
         const existing = await get<Agent>(key.pk, key.sk);
-        const agent: Agent = { platformId, subject, firstSeenAt: existing?.firstSeenAt ?? at, lastSeenAt: at };
-        await db.send(new PutCommand({ TableName, Item: { ...key, data: encode(agent) } }));
+        if (existing) {
+          const seen: Agent = { ...existing, lastSeenAt: at };
+          await db.send(new PutCommand({ TableName, Item: { ...key, data: encode(seen) } }));
+          return true;
+        }
+        // A new agent takes a place in the count first, and the count refuses to pass the cap.
+        // That one conditional write is what holds the cap when many arrive together.
+        const countKey = { pk: key.pk, sk: COUNT_SK };
+        try {
+          await db.send(
+            new UpdateCommand({
+              TableName,
+              Key: countKey,
+              UpdateExpression: "ADD #total :one",
+              ...(max === undefined ? {} : { ConditionExpression: "attribute_not_exists(#total) OR #total < :max" }),
+              ExpressionAttributeNames: { "#total": "total" },
+              ExpressionAttributeValues: { ":one": 1, ...(max === undefined ? {} : { ":max": max }) },
+            }),
+          );
+        } catch (error) {
+          if (!(error instanceof ConditionalCheckFailedException)) throw error;
+          // Full. Unless this same agent got in a moment ago, on another request.
+          return (await get<Agent>(key.pk, key.sk)) !== null;
+        }
+        try {
+          const agent: Agent = { platformId, subject, firstSeenAt: at, lastSeenAt: at };
+          await db.send(
+            new PutCommand({ TableName, Item: { ...key, data: encode(agent) }, ConditionExpression: "attribute_not_exists(pk)" }),
+          );
+        } catch (error) {
+          if (!(error instanceof ConditionalCheckFailedException)) throw error;
+          // Another request added this agent first. The place taken for it here is given back.
+          await db.send(
+            new UpdateCommand({
+              TableName,
+              Key: countKey,
+              UpdateExpression: "ADD #total :minus",
+              ExpressionAttributeNames: { "#total": "total" },
+              ExpressionAttributeValues: { ":minus": -1 },
+            }),
+          );
+        }
+        return true;
       },
     },
     registrations: {

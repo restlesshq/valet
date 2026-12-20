@@ -1,5 +1,6 @@
 import type { Context } from "../config.js";
 import { base64url, randomBytes, randomCode, randomToken, sha256Hex } from "../encoding.js";
+import { personGeneration } from "../oauth/signins.js";
 import type { Registration, RegistrationKind } from "../storage.js";
 
 /** The `typ` header of an ID-JAG, and of the assertion Valet signs in return. */
@@ -36,6 +37,22 @@ export function normalizeEmail(value: unknown): string | null {
 export function isExpired(ctx: Pick<Context, "now">, registration: Registration): boolean {
   if (registration.claimedBy) return false;
   return !!registration.expiresAt && registration.expiresAt <= ctx.now();
+}
+
+/** True once the person who claimed this has been signed out of everything since. */
+export async function isSignedOut(ctx: Context, registration: Registration): Promise<boolean> {
+  if (!registration.claimedBy) return false;
+  return (await personGeneration(ctx, registration.claimedBy.id)) !== (registration.claimedGeneration ?? 0);
+}
+
+/** Mark a registration as claimed by this person, as of now. Older assertions and passes end. */
+export async function claimFor(ctx: Context, registration: Registration, person: { id: string; email: string }): Promise<void> {
+  registration.claimedBy = person;
+  registration.claimedAt = ctx.now();
+  registration.claimedGeneration = await personGeneration(ctx, person.id);
+  registration.epoch += 1;
+  delete registration.attempt;
+  delete registration.expiresAt;
 }
 
 export function newRegistration(ctx: Context, kind: RegistrationKind, scopes: string[]): Registration {

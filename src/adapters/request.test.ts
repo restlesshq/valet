@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { lambdaHandler, type LambdaHttpEvent } from "../lambda.js";
 import { adapterClientIp, nodeListener } from "../node.js";
 import { ISSUER, JWT_BEARER, makeSigner, setup } from "../testing/harness.js";
+import { isPrivateAddress } from "../trust.js";
 import type { Valet } from "../valet.js";
 
 /** A Valet stand-in that reports what it was handed. */
@@ -76,11 +77,33 @@ describe("nodeListener", () => {
     expect(String(errors[0])).toContain("adapter broke");
   });
 
-  it("takes the caller's address from the socket, not from a header the caller sent", async () => {
+  it("reports no address when all it can see is a proxy, whatever headers the caller sent", async () => {
+    // The connection comes from this machine, as it would from a proxy. Every caller would
+    // share that one address, and one of them could use up its limits for all.
     const valet = echo();
     const base = await listen(valet);
     await fetch(`${base}/x`, { headers: { "x-valet-client-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.9" } });
-    expect(valet.addresses).toEqual(["127.0.0.1"]);
+    expect(valet.addresses).toEqual([undefined]);
+  });
+
+  it("takes the address the nearest proxy wrote, when told which header that is", async () => {
+    const valet = echo();
+    server = createServer(nodeListener(valet, { origin: ISSUER, clientIpHeader: "X-Forwarded-For" }));
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    // The caller can put anything at the front. The proxy appends what it saw at the end.
+    await fetch(`${base}/x`, { headers: { "x-forwarded-for": "10.0.0.1, 198.51.100.7, 203.0.113.9" } });
+    await fetch(`${base}/x`);
+    expect(valet.addresses).toEqual(["203.0.113.9", undefined]);
+  });
+
+  it("knows a private address from a public one", () => {
+    for (const address of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "::1", "::ffff:10.0.0.1", "fd00::1", "fe80::1"]) {
+      expect(isPrivateAddress(address)).toBe(true);
+    }
+    for (const address of ["203.0.113.9", "172.32.0.1", "8.8.8.8", "::ffff:8.8.8.8", "2001:db8::1"]) {
+      expect(isPrivateAddress(address)).toBe(false);
+    }
   });
 
   it("sends the status, headers, each cookie and a streamed body back", async () => {

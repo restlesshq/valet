@@ -7,6 +7,14 @@ export function isLoopbackHost(hostname: string): boolean {
   return LOOPBACK.has(hostname);
 }
 
+/** True for an address no caller on the internet has: this machine, or a private network. */
+export function isPrivateAddress(address: string): boolean {
+  const ip = address.replace(/^::ffff:/i, "");
+  if (ip === "::1" || /^f[cd]/i.test(ip) || /^fe[89ab]/i.test(ip)) return true;
+  const [a, b] = ip.split(".").map(Number);
+  return a === 10 || a === 127 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+
 /** True for https, and for http on this machine (local development). */
 export function isSecureUrl(value: string): boolean {
   let url: URL;

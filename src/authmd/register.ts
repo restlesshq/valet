@@ -6,7 +6,9 @@ import { overLimit } from "../limit.js";
 import {
   ID_JAG_TOKEN_TYPE,
   ID_JAG_TYPE,
+  claimFor,
   grantableScopes,
+  isSignedOut,
   mintIdentityAssertion,
   newRegistration,
   normalizeEmail,
@@ -141,7 +143,18 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     return profileError(400, "invalid_request", "The ID-JAG has already been used. Mint a new one.");
   }
 
-  const existing = await ctx.storage.registrations.findByProvider(provider.issuer, claims.sub);
+  // One registration per person at a provider, under an ID derived from the pair. Looked up by
+  // that ID as well, in case storage has dropped the pointer to an old row before the row itself.
+  const id = `reg_${(await sha256Hex(`${ctx.issuer}\n${provider.issuer}\n${claims.sub}`)).slice(0, 32)}`;
+  const existing =
+    (await ctx.storage.registrations.findByProvider(provider.issuer, claims.sub)) ?? (await ctx.storage.registrations.find(id));
+  // A link the person has since signed out of counts for nothing: they are asked again.
+  if (existing?.claimedBy && (await isSignedOut(ctx, existing))) {
+    delete existing.claimedBy;
+    delete existing.claimedAt;
+    delete existing.claimedGeneration;
+    existing.scopes = [];
+  }
   if (existing?.claimedBy) {
     return json(200, {
       registration_id: existing.id,
@@ -152,9 +165,8 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
   }
 
   const registration = existing ?? newRegistration(ctx, "identity_assertion", []);
-  // One registration per person at a provider. The ID is derived from the pair, so two requests
-  // arriving together cannot each make one: the second create is refused and tried again.
-  if (!existing) registration.id = `reg_${(await sha256Hex(`${ctx.issuer}\n${provider.issuer}\n${claims.sub}`)).slice(0, 32)}`;
+  // Two first requests arriving together cannot each make one: the second create is refused.
+  if (!existing) registration.id = id;
   registration.provider = { issuer: provider.issuer, subject: claims.sub };
   registration.claimEmail = email;
 
@@ -169,11 +181,7 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     });
     // The account is new and empty, so there is nothing a write scope could damage.
     registration.scopes = grantableScopes(ctx);
-    registration.claimedBy = { id: person.id, email };
-    registration.claimedAt = ctx.now();
-    registration.epoch += 1;
-    delete registration.expiresAt;
-    delete registration.attempt;
+    await claimFor(ctx, registration, { id: person.id, email });
     delete registration.claimTokenHash;
     delete registration.claimTokenExpiresAt;
     await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));

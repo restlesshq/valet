@@ -1,15 +1,14 @@
-import { isExpired } from "../authmd/registrations.js";
 import type { Context, CredentialRequest } from "../config.js";
 import { sha256Hex } from "../encoding.js";
-import { json, splitScope } from "../http.js";
+import { json } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
-import { isEnded } from "../oauth/signins.js";
 import { poppyAudiences } from "../poppy/document.js";
 import { redactStream, redactText } from "./redact.js";
 import { cachedOnly } from "../poppy/agentIdentity.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
 import { verifyAccessToken, type AccessTokenClaims } from "../token/accessToken.js";
+import { callerOf } from "../token/caller.js";
 import { loadKey, openCarriedKey } from "../vault.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -97,19 +96,6 @@ function sessionRefused(error: string, description: string): Response {
   return json(400, { error, error_description: description });
 }
 
-/** Who the call is for. Null when an auth.md registration behind the token has ended. */
-async function callerOf(ctx: Context, claims: AccessTokenClaims): Promise<CredentialRequest | null> {
-  const scopes = splitScope(claims.scope);
-  const principal = claims.valet;
-  if (principal.standard === "wag") return { principal, scopes };
-  if (principal.standard === "poppy") return { principal, scopes, person: { id: principal.person } };
-
-  const registration = await ctx.storage.registrations.find(principal.registration);
-  // A claim raises the epoch, which is what ends the tokens issued before it.
-  if (!registration || isExpired(ctx, registration) || registration.epoch !== principal.epoch) return null;
-  return { principal, scopes, ...(registration.claimedBy ? { person: registration.claimedBy } : {}) };
-}
-
 /** The API's own credential for this caller: from the owner, from the token itself, or from storage. */
 async function credentialFor(ctx: Context, caller: CredentialRequest, claims: AccessTokenClaims): Promise<string | null> {
   if (ctx.credential) return ctx.credential(caller);
@@ -191,11 +177,8 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     return sessionRefused("invalid_session", "This access token needs a Poppy-Session header");
   }
 
-  // The agent signed out, or its refresh token was seen twice. The passes it holds end with it.
-  if (claims.valet.standard === "poppy" && (await isEnded(ctx, claims.valet.signin))) {
-    return challenge(ctx, 401, "invalid_token", "This sign-in has ended.");
-  }
-
+  // Null when the agent signed out, the person signed everything out, or a claim replaced
+  // the registration. The passes issued before end with it.
   const caller = await callerOf(ctx, claims);
   if (!caller) return challenge(ctx, 401, "invalid_token", "The access token is no longer valid.");
   if (!needed.some((scope) => caller.scopes.includes(scope))) {

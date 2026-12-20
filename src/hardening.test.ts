@@ -290,23 +290,37 @@ describe("answers in JSON", () => {
 });
 
 describe("per-address limits behind the built-in listener", () => {
-  it("apply with nothing configured, by the socket's address and not by any header", async () => {
+  async function listening(options: { clientIpHeader?: string }) {
     const t = setup({ anonymous: { scopes: ["api.read"] }, clientIp: undefined });
-    const server = createServer(nodeListener(t.valet, { origin: ISSUER }));
+    const server = createServer(nodeListener(t.valet, { origin: ISSUER, ...options }));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/agent/identity`;
-    const register = (address: string) =>
+    const register = (forwardedFor: string) =>
       fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-forwarded-for": address, "x-valet-client-ip": address, "x-real-ip": address },
+        headers: { "content-type": "application/json", "x-forwarded-for": forwardedFor, "x-real-ip": "203.0.113.1" },
         body: JSON.stringify({ type: "anonymous" }),
       });
+    return { register, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+  }
+
+  it("apply by the address the proxy reported, whatever the caller put in front of it", async () => {
+    const { register, close } = await listening({ clientIpHeader: "x-forwarded-for" });
     try {
-      for (let i = 0; i < 5; i++) expect((await register(`203.0.113.${i}`)).status).toBe(200);
-      // A sixth, claiming yet another address, is still the same socket address.
-      expect((await register("203.0.113.99")).status).toBe(429);
+      for (let i = 0; i < 5; i++) expect((await register(`10.9.9.${i}, 198.51.100.7`)).status).toBe(200);
+      expect((await register("10.9.9.99, 198.51.100.7")).status).toBe(429);
+      expect((await register("198.51.100.8")).status).toBe(200);
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await close();
+    }
+  });
+
+  it("are off behind a proxy until told its header, so one caller cannot use them up for everyone", async () => {
+    const { register, close } = await listening({});
+    try {
+      for (let i = 0; i < 8; i++) expect((await register("198.51.100.7")).status).toBe(200);
+    } finally {
+      await close();
     }
   });
 });

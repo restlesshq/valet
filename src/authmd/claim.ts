@@ -6,7 +6,7 @@ import { StaleWrite, type ClaimAttempt, type Registration } from "../storage.js"
 import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
 import { KEY_INVALID, KEY_MISSING, KEY_NOT_STORED, connectKey, isSendable, keyHint, usesPastedKeys } from "../vault.js";
 import { profileError } from "./register.js";
-import { codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
+import { claimFor, codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
 
 /** POST /agent/identity/claim: the agent asks for a link and code to hand to a person. */
 export async function startClaim(ctx: Context, request: Request): Promise<Response> {
@@ -186,11 +186,7 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
 
   const ticked = new Set(form.getAll("scope"));
   registration.scopes = ctx.scopes.filter((scope) => !scope.write || ticked.has(scope.name)).map((scope) => scope.name);
-  registration.claimedBy = { id: person.id, email: normalizeEmail(person.email)! };
-  registration.claimedAt = ctx.now();
-  registration.epoch += 1;
-  delete registration.attempt;
-  delete registration.expiresAt;
+  await claimFor(ctx, registration, { id: person.id, email: normalizeEmail(person.email)! });
   try {
     await ctx.storage.registrations.save(registration);
   } catch (error) {

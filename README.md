@@ -96,13 +96,15 @@ import { nodeListener } from "@restlessai/valet/node";
 createServer(nodeListener(valet, { origin: "https://valet.example.com" })).listen(8080);
 ```
 
+Valet limits what one address can do. Behind a proxy it cannot see the caller's address, so those limits are off until you name the header your proxy sets: `nodeListener(valet, { origin, clientIpHeader: "x-forwarded-for" })`.
+
 ```ts
 import { lambdaHandler } from "@restlessai/valet/lambda";
 
 export const handler = lambdaHandler(valet, { origin: "https://valet.example.com" });
 ```
 
-To end someone's access, call `valet.signOut({ person })` for a person or `valet.signOut({ client })` for an agent. Every sign-in of theirs stops refreshing, and passes already issued run out within five minutes.
+To end someone's access, call `valet.signOut({ person })`. Every agent acting for that person, signed in through Poppy or auth.md, stops at once, passes already issued included. `valet.signOut({ client })` does the same for one Poppy agent across everyone it acts for. WAG agents act for nobody, so they are ended by taking their platform off the list.
 
 `memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
 

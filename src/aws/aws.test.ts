@@ -175,6 +175,54 @@ describe("a Valet on DynamoDB and KMS", () => {
   });
 });
 
+describe("an ID-JAG registration on DynamoDB", () => {
+  it("is found again when the pointer to it has been removed before the row itself", async () => {
+    // DynamoDB removes expired items one by one, in no order. The row can outlive its pointer.
+    const { DeleteItemCommand, ScanCommand } = await import("@aws-sdk/client-dynamodb");
+    const provider = await makeSigner("https://provider.example");
+    let clock: Clock;
+    const t = setup({
+      storage: dynamoStorage({
+        client: dynamo.client,
+        table: dynamo.table,
+        providers: [{ issuer: provider.issuer, name: "Acme Assistant", keys: { jwks: provider.jwks } }],
+        now: () => clock.now(),
+      }),
+      identity: { current: async () => null, signInUrl: (returnTo) => returnTo },
+    });
+    clock = t.clock;
+    const present = async () =>
+      t.postJson("/agent/identity", {
+        type: "identity_assertion",
+        assertion_type: "urn:ietf:params:oauth:token-type:id-jag",
+        assertion: await provider.sign(
+          {
+            iss: provider.issuer,
+            sub: `person-${dynamo.table}`,
+            aud: ISSUER,
+            iat: t.clock.seconds(),
+            exp: t.clock.seconds() + 300,
+            jti: crypto.randomUUID(),
+            auth_time: t.clock.seconds() - 60,
+            email: "alice@example.com",
+            email_verified: true,
+          },
+          { typ: "oauth-id-jag+jwt" },
+        ),
+      });
+
+    const first = await body(await present());
+    const { Items = [] } = await dynamo.client.send(new ScanCommand({ TableName: dynamo.table }));
+    for (const item of Items.filter((entry) => entry.pk?.S?.startsWith("provider#"))) {
+      await dynamo.client.send(new DeleteItemCommand({ TableName: dynamo.table, Key: { pk: item.pk!, sk: item.sk! } }));
+    }
+    // Not a 503 that no retry could ever clear: the row is found by its ID and used again.
+    const second = await present();
+    expect(second.status).toBe(401);
+    expect((await body(second)).registration_id).toBe(first.registration_id);
+  });
+});
+
 describe("awsHandler", () => {
   const event = (path: string, over: Partial<LambdaHttpEvent> = {}, method = "GET"): LambdaHttpEvent => ({
     rawPath: path,

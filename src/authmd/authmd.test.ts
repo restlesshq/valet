@@ -636,6 +636,65 @@ describe("ID-JAG registration", () => {
   });
 });
 
+describe("signing a person out of everything", () => {
+  const claimed = async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const registered = await body(await register(t, { type: "service_auth", login_hint: "alice@example.com" }));
+    await t.approve(registered.claim, ALICE, { scopes: ["api.write"] });
+    const tokens = await body(await poll(t, registered.claim_token));
+    return { t, registered, tokens };
+  };
+
+  it("ends an agent they claimed: its assertion, its claim token and the pass it holds", async () => {
+    const { t, registered, tokens } = await claimed();
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+
+    await t.valet.signOut({ person: "user_alice" });
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+    await refused(await exchange(t, tokens.identity_assertion), 400, "invalid_grant");
+    await refused(await poll(t, registered.claim_token), 400, "expired_token");
+  });
+
+  it("leaves other people's agents alone, and lets the person approve an agent again", async () => {
+    const { t, tokens } = await claimed();
+    await t.valet.signOut({ person: "user_mallory" });
+    expect((await exchange(t, tokens.identity_assertion)).status).toBe(200);
+
+    await t.valet.signOut({ person: "user_alice" });
+    const again = await body(await register(t, { type: "service_auth", login_hint: "alice@example.com" }));
+    await t.approve(again.claim, ALICE);
+    expect((await poll(t, again.claim_token)).status).toBe(200);
+  });
+
+  it("makes a provider's link count for nothing until the person confirms it again", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const idJag = (jti: string) =>
+      provider.sign(
+        {
+          iss: PROVIDER,
+          sub: "provider-user-1",
+          aud: RESOURCE,
+          iat: t.clock.seconds(),
+          exp: t.clock.seconds() + 300,
+          jti,
+          auth_time: t.clock.seconds() - 60,
+          email: "alice@example.com",
+          email_verified: true,
+        },
+        { typ: "oauth-id-jag+jwt" },
+      );
+    const present = async (jti: string) => register(t, { type: "identity_assertion", assertion_type: ID_JAG, assertion: await idJag(jti) });
+
+    const first = await body(await present("j1"));
+    await t.approve(first.claim, ALICE);
+    expect((await present("j2")).status).toBe(200);
+
+    await t.valet.signOut({ person: "user_alice" });
+    const after = await present("j3");
+    await refused(after, 401, "interaction_required");
+  });
+});
+
 describe("assertions in our own name", () => {
   it("must be signed by our key", async () => {
     const t = setup({ anonymous: { scopes: ["api.read"] } });

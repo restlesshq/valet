@@ -452,6 +452,23 @@ describe("signing out everywhere", () => {
     expect((await refresh(t, await signIn(t))).status).toBe(200);
   });
 
+  it("stops the passes already issued, and the public check says so too", async () => {
+    const t = start();
+    const tokens = await body(await exchange(t, await approve(t, ["api.read"])));
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+    await t.valet.signOut({ person: "user_alice" });
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+  });
+
+  it("makes the public check refuse a pass whose agent has signed out", async () => {
+    const t = start();
+    const tokens = await body(await exchange(t, await approve(t, ["api.read"])));
+    await t.valet.handle(
+      new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: tokens.refresh_token, ...(await agent.assertion()) }) }),
+    );
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+  });
+
   it("ends every sign-in of an agent, such as one whose key leaked", async () => {
     const t = start();
     const token = await signIn(t);

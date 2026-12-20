@@ -69,6 +69,11 @@ Resources:
                 - dynamodb:PartiQLInsert
                 - dynamodb:PartiQLUpdate
                 - dynamodb:PartiQLDelete
+                # Ways to copy every row somewhere else, which is reading by another name.
+                - dynamodb:ExportTableToPointInTime
+                - dynamodb:RestoreTableToPointInTime
+                - dynamodb:CreateBackup
+                - dynamodb:GetRecords
               Resource: "*"
               Condition:
                 ArnNotEquals:

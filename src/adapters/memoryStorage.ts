@@ -68,11 +68,19 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
         for (const agent of agents.values()) if (agent.platformId === platformId) total++;
         return total;
       },
-      async seen(platformId, subject, at) {
+      async admit(platformId, subject, at, max) {
         const key = agentKey(platformId, subject);
         const existing = agents.get(key);
-        if (existing) existing.lastSeenAt = at;
-        else agents.set(key, { platformId, subject, firstSeenAt: at, lastSeenAt: at });
+        if (existing) {
+          existing.lastSeenAt = at;
+          return true;
+        }
+        // Nothing is awaited between the count and the insert, so the two are one step.
+        let total = 0;
+        for (const agent of agents.values()) if (agent.platformId === platformId) total++;
+        if (max !== undefined && total >= max) return false;
+        agents.set(key, { platformId, subject, firstSeenAt: at, lastSeenAt: at });
+        return true;
       },
     },
     registrations: {

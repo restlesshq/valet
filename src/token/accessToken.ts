@@ -9,7 +9,7 @@ import { ALGORITHMS } from "../jwt/assertion.js";
 export type Principal =
   | { standard: "wag"; platform: string; agent: string }
   | { standard: "auth.md"; registration: string; epoch: number }
-  | { standard: "poppy"; client: string; person: string; signin: string };
+  | { standard: "poppy"; client: string; person: string; signin: string; generation: { person: number; client: number } };
 
 export interface AccessTokenClaims {
   iss: string;

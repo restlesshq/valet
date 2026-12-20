@@ -61,7 +61,13 @@ function targetOf(ctx: Context, form: URLSearchParams, grant: Grant, narrowing: 
 }
 
 const principalOf = (grant: Grant) =>
-  ({ standard: "poppy", client: grant.clientId, person: grant.person.id, signin: grant.family }) as const;
+  ({
+    standard: "poppy",
+    client: grant.clientId,
+    person: grant.person.id,
+    signin: grant.family,
+    generation: grant.generation,
+  }) as const;
 
 /** Store the next refresh token and answer. The pass was signed earlier, before anything was spent. */
 async function finish(

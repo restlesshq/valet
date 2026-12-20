@@ -82,6 +82,8 @@ export interface Registration {
   provider?: { issuer: string; subject: string };
   claimedBy?: { id: string; email: string };
   claimedAt?: Date;
+  /** How many times the person had been signed out of everything when they claimed this. */
+  claimedGeneration?: number;
 }
 
 /** What a person approved for one agent when it signed in (Poppy). */
@@ -156,8 +158,9 @@ export interface ProviderStore {
 export interface AgentStore {
   find(platformId: string, subject: string): Promise<Agent | null>;
   count(platformId: string): Promise<number>;
-  /** Create the record, or move `lastSeenAt` on the one that exists. */
-  seen(platformId: string, subject: string, at: Date): Promise<void>;
+  /** Note that an agent was seen, adding it if it is new. A new one is added only while the
+   *  platform has fewer than `max`, and that check and the adding must be one atomic step. */
+  admit(platformId: string, subject: string, at: Date, max?: number): Promise<boolean>;
 }
 
 export interface RegistrationStore {
