@@ -53,9 +53,12 @@ type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
 const each = (value: unknown): Json[] => (isObject(value) ? Object.values(value).filter(isObject) : []);
 
-/** A link may name its own server, which would send the agent around Valet. */
+/** A link may name its own server, or an operation at another address. Both would lead around Valet. */
 function cleanLinks(links: unknown): void {
-  for (const link of each(links)) delete link.server;
+  for (const link of each(links)) {
+    delete link.server;
+    if (typeof link.operationRef === "string" && /^[a-z][a-z0-9+.-]*:/i.test(link.operationRef)) delete link.operationRef;
+  }
 }
 
 /** Remove `servers` from a path item, its operations, and whatever they nest. */
@@ -63,25 +66,52 @@ function cleanPathItem(item: Json): void {
   delete item.servers;
   for (const operation of each(item)) {
     delete operation.servers;
+    // Through Valet every call needs a pass, whatever the API itself asks of that one operation.
+    delete operation.security;
+    // Swagger 2.0 lets one operation name its own scheme, which could be plain http.
+    delete operation.schemes;
     for (const response of each(operation.responses)) cleanLinks(response.links);
     for (const callback of each(operation.callbacks)) each(callback).forEach(cleanPathItem);
   }
 }
 
-/** The owner's OpenAPI document with every server pointed at Valet, wherever one can be named. */
+// Gateway and cloud settings that live in a document for the owner's own tooling: the address
+// behind the API, the role it is called with. None of it is for an agent.
+const PRIVATE_EXTENSION = /^x-(amazon|aws|google|azure|ms-|kong|apigee|tyk|internal|private)/i;
+const MAX_DEPTH = 64;
+
+/** Walk the whole document: drop private extensions, and point every mention of the API's own address at Valet. */
+function scrub(value: unknown, upstream: string, forwarder: string, depth = 0): unknown {
+  if (typeof value === "string") return value.split(upstream).join(forwarder);
+  if (depth > MAX_DEPTH || !value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((entry) => scrub(entry, upstream, forwarder, depth + 1));
+  const out: Json = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!PRIVATE_EXTENSION.test(key)) out[key] = scrub(entry, upstream, forwarder, depth + 1);
+  }
+  return out;
+}
+
+/** The owner's OpenAPI document as an agent should see it: every address is Valet's, and the way in is a pass. */
 export async function forwardedOpenApi(ctx: Context): Promise<Json | null> {
   if (!ctx.openapi || !ctx.upstream) return null;
-  const document = structuredClone(await ctx.openapi());
   const forwarder = new URL(`${ctx.issuer}/api`);
+  const upstream = ctx.upstream.url.replace(/\/$/, "");
+  const document = scrub(structuredClone(await ctx.openapi()), upstream, forwarder.toString()) as Json;
 
-  if (typeof document.swagger === "string") {
+  // The API's own ways of signing in do not work here, and may name its own token addresses.
+  if (typeof document.openapi !== "string" && typeof document.swagger === "string") {
     // Swagger 2.0 names its server in three fields instead of `servers`.
     document.host = forwarder.host;
     document.basePath = forwarder.pathname;
     document.schemes = [forwarder.protocol.replace(":", "")];
+    document.securityDefinitions = { valet: { type: "apiKey", in: "header", name: "Authorization" } };
   } else {
     document.servers = [{ url: forwarder.toString() }];
+    const components = isObject(document.components) ? document.components : (document.components = {} as Json);
+    (components as Json).securitySchemes = { valet: { type: "http", scheme: "bearer" } };
   }
+  document.security = [{ valet: [] }];
 
   each(document.paths).forEach(cleanPathItem);
   each(document.webhooks).forEach(cleanPathItem);

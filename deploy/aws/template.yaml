@@ -11,9 +11,23 @@ Parameters:
     Description: >-
       Valet's public address, once you put your own domain in front of it.
       Leave empty to use the address API Gateway assigns.
+  RequestsPerSecond:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: The steady rate of requests API Gateway lets through. Beyond it, callers are told to slow down.
+  RequestBurst:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: How many requests may arrive at once before the steady rate applies.
+
+Conditions:
+  HasPublicUrl: !Not [!Equals [!Ref PublicUrl, ""]]
 
 Resources:
   # What Valet remembers. With no sign-in of your own configured, no API key is written here.
+  # A row here can stand for an approved sign-in, so only the function may read or write rows.
   Table:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -31,9 +45,37 @@ Resources:
       TimeToLiveSpecification:
         AttributeName: expires
         Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      # Deleting the stack will stop here until this is switched off by hand.
+      DeletionProtectionEnabled: true
+      ResourcePolicy:
+        PolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Sid: OnlyTheFunctionTouchesRows
+              Effect: Deny
+              Principal: "*"
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:PartiQLSelect
+                - dynamodb:PartiQLInsert
+                - dynamodb:PartiQLUpdate
+                - dynamodb:PartiQLDelete
+              Resource: "*"
+              Condition:
+                ArnNotEquals:
+                  aws:PrincipalArn: !GetAtt FunctionRole.Arn
 
   # Signs the passes Valet issues. The private half cannot leave KMS, and the policy below
-  # refuses a signature to every principal but the function, whatever IAM allows them.
+  # refuses a signature to every principal but the function's role, whatever IAM allows them.
   SigningKey:
     Type: AWS::KMS::Key
     Properties:
@@ -49,14 +91,6 @@ Resources:
               AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
             Action: kms:*
             Resource: "*"
-          - Sid: FunctionSigns
-            Effect: Allow
-            Principal:
-              AWS: !GetAtt FunctionRole.Arn
-            Action:
-              - kms:Sign
-              - kms:GetPublicKey
-            Resource: "*"
           - Sid: NobodyElseSigns
             Effect: Deny
             Principal: "*"
@@ -67,7 +101,7 @@ Resources:
                 aws:PrincipalArn: !GetAtt FunctionRole.Arn
 
   # Locks a pasted API key before an agent carries it. The policy refuses to open one for any
-  # principal but the function, whatever IAM allows. Editing the policy lifts that, and is logged.
+  # principal but the function's role, whatever IAM allows. Editing the policy is logged.
   EncryptionKey:
     Type: AWS::KMS::Key
     Properties:
@@ -82,14 +116,6 @@ Resources:
               AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
             Action: kms:*
             Resource: "*"
-          - Sid: FunctionLocksAndOpens
-            Effect: Allow
-            Principal:
-              AWS: !GetAtt FunctionRole.Arn
-            Action:
-              - kms:Encrypt
-              - kms:Decrypt
-            Resource: "*"
           # Re-encrypting moves a locked key under another KMS key, which is opening it by another name.
           - Sid: NobodyElseOpens
             Effect: Deny
@@ -102,8 +128,57 @@ Resources:
               ArnNotEquals:
                 aws:PrincipalArn: !GetAtt FunctionRole.Arn
 
+  # What the function may do. Kept apart from the role, so the keys and the table can name the
+  # role in their own policies without a loop between them.
+  FunctionAccess:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref FunctionRole
+      PolicyName: valet-access
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:Query
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+            Resource: !GetAtt Table.Arn
+          - Effect: Allow
+            Action:
+              - kms:Sign
+              - kms:GetPublicKey
+            Resource: !GetAtt SigningKey.Arn
+          - Effect: Allow
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+            Resource: !GetAtt EncryptionKey.Arn
+
+  # The role is only good from inside this one function. Another function given the same role,
+  # or the role's credentials used anywhere else, can reach neither the keys nor the table.
+  OnlyThisFunction:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref FunctionRole
+      PolicyName: valet-only-this-function
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Action:
+              - kms:*
+              - dynamodb:*
+            Resource: "*"
+            Condition:
+              ArnNotEquals:
+                lambda:SourceFunctionArn: !GetAtt Function.Arn
+
   Function:
     Type: AWS::Serverless::Function
+    DependsOn: FunctionAccess
     Properties:
       CodeUri: dist/
       Handler: index.handler
@@ -113,22 +188,69 @@ Resources:
       MemorySize: 512
       # API Gateway gives up at 30 seconds, so the function must answer first.
       Timeout: 29
+      LoggingConfig:
+        LogGroup: !Ref Logs
       Environment:
         Variables:
           TABLE_NAME: !Ref Table
           SIGNING_KEY_ID: !GetAtt SigningKey.Arn
           ENCRYPTION_KEY_ID: !GetAtt EncryptionKey.Arn
-          VALET_ISSUER: !Ref PublicUrl
-      # The function's rights to the two keys are in the key policies, not here: a key policy
-      # can name the function's role, and the role then needs no statement that names the keys.
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref Table
-      Events:
-        Everything:
-          Type: HttpApi
+          # Fixed here, so the address in every pass is never taken from a request.
+          VALET_ISSUER: !If
+            - HasPublicUrl
+            - !Ref PublicUrl
+            - !Sub https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+      # With your own domain in front, the address API Gateway assigned stops answering.
+      DisableExecuteApiEndpoint: !If [HasPublicUrl, true, false]
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Function.Arn
+      PayloadFormatVersion: "2.0"
+
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: $default
+      Target: !Sub integrations/${ApiIntegration}
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref RequestsPerSecond
+        ThrottlingBurstLimit: !Ref RequestBurst
+
+  ApiMayInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*
 
 Outputs:
   Url:
     Description: Valet's address. Agents call your API at this address followed by /api.
-    Value: !Sub https://${ServerlessHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+    Value: !If
+      - HasPublicUrl
+      - !Ref PublicUrl
+      - !Sub https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}

@@ -134,6 +134,17 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       expect((await storage.registrations.find(stored.id))!.version).toBe(3);
     });
 
+    it("keeps counting a counter made in the last moment before its expiry, or already past it", async () => {
+      // Otherwise something used once could be used again and again in its final second.
+      const { storage } = await make();
+      for (const expiry of [later(0.2), later(0), later(-5)]) {
+        const key = unique();
+        expect(await storage.counters.increment(key, expiry)).toBe(1);
+        expect(await storage.counters.increment(key, expiry)).toBe(2);
+        expect(await storage.counters.read(key)).toBe(2);
+      }
+    });
+
     it("starts a counter again once it has expired", async () => {
       const { storage, advance } = await make();
       const key = unique();

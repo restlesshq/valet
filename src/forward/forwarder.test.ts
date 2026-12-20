@@ -172,7 +172,25 @@ describe("forwarding a call", () => {
     // The URL parser resolves encoded dot segments, so this never reaches the forwarder.
     expect((await t.call("GET", "/a/%2e%2e/%2e%2e/oauth/token", { token })).status).not.toBe(200);
     // These the parser leaves alone, and an API that decodes before routing would climb out.
-    for (const path of ["/a/..%2f..%2fadmin", "/a/..%2F..%2Fadmin", "/a/..%5c..%5cadmin", "/a/%2e%2e%2fadmin", "/a%00/b", "/a/%E0%A4%A"]) {
+    const tricks = [
+      "/a/..%2f..%2fadmin",
+      "/a/..%2F..%2Fadmin",
+      "/a/..%5c..%5cadmin",
+      "/a/%2e%2e%2fadmin",
+      "/a%00/b",
+      "/a/%E0%A4%A",
+      // Some Java servers drop ";..." from a segment before routing.
+      "/..;/admin",
+      "/a/..;x=1/admin",
+      // Encoded twice, for a stack that decodes twice. Then an overlong form, and a legacy one.
+      "/%252e%252e%252fadmin",
+      "/..%c0%afadmin",
+      "/%u002e%u002e/admin",
+      // An empty segment: some servers read "//host/x" as naming another host.
+      "//evil.example/x",
+      "/a//b",
+    ];
+    for (const path of tricks) {
       await refused(await t.call("GET", path, { token }), 400, "invalid_request");
     }
     expect(t.calls).toEqual([]);
@@ -314,6 +332,19 @@ describe("what is sent on", () => {
     expect(sent).not.toMatch(/method/i);
   });
 
+  it("does not pass on any header spelled with an underscore", async () => {
+    // Python and PHP servers, among others, read "_" and "-" in a header name as the same
+    // character. So this would arrive as the override header that is dropped by name.
+    const t = start();
+    const token = await t.workloadToken("api.read");
+    const response = await t.call("GET", "/items/1", {
+      token,
+      headers: { X_HTTP_METHOD_OVERRIDE: "DELETE", X_Forwarded_For: "10.0.0.1", X_Api_Key: "theirs", "x-trace": "kept" },
+    });
+    expect(response.status).toBe(200);
+    expect(Object.keys(t.calls[0]!.headers).sort()).toEqual(["authorization", "x-trace"]);
+  });
+
   it("does not pass on headers an API might trust for the caller's address or the real path", async () => {
     const t = start();
     const spoofed = {
@@ -399,6 +430,25 @@ describe("what comes back", () => {
     expect(response.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("clear-site-data")).toBeNull();
+  });
+
+  it("does not let the API set browser policy for Valet's own address", async () => {
+    const t = start({}, () =>
+      Response.json({ ok: true }, {
+        headers: {
+          "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
+          "alt-svc": 'h3="evil.example:443"',
+          "access-control-allow-origin": "*",
+          "access-control-allow-credentials": "true",
+          "x-ratelimit-remaining": "41",
+        },
+      }),
+    );
+    const response = await t.call("GET", "/projects", { token: await t.workloadToken() });
+    for (const name of ["strict-transport-security", "alt-svc", "access-control-allow-origin", "access-control-allow-credentials"]) {
+      expect(response.headers.get(name)).toBeNull();
+    }
+    expect(response.headers.get("x-ratelimit-remaining")).toBe("41");
   });
 });
 
@@ -639,15 +689,24 @@ describe("a signed-in Personal Agent", () => {
     await refused(await callAs(t, "GET", "/projects", token), 401, "invalid_token");
   });
 
-  it("is never slowed for making many calls, while junk sessions from one address are cut off", async () => {
-    const t = pasted({ clientIp: (request) => request.headers.get("x-ip") ?? "198.51.100.1" });
+  it("is never slowed or locked out, whatever else arrives from its address", async () => {
+    const t = pasted({ clientIp: () => "198.51.100.1" });
     const { token } = await signIn(t);
     for (let i = 0; i < 40; i++) expect((await callAs(t, "GET", "/projects", token)).status).toBe(200);
 
-    const junk = { "poppy-session": "junk", "poppy-version": "1.0", "x-ip": "203.0.113.9" };
-    for (let i = 0; i < 30; i++) await refused(await t.call("GET", "/projects", { headers: junk }), 400, "invalid_session");
-    await refused(await t.call("GET", "/projects", { headers: junk }), 429, "rate_limited");
-    // The working agent, at its own address, is untouched.
+    // Junk is thrown out on sight. It costs no fetch, so it is not held against the address.
+    const junk = { "poppy-session": "junk", "poppy-version": "1.0" };
+    for (let i = 0; i < 40; i++) await refused(await t.call("GET", "/projects", { headers: junk }), 400, "invalid_session");
+
+    // Sessions that look right until the agent's documents are fetched, from agents that do not exist.
+    const stranger = async (n: number) => {
+      const made = await makeTestAgent({ host: `stranger-${n}.example`, audience: ISSUER, now: () => clock.seconds() });
+      const session = await made.sessionJwt({ method: "GET", url: `${ISSUER}/api/projects` });
+      return t.call("GET", "/projects", { headers: { "poppy-session": session, "poppy-version": "1.0" } });
+    };
+    for (let i = 0; i < 30; i++) await refused(await stranger(i), 400, "invalid_session");
+    await refused(await stranger(99), 429, "rate_limited");
+    // The address may cause no new fetch for now. The agent already known is still served.
     expect((await callAs(t, "GET", "/projects", token)).status).toBe(200);
   });
 
@@ -785,6 +844,58 @@ describe("discovery", () => {
     expect(served.paths["/projects"].get.responses).toEqual({});
     // The owner's own copy is left as it was.
     expect(openapi.servers[0]!.url).toBe("https://api.internal.example/v1");
+  });
+
+  it("gives agents a document that names no address but Valet's, and no way in but a pass", async () => {
+    const document = {
+      openapi: "3.1.0",
+      // A stray field must not make this be treated as Swagger 2.0, which would keep `servers`.
+      swagger: "left over",
+      info: { title: "Example", description: "See https://api.internal.example/v1/docs for more." },
+      servers: [{ url: "https://api.internal.example/v1" }],
+      security: [{ oauth: ["read"] }],
+      "x-amazon-apigateway-request-validators": { all: {} },
+      paths: {
+        "/projects": {
+          get: {
+            security: [],
+            "x-amazon-apigateway-integration": { uri: "arn:aws:lambda:us-east-1:123456789012:function:internal", credentials: "arn:aws:iam::123456789012:role/api" },
+            "x-google-backend": { address: "https://backend.internal.example" },
+            "x-codeSamples": [{ lang: "curl", source: "curl https://api.internal.example/v1/projects" }],
+            responses: { 200: { description: "ok", links: { next: { operationRef: "https://other.internal.example/openapi.json#/paths/~1x/get" } } } },
+          },
+        },
+      },
+      components: {
+        securitySchemes: {
+          oauth: { type: "oauth2", flows: { authorizationCode: { authorizationUrl: "https://login.internal.example/authorize", tokenUrl: "https://login.internal.example/token", scopes: {} } } },
+          oidc: { type: "openIdConnect", openIdConnectUrl: "https://login.internal.example/.well-known/openid-configuration" },
+        },
+      },
+    };
+    const served = await body(await get(start({ identity: testIdentity, openapi: document }), "/openapi.json"));
+    const text = JSON.stringify(served);
+    expect(text).not.toMatch(/internal\.example|arn:aws|123456789012/);
+    expect(served.servers).toEqual([{ url: `${ISSUER}/api` }]);
+    expect(served.components.securitySchemes).toEqual({ valet: { type: "http", scheme: "bearer" } });
+    expect(served.security).toEqual([{ valet: [] }]);
+    // The API called this operation public. Through Valet it is not.
+    expect(served.paths["/projects"].get.security).toBeUndefined();
+    expect(served.info.description).toBe(`See ${ISSUER}/api/docs for more.`);
+    expect(served.paths["/projects"].get["x-codeSamples"][0].source).toBe(`curl ${ISSUER}/api/projects`);
+  });
+
+  it("does not let one Swagger 2.0 operation ask for plain http", async () => {
+    const swagger = {
+      swagger: "2.0",
+      host: "api.internal.example",
+      securityDefinitions: { key: { type: "apiKey", in: "header", name: "X-Api-Key" } },
+      paths: { "/projects": { get: { schemes: ["http"], security: [{ key: [] }], responses: {} } } },
+    };
+    const served = await body(await get(start({ identity: testIdentity, openapi: swagger }), "/openapi.json"));
+    expect(served.schemes).toEqual(["https"]);
+    expect(served.paths["/projects"].get.schemes).toBeUndefined();
+    expect(served.securityDefinitions).toEqual({ valet: { type: "apiKey", in: "header", name: "Authorization" } });
   });
 
   it("finds a server wherever a document can name one", async () => {

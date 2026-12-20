@@ -50,7 +50,8 @@ export interface ClaimAttempt {
   expiresAt: Date;
 }
 
-/** Thrown by `save` when the stored record changed after this copy of it was read. */
+/** Thrown by `save` when the stored record changed after this copy was read, and by `create`
+ *  when the record already exists. Either way another request got there first. */
 export class StaleWrite extends Error {
   constructor() {
     super("The record changed since it was read.");
@@ -160,6 +161,7 @@ export interface AgentStore {
 }
 
 export interface RegistrationStore {
+  /** Throws `StaleWrite` if a registration with this ID exists. */
   create(registration: Registration): Promise<void>;
   find(id: string): Promise<Registration | null>;
   findByClaimToken(hash: string): Promise<Registration | null>;

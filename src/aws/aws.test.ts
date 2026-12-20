@@ -190,22 +190,46 @@ describe("awsHandler", () => {
     scopes: [{ name: "api.read", description: "View your projects" }],
   };
 
-  it("uses the address API Gateway serves it on when none is configured", async () => {
-    const handler = awsHandler(config, { env: env(), dynamo: dynamo.client, kms: kms.client });
-    const metadata = read(await handler(event("/.well-known/oauth-authorization-server")));
-    expect(metadata.issuer).toBe("https://abc123.execute-api.us-east-1.amazonaws.com");
-    expect(metadata.authorization_endpoint).toBe("https://abc123.execute-api.us-east-1.amazonaws.com/oauth/authorize");
-    const jwks = read(await handler(event("/.well-known/jwks.json")));
-    expect(jwks.keys[0]).toMatchObject({ kty: "RSA", alg: "RS256" });
-  });
-
-  it("uses the configured address whatever domain the request arrived on", async () => {
+  it("takes its address from configuration, never from the event", async () => {
     const handler = awsHandler(config, {
       env: { ...env(), VALET_ISSUER: "https://valet.example.com" },
       dynamo: dynamo.client,
       kms: kms.client,
     });
-    expect(read(await handler(event("/.well-known/oauth-authorization-server"))).issuer).toBe("https://valet.example.com");
+    // A direct invoke can put any domain in an event. It must not become an issuer with our keys.
+    const forged = event("/.well-known/oauth-authorization-server");
+    forged.requestContext.domainName = "evil.example";
+    const metadata = read(await handler(forged));
+    expect(metadata.issuer).toBe("https://valet.example.com");
+    expect(metadata.authorization_endpoint).toBe("https://valet.example.com/oauth/authorize");
+    expect(read(await handler(event("/.well-known/jwks.json"))).keys[0]).toMatchObject({ kty: "RSA", alg: "RS256" });
+  });
+
+  it("will not start without an address", () => {
+    expect(() => awsHandler(config, { env: env(), dynamo: dynamo.client, kms: kms.client })).toThrow(/VALET_ISSUER/);
+  });
+
+  it("logs an error's name, message and stack, and nothing the error object carries", async () => {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (line: string) => void lines.push(line);
+    try {
+      const handler = awsHandler(config, {
+        env: { ...env(), VALET_ISSUER: "https://valet.example.com" },
+        dynamo: dynamo.client,
+        kms: kms.client,
+        extend: (base) => {
+          // An error like one an HTTP client throws, with the request that failed attached.
+          base.onError!(Object.assign(new Error("upstream said no"), { config: { headers: { Authorization: "Bearer sk_live_secret" } } }));
+          return base;
+        },
+      });
+      await handler(event("/.well-known/jwks.json"));
+    } finally {
+      console.error = original;
+    }
+    expect(lines.join("\n")).toContain("upstream said no");
+    expect(lines.join("\n")).not.toContain("sk_live_secret");
   });
 
   it("issues a WAG token to an agent of a platform named in the config file", async () => {
@@ -233,7 +257,7 @@ describe("awsHandler", () => {
 
   it("lets the owner add what a file cannot hold", async () => {
     const handler = awsHandler(config, {
-      env: env(),
+      env: { ...env(), VALET_ISSUER: "https://valet.example.com" },
       dynamo: dynamo.client,
       kms: kms.client,
       extend: (base) => ({ ...base, credential: async () => "sk_owner_key" }),

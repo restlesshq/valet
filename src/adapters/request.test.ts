@@ -104,6 +104,53 @@ describe("nodeListener", () => {
     expect(await response.text()).toBe("first,last");
   });
 
+  it("closes the connection after refusing a request whose body it never read", async () => {
+    // Left open, the unread body would be taken for the next request on that connection.
+    const t = setup();
+    const base = await listen(t.valet);
+    const refused = await fetch(`${base}/api/x`, { method: "POST", body: "x".repeat(300_000) });
+    expect(refused.status).toBe(404);
+    expect(refused.headers.get("connection")).toBe("close");
+    const read = await fetch(`${base}/.well-known/jwks.json`);
+    expect(read.headers.get("connection")).not.toBe("close");
+  });
+
+  it("lets go of the API's answer when the caller goes away", async () => {
+    let released = false;
+    const valet = echo(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.enqueue(new TextEncoder().encode("tick\n"));
+              return new Promise((resolve) => setTimeout(resolve, 20));
+            },
+            cancel() {
+              released = true;
+            },
+          }),
+        ),
+    );
+    const base = await listen(valet);
+    const abort = new AbortController();
+    const response = await fetch(`${base}/api/drip`, { signal: abort.signal });
+    await response.body!.getReader().read();
+    abort.abort();
+    for (let i = 0; i < 50 && !released; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(released).toBe(true);
+  });
+
+  it("answers 400 for a method that cannot be a request", async () => {
+    const { request } = await import("node:http");
+    const base = await listen(echo());
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = request(`${base}/api/x`, { method: "TRACE" }, (res) => resolve(res.statusCode ?? 0));
+      req.on("error", reject);
+      req.end();
+    });
+    expect(status).toBe(400);
+  });
+
   it("serves a real Valet end to end", async () => {
     const acme = await makeSigner("https://acme.agents.platform.example");
     const t = setup({ platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }] });
@@ -187,6 +234,14 @@ describe("lambdaHandler", () => {
 
     const justFits = echo(() => new Response(new Uint8Array(4_000_000)));
     expect((await lambdaHandler(justFits, { origin: ISSUER })(event())).statusCode).toBe(200);
+  });
+
+  it("answers 400 for what cannot be a request, and tolerates what a gateway may pass on", async () => {
+    const handler = lambdaHandler(echo(), { origin: ISSUER });
+    expect((await handler(event({}, "TRACE"))).statusCode).toBe(400);
+    // A lower-case method, and a header value no header can hold.
+    const odd = await handler(event({ headers: { accept: "text/plain", "x-name": "caf\u00e9 \u2603" }, body: "x" }, "post"));
+    expect(odd.statusCode).toBe(200);
   });
 
   it("serves a real Valet", async () => {

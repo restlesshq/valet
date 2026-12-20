@@ -52,6 +52,8 @@ export async function verifyClientAssertion(
   // Everything that needs no network runs first, so a junk assertion never makes us fetch its `iss`.
   const { iss, sub, aud, iat, exp, jti } = claims;
   if (!header.alg || !CLIENT_ASSERTION_ALGS.includes(header.alg)) throw refuse("unsupported alg");
+  // The agent's key signs other things too, a delegation for one. Only a plain JWT is an assertion.
+  if (header.typ !== undefined && String(header.typ).toLowerCase() !== "jwt") throw refuse("wrong typ");
   if (typeof iss !== "string" || iss !== sub || !isAgentClientId(iss, input.allowLoopback)) {
     throw refuse("iss and sub must be the client_id URL");
   }

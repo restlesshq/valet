@@ -27,8 +27,8 @@ export async function overLimit(ctx: Context, request: Request, name: string, li
   }
 }
 
-// Fetching an agent's documents means fetching a URL the caller chose. A source is cut off
-// after too many requests that failed that way. Ones that verify are never counted.
+// After too many failed checks, an address may cause no new fetch of an agent's documents for a
+// while. An agent whose documents are already held is still served, so nobody else is locked out.
 async function strikeKey(ctx: Context, request: Request): Promise<{ key: string; expiresAt: Date } | null> {
   const ip = ctx.clientIp(request);
   if (!ip) return null;

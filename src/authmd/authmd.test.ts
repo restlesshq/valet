@@ -425,6 +425,18 @@ describe("ID-JAG registration", () => {
     expect((await t.approve(second.claim, ALICE)).status).toBe(200);
   });
 
+  it("makes one registration when two first requests for one person arrive together", async () => {
+    const t = start();
+    const [first, second] = await Promise.all([present(t, await idJag(t)), present(t, await idJag(t))]);
+    const bodies = [await body(first), await body(second)];
+    const made = bodies.filter((answer) => answer.registration_id);
+    // Either both saw the one registration, or the loser was told to send again.
+    expect(new Set(made.map((answer) => answer.registration_id)).size).toBe(1);
+    for (const response of [first, second]) expect([401, 503]).toContain(response.status);
+    const again = await body(await present(t, await idJag(t)));
+    expect(again.registration_id).toBe(made[0]!.registration_id);
+  });
+
   it("keeps the same provider subject apart from another provider's", async () => {
     const elsewhere = await makeSigner("https://other-provider.example");
     const t = setup({

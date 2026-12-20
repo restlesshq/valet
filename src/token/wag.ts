@@ -8,6 +8,7 @@ import { issueAccessToken, tokenResponse } from "./accessToken.js";
 // WAG section 7 asks that each refusal say who must act: an admin here, or the platform.
 const ADMIN = "An administrator of this server must act.";
 const PLATFORM = "The platform must issue a new assertion.";
+const TEN_YEARS_MS = 10 * 365 * 24 * 3600 * 1000;
 
 function matches(platform: Platform, claims: Peeked["claims"]): boolean {
   if (!platform.tenant) return true;
@@ -72,11 +73,6 @@ export async function wagGrant(ctx: Context, form: URLSearchParams, peeked: Peek
   }
 
   const known = await ctx.storage.agents.find(platform.id, claims.sub);
-  if (!known && platform.maxAgents !== undefined) {
-    if ((await ctx.storage.agents.count(platform.id)) >= platform.maxAgents) {
-      return oauthError("invalid_grant", `This platform has reached its limit of agents. ${ADMIN}`);
-    }
-  }
 
   // Single use. Recorded last, so a request refused above does not spend the assertion.
   const key = `wag-jti:${platform.id}:${await sha256Hex(claims.jti)}`;
@@ -85,6 +81,14 @@ export async function wagGrant(ctx: Context, form: URLSearchParams, peeked: Peek
     return oauthError("invalid_grant", `The assertion has already been used. ${PLATFORM}`);
   }
 
+  // Counted with one atomic step. Reading the number of agents and then adding one would let
+  // any number of new agents through if they all arrived at the same moment.
+  if (!known && platform.maxAgents !== undefined) {
+    const admitted = await ctx.storage.counters.increment(`wag-agents:${platform.id}`, new Date(ctx.now().getTime() + TEN_YEARS_MS));
+    if (admitted > platform.maxAgents) {
+      return oauthError("invalid_grant", `This platform has reached its limit of agents. ${ADMIN}`);
+    }
+  }
   await ctx.storage.agents.seen(platform.id, claims.sub, ctx.now());
   const token = await issueAccessToken(
     ctx,

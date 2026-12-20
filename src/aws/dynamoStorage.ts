@@ -99,7 +99,7 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         }),
       );
     } catch (error) {
-      if (expected !== null && error instanceof ConditionalCheckFailedException) throw new StaleWrite();
+      if (error instanceof ConditionalCheckFailedException) throw new StaleWrite();
       throw error;
     }
     const pointerExpires = expires ?? registration.claimTokenExpiresAt;
@@ -220,8 +220,10 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
       async increment(key, expiresAt) {
         const Key = { pk: `counter#${key}`, sk: SK };
         const names = { "#total": "total", "#expires": "expires" };
-        const expires = Math.floor(expiresAt.getTime() / 1000);
+        // Whole seconds, rounded so that a counter always outlives the second it is made in.
+        // One that looked expired at once would be started again by every caller and never count.
         const current = Math.floor(now().getTime() / 1000);
+        const expires = Math.max(Math.ceil(expiresAt.getTime() / 1000), current + 1);
         // DynamoDB removes an expired counter late, so one found expired is started again here.
         // Each step is a single conditional request, and a lost race simply goes round again.
         for (let attempt = 0; attempt < 5; attempt++) {
@@ -263,7 +265,7 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         const { Item } = await db.send(
           new GetCommand({ TableName, Key: { pk: `counter#${key}`, sk: SK }, ConsistentRead: true }),
         );
-        if (!Item || Number(Item.expires) * 1000 <= now().getTime()) return 0;
+        if (!Item || Number(Item.expires) <= Math.floor(now().getTime() / 1000)) return 0;
         return Number(Item.total ?? 0);
       },
     },

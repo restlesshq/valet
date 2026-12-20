@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { sha256Base64url } from "../encoding.js";
-import { ALICE, ISSUER, RESOURCE, body, setup, testIdentity, type Harness } from "../testing/harness.js";
+import { ALICE, ISSUER, RESOURCE, body, keys, setup, testIdentity, type Harness } from "../testing/harness.js";
 import { makeTestAgent, serveAgents, type TestAgent } from "../testing/testAgent.js";
 
 const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -179,16 +179,20 @@ describe("the consent page", () => {
     expect((await post(t, [["action", "allow"]])).status).toBe(404);
   });
 
-  it("cuts off an address whose agents keep failing to check out, and never a working one", async () => {
+  it("stops an address that keeps naming agents that do not check out from causing more fetches", async () => {
     const t = start({ clientIp: () => "203.0.113.9" });
     for (let i = 0; i < 40; i++) expect((await get(t)).status).toBe(200);
 
     for (let i = 0; i < 30; i++) {
       expect((await get(t, { client_id: `https://junk-${i}.example/agent.json` })).status).toBe(400);
     }
-    expect((await get(t)).status).toBe(429);
-    t.clock.advance(60);
+    const fetched = t.agentFetch.calls.length;
+    expect((await get(t, { client_id: "https://one-more.example/agent.json" })).status).toBe(429);
+    expect(t.agentFetch.calls).toHaveLength(fetched);
+    // The agent whose documents are already held is still served. Others at that address are not locked out.
     expect((await get(t)).status).toBe(200);
+    t.clock.advance(60);
+    expect((await get(t, { client_id: "https://one-more.example/agent.json" })).status).toBe(400);
   });
 });
 
@@ -288,15 +292,22 @@ describe("the code exchange", () => {
     expect((await exchange(t, code)).status).toBe(200);
   });
 
-  it("cuts off an address that keeps sending assertions that fail, and never a working agent", async () => {
+  it("stops an address that keeps sending assertions that fail, and still serves a working agent there", async () => {
     const t = start({ clientIp: () => "203.0.113.9" });
     for (let i = 0; i < 40; i++) expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
 
-    const code = await approve(t, ["api.read"]);
+    // Thrown out on sight, this costs no fetch and is not held against the address.
     const junk = { client_assertion_type: "x", client_assertion: "junk" };
-    for (let i = 0; i < 30; i++) await refusal(await exchange(t, "c", junk, null), 401, "invalid_client");
-    await refusal(await exchange(t, code), 429, "rate_limited");
-    t.clock.advance(60);
+    for (let i = 0; i < 40; i++) await refusal(await exchange(t, "c", junk, null), 401, "invalid_client");
+    expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
+
+    // These look right until the agent's documents are fetched, and there are none.
+    const stranger = async (n: number) => {
+      const made = await makeTestAgent({ host: `stranger-${n}.example`, audience: ISSUER, now: () => clock.seconds() });
+      return made.assertion();
+    };
+    for (let i = 0; i < 30; i++) await refusal(await exchange(t, "c", await stranger(i), null), 401, "invalid_client");
+    await refusal(await exchange(t, "c", await stranger(99), null), 429, "rate_limited");
     expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
   });
 
@@ -369,6 +380,21 @@ describe("refreshing", () => {
     const tokens = await body(await exchange(t, code));
     await refusal(await exchange(t, code), 400, "invalid_grant");
     await refusal(await refresh(t, tokens.refresh_token), 400, "invalid_grant");
+  });
+
+  it("does not cost the agent its sign-in when signing fails", async () => {
+    const t = start();
+    const token = await signIn(t);
+    // The signing service is briefly down, as a throttled key service would be.
+    const signJwt = keys.signJwt;
+    keys.signJwt = async () => {
+      throw new Error("ThrottlingException");
+    };
+    const failed = await refresh(t, token);
+    keys.signJwt = signJwt;
+    expect(failed.status).toBe(500);
+    // The same refresh token still works, because it was not spent before the new pass was signed.
+    expect((await refresh(t, token)).status).toBe(200);
   });
 
   it("narrows one access token and keeps the full grant on the new refresh token", async () => {

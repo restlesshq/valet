@@ -2,7 +2,7 @@
 
 One template that runs Valet in your own AWS account, in front of your API.
 
-> This template passes `cfn-lint`, and the function it deploys has been run locally against a stand-in for DynamoDB and KMS. It has not yet been deployed to a real account, so the key policies in particular are untested against real KMS. Treat the first deploy as a test.
+> This template passes `cfn-lint`, and the function it deploys has been run locally against a stand-in for DynamoDB and KMS. It has not yet been deployed to a real account, so the key and table policies in particular are untested against real AWS. Treat the first deploy as a test.
 
 ## What it creates
 
@@ -10,18 +10,31 @@ One template that runs Valet in your own AWS account, in front of your API.
 |---|---|
 | A Lambda function | Valet itself |
 | An HTTP API (API Gateway) | Valet's public address |
-| A DynamoDB table | What Valet remembers: sign-ins, registrations, counters |
+| A DynamoDB table | What Valet remembers: sign-ins, registrations, counters. Only the function may read or write it |
+| A log group | What Valet did, kept for 30 days |
 | A KMS signing key (RSA 2048) | Signs the passes. The private half cannot leave KMS, and only the function may sign |
 | A KMS encryption key | Locks a pasted API key before an agent is given it to carry. Only the function may open one |
 
 When a person pastes their key, Valet asks KMS to lock it and hands the locked form to the agent. Each call the agent makes brings it back for Valet to open.
 
-**Who can open a locked key.** The encryption key's policy refuses `kms:Decrypt` to every principal except the function's own role, even one whose IAM policy allows it, administrators included. The signing key refuses `kms:Sign` the same way, so nobody else can mint a pass. Two things to plan for:
+**Who can act as Valet.** Three policies in the template refuse everyone but the function's own role, even a principal whose IAM policy would allow it, administrators included:
 
-- Anyone who may edit a key's policy (`kms:PutKeyPolicy`) can lift that rule. AWS records it in CloudTrail when they do.
-- Anyone who can change the function's code, or assume its role, acts as the function.
+- The encryption key refuses to open a locked key (`kms:Decrypt`, `kms:ReEncryptFrom`).
+- The signing key refuses to sign (`kms:Sign`), so nobody else can mint a pass.
+- The table refuses to read or write rows. A row can stand for an approved sign-in, so writing one would be as good as minting a pass.
 
-**What the table holds.** With no sign-in of your own, no API key is written to the table, locked or not. If you add your own sign-in and still have people paste keys (see below), each person's key is kept in the table, locked by the same KMS key.
+The role itself only works from inside this one function. Another function given the same role, or the role's credentials used anywhere else, reaches neither the keys nor the table.
+
+That still leaves people who can change the rules, and you should know who they are:
+
+- Anyone who may edit a key policy or the table's policy (`kms:PutKeyPolicy`, `dynamodb:PutResourcePolicy`). AWS records it in CloudTrail when they do.
+- Anyone who can change the function: its code, its settings (`TABLE_NAME` could be pointed at another table), or its layers.
+- Anyone who can change the API Gateway integration, which sees a pasted key before it is locked.
+- Anyone who can disable or schedule deletion of a key. That opens nothing, but everyone would have to approve again.
+
+**What the table holds.** With no sign-in of your own, no API key is written to the table, locked or not. If you add your own sign-in and still have people paste keys (see below), each person's key is kept in the table, locked by the same KMS key, with its last four characters beside it so the person can tell which key is connected.
+
+**What is logged.** The function logs each sign-in, registration and forwarded call to CloudWatch, kept for 30 days. A log line can hold a person's ID, an agent's address and the path of a call (never its query, a key, a pass or an email). If your paths or IDs are sensitive, restrict who can read the log group.
 
 The two KMS keys are billed monthly whether or not Valet is used. Everything else is billed by use.
 
@@ -62,7 +75,17 @@ After changing `valet.config.json`, build and deploy again.
 
 ## Your own domain
 
-Out of the box Valet uses the address API Gateway assigns. To use your own, map a custom domain to the HTTP API, then deploy again with the `PublicUrl` parameter set to it (for example `https://valet.example.com`). Valet's address is part of every pass it signs, so changing it signs everyone out.
+Out of the box Valet uses the address API Gateway assigns. To use your own, map a custom domain to the HTTP API, then deploy again with the `PublicUrl` parameter set to it (for example `https://valet.example.com`). The address API Gateway assigned then stops answering. Valet's address is part of every pass it signs, so changing it signs everyone out.
+
+Valet's address always comes from this setting. It is never read from a request.
+
+## Limits on traffic
+
+API Gateway lets through 50 requests a second, with bursts of 100, and tells callers beyond that to slow down. Change the `RequestsPerSecond` and `RequestBurst` parameters to suit your API.
+
+## Taking it down
+
+The table is protected against deletion, so deleting the stack stops there. Switch off deletion protection on the table first if you mean to remove everything. The two KMS keys are not deleted at once: AWS holds them for 30 days in case you change your mind.
 
 ## The config file
 
@@ -80,6 +103,8 @@ Out of the box Valet uses the address API Gateway assigns. To use your own, map 
 
 - **`upstream.url`** is your API. By default the credential is sent as `Authorization: Bearer <key>`. To send it another way, add `"auth": { "header": "X-Api-Key" }`.
 - **`scopes`** are shown to the person approving, so write each `description` for them. A scope marked `"write": true` starts unticked. Reading needs a scope without it, and every other kind of call needs one with it. Leave write scopes out to make Valet read-only.
+- To split the API into parts, give a scope `"paths": ["/orders"]`. It then covers only calls under those paths. Only one viewing scope and one write scope may go without `paths`, since two that covered everything could not be told apart.
+- **`upstream.url`** must be `https`. If your API is only reachable over plain `http` on a private network, add `"allowInsecure": true` to say you know the key crosses that link unencrypted.
 - **`platforms`** lists agent platforms whose agents may act on their own, with no person approving each one. Each entry needs an `id`, the platform's `issuer`, its `keys` (for example `{ "jwksUri": "https://..." }`) and the `scopes` its agents may hold.
 
 ## Your own sign-in, or your own credentials

@@ -275,6 +275,13 @@ describe("the workload authorization grant", () => {
     });
   });
 
+  it("holds the cap on new agents when many arrive at the same moment", async () => {
+    const t = setup({ platforms: [platform({ maxAgents: 2 })] });
+    const assertions = await Promise.all(Array.from({ length: 12 }, (_, i) => acme.sign(claims(t, { sub: `agent-${i}` }))));
+    const responses = await Promise.all(assertions.map((assertion) => grant(t, assertion)));
+    expect(responses.filter((response) => response.status === 200)).toHaveLength(2);
+  });
+
   it("caps new agents for a platform, and still serves the ones it knows", async () => {
     const t = setup({ platforms: [platform({ maxAgents: 1 })] });
     expect((await grant(t, await acme.sign(claims(t, { sub: "first" })))).status).toBe(200);
@@ -386,6 +393,18 @@ describe("the token endpoint", () => {
     );
     await refusal(twice, "invalid_request");
     await refusal(await t.token({ grant_type: JWT_BEARER }), "invalid_request");
+  });
+
+  it("refuses a flood of parameters without stalling", async () => {
+    const t = setup();
+    // Sixteen thousand distinct names fit in a small body. Checking each against the rest took a second.
+    const flood = Array.from({ length: 16_000 }, (_, i) => i).join("&");
+    const started = performance.now();
+    const response = await t.valet.handle(
+      new Request(`${ISSUER}/oauth/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: flood }),
+    );
+    await refusal(response, "invalid_request");
+    expect(performance.now() - started).toBeLessThan(200);
   });
 
   it("refuses a body that is too large", async () => {

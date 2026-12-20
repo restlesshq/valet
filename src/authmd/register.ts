@@ -152,6 +152,9 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
   }
 
   const registration = existing ?? newRegistration(ctx, "identity_assertion", []);
+  // One registration per person at a provider. The ID is derived from the pair, so two requests
+  // arriving together cannot each make one: the second create is refused and tried again.
+  if (!existing) registration.id = `reg_${(await sha256Hex(`${ctx.issuer}\n${provider.issuer}\n${claims.sub}`)).slice(0, 32)}`;
   registration.provider = { issuer: provider.issuer, subject: claims.sub };
   registration.claimEmail = email;
 

@@ -1,7 +1,13 @@
 import type { JWK } from "jose";
 
-/** Fetches a document from a URL the agent chose. `fresh` looks past the cache. */
-export type FetchAgentJson = (url: string, options?: { fresh?: boolean }) => Promise<unknown>;
+/** Fetches a document from a URL the agent chose. `fresh` looks past the cache, and `cachedOnly`
+ *  must answer from the cache or throw, without making a request. */
+export type FetchAgentJson = (url: string, options?: { fresh?: boolean; cachedOnly?: boolean }) => Promise<unknown>;
+
+/** The same fetcher, made to answer only from what it already holds. */
+export function cachedOnly(fetchJson: FetchAgentJson): FetchAgentJson {
+  return (url) => fetchJson(url, { cachedOnly: true });
+}
 
 /** A Personal Agent's published identity: its metadata document and key set (Poppy 4.1). */
 export interface AgentIdentity {

@@ -46,11 +46,11 @@ All three standards, behind one token endpoint, and the forwarder:
 - **WAG:** a platform an admin registered signs a grant naming one agent, and the agent trades it for a pass.
 - **auth.md:** an agent registers with no person, with an email, or with a provider's signed statement (an ID-JAG). A person approves by signing in and typing a six-digit code.
 - **Poppy:** a person's assistant sends them to a consent page that names the assistant and the domain its identity came from. Every call the assistant then makes is signed with its own key, so a copied pass is useless.
-- **The forwarder:** a call to `/api/...` is checked, the pass is swapped for a credential your API already accepts, and the call is sent on. Reading needs a viewing permission. Anything else needs a permission that makes changes, which a person has to tick.
+- **The forwarder:** a call to `/api/...` is checked, the pass is swapped for a credential your API already accepts, and the call is sent on. Reading needs a viewing permission. Anything else needs a permission that makes changes, which a person has to tick. A permission can cover the whole API or only some paths. The key is removed from anything your API sends back, in case it echoes its request.
 
 Passes are signed JWTs (RS256 by default), and the keys to check them are published, so an API or a gateway can verify one without sharing a secret.
 
-Not built yet: the container image, token revocation for auth.md, and a way to map permissions to individual endpoints.
+Not built yet: the container image, and token revocation for auth.md.
 
 Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs and encrypts with) and **identity** (who is approving).
 
@@ -101,6 +101,8 @@ import { lambdaHandler } from "@restlessai/valet/lambda";
 
 export const handler = lambdaHandler(valet, { origin: "https://valet.example.com" });
 ```
+
+To end someone's access, call `valet.signOut({ person })` for a person or `valet.signOut({ client })` for an agent. Every sign-in of theirs stops refreshing, and passes already issued run out within five minutes.
 
 `memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
 

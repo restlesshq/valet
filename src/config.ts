@@ -192,12 +192,36 @@ export interface Context {
   nowSeconds: () => number;
 }
 
+/** The defaults with the owner's settings over them. Each must be a real, positive number. */
+function settings<T extends Lifetimes | Limits>(name: string, defaults: T, given: Partial<T> | undefined): T {
+  const merged = { ...defaults };
+  for (const [key, value] of Object.entries(given ?? {})) {
+    if (!(key in defaults)) throw new Error(`Valet: ${name}.${key} is not a setting.`);
+    // An unset or mistyped value must never win. Compared against NaN, every check would pass:
+    // codes would not expire, and the limits would not limit.
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+      throw new Error(`Valet: ${name}.${key} must be between 1 and whatever you need. It was ${String(value)}.`);
+    }
+    (merged as unknown as Record<string, number>)[key] = value;
+  }
+  return merged;
+}
+
 // RFC 6749 section 3.3: printable ASCII with no space, quote or backslash.
 const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
 
 export function createContext(config: ValetConfig): Context {
   if (!isIssuerIdentifier(config.issuer) || config.issuer.endsWith("/")) {
     throw new Error("Valet: issuer must be an https URL with no query, fragment or trailing slash.");
+  }
+  // The issuer is compared as one exact string everywhere, by us and by every agent. A form a
+  // URL parser would rewrite, such as an upper-case host, would never match what they compute.
+  const parsed = new URL(config.issuer);
+  if (`${parsed.origin}${parsed.pathname.replace(/\/$/, "")}` !== config.issuer) {
+    throw new Error(`Valet: issuer must be written the way a URL parser would write it: ${parsed.origin}${parsed.pathname.replace(/\/$/, "")}`);
+  }
+  if (config.resource !== undefined && !URL.canParse(config.resource)) {
+    throw new Error("Valet: resource must be an absolute URL.");
   }
   if (!config.name) throw new Error("Valet: name is required.");
   if (config.scopes.length === 0) throw new Error("Valet: at least one scope is required.");
@@ -251,12 +275,13 @@ export function createContext(config: ValetConfig): Context {
   }
   const openapi = config.openapi;
   const keySignIn = !config.identity && !!config.upstream && !config.credential;
+  const lifetimes = settings("lifetimes", DEFAULT_LIFETIMES, config.lifetimes);
+  const limits = settings("limits", DEFAULT_LIMITS, config.limits);
   // A pass cannot be taken back once issued, so its lifetime is the damage a stolen one can do.
-  const accessTokenSeconds = config.lifetimes?.accessTokenSeconds ?? DEFAULT_LIFETIMES.accessTokenSeconds;
-  if (!(accessTokenSeconds > 0 && accessTokenSeconds <= MAX_ACCESS_TOKEN_SECONDS)) {
+  if (lifetimes.accessTokenSeconds > MAX_ACCESS_TOKEN_SECONDS) {
     throw new Error(`Valet: lifetimes.accessTokenSeconds must be between 1 and ${MAX_ACCESS_TOKEN_SECONDS}.`);
   }
-  const local = config.issuer.startsWith("http:");
+  const local = parsed.protocol === "http:";
   const now = config.now ?? (() => new Date());
   const onEvent = config.onEvent;
   const onError = config.onError ?? (() => {});
@@ -278,8 +303,8 @@ export function createContext(config: ValetConfig): Context {
     credential: config.credential ?? null,
     openapi: typeof openapi === "function" ? (openapi as () => Promise<OpenApiDocument>) : openapi ? async () => openapi : null,
     upstreamFetch: config.upstreamFetch ?? ((input, init) => fetch(input, init)),
-    lifetimes: { ...DEFAULT_LIFETIMES, ...config.lifetimes },
-    limits: { ...DEFAULT_LIMITS, ...config.limits },
+    lifetimes,
+    limits,
     clientIp: config.clientIp ?? adapterClientIp,
     // A listener that throws must not turn an issued token into a 500.
     emit(event) {

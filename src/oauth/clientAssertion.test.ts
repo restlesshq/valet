@@ -76,6 +76,17 @@ describe("verifyClientAssertion", () => {
     await expect(verify(forged)).rejects.toThrow("client assertion did not verify");
   });
 
+  it("refuses another kind of JWT the agent's key signed, such as a delegation", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const sign = (typ: string) =>
+      new SignJWT({ iss: CLIENT_ID, sub: CLIENT_ID, aud: ISSUER, iat: now, exp: now + 60, jti: "d1" })
+        .setProtectedHeader({ alg: "ES256", kid: "root-ES256", typ })
+        .sign(keys.ES256!.key);
+    await expect(verify(await sign("poppy-delegation+jwt"))).rejects.toThrow("wrong typ");
+    expect(fetched).toEqual([]);
+    expect((await verify(await sign("JWT"))).clientId).toBe(CLIENT_ID);
+  });
+
   it("refuses another assertion type", async () => {
     await expect(
       verifyClientAssertion({ assertionType: "urn:other", assertion: await assertion(), issuer: ISSUER, fetchJson }),

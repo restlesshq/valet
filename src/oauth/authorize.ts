@@ -18,6 +18,7 @@ import {
   type CarriedKey,
 } from "../vault.js";
 import { isAgentClientId, redirectUriAllowed, resolveAgentClient, type AgentClient } from "./agentClient.js";
+import { cachedOnly } from "../poppy/agentIdentity.js";
 import { isValidChallenge } from "./pkce.js";
 import { currentGeneration, newFamily, newSecret } from "./signins.js";
 
@@ -64,12 +65,13 @@ async function validate(ctx: Context, request: Request, params: AuthParams): Pro
   });
   if (!isAgentClientId(params.client_id, ctx.local)) return refuse(400, "The client is not known here.");
   // Resolving an agent fetches a URL the caller chose.
-  if (await agentChecksBlocked(ctx, request)) return refuse(429, "Too many requests. Try again in a minute.");
+  const blocked = await agentChecksBlocked(ctx, request);
 
   let agent: AgentClient;
   try {
-    agent = await resolveAgentClient(params.client_id, ctx.agentFetch);
+    agent = await resolveAgentClient(params.client_id, blocked ? cachedOnly(ctx.agentFetch) : ctx.agentFetch);
   } catch (error) {
+    if (blocked) return refuse(429, "Too many requests. Try again in a minute.");
     // What our fetch of the agent's URL saw goes to the owner, never to the page.
     ctx.emit({ type: "agent.refused", where: "authorize", detail: error instanceof Error ? error.message : "error" });
     await agentCheckFailed(ctx, request);

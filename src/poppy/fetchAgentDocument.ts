@@ -81,11 +81,12 @@ export function createAgentFetcher(options: AgentFetcherOptions = {}): FetchAgen
     const hit = cache.get(rawUrl);
     // Anyone can ask for a fresh look with a made-up kid. It is granted at most once per interval,
     // or Valet could be made to hammer an agent's host.
-    const fresh = !!asked.fresh && !(hit && Date.now() - hit.fetchedAt < refetchIntervalMs);
+    const fresh = !!asked.fresh && !asked.cachedOnly && !(hit && Date.now() - hit.fetchedAt < refetchIntervalMs);
     if (hit && Date.now() < hit.until && !(fresh && hit.error === undefined)) {
       if (hit.error !== undefined) throw new AgentDocumentError(hit.error);
       return hit.value;
     }
+    if (asked.cachedOnly) throw new AgentDocumentError("not fetched: this caller may not cause a fetch right now");
 
     let entry: Entry;
     try {

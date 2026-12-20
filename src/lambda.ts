@@ -31,6 +31,16 @@ export interface LambdaHandlerOptions {
 // refused while it is being read, so a huge answer from the API cannot fill the function's memory.
 const MAX_RESPONSE_BYTES = 4_400_000;
 
+function refusal(statusCode: number, body: Record<string, string>): LambdaHttpResult {
+  return {
+    statusCode,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+    cookies: [],
+    body: Buffer.from(JSON.stringify(body)).toString("base64"),
+    isBase64Encoded: true,
+  };
+}
+
 /** The whole body, or null once it passes the limit. */
 async function readCapped(response: Response): Promise<Buffer | null> {
   const reader = response.body?.getReader();
@@ -56,16 +66,28 @@ export function lambdaHandler(valet: Valet, options: LambdaHandlerOptions) {
   return async (event: LambdaHttpEvent): Promise<LambdaHttpResult> => {
     const headers = new Headers();
     for (const [name, value] of Object.entries(event.headers ?? {})) {
-      if (value !== undefined) headers.set(name, value);
+      if (value === undefined) continue;
+      try {
+        headers.set(name, value);
+      } catch {
+        // API Gateway passes bytes on that are not a legal header. One is dropped, not the request.
+      }
     }
     // Payload 2.0 moves cookies out of the headers.
     if (event.cookies?.length) headers.set("cookie", event.cookies.join("; "));
-    const { method, sourceIp } = event.requestContext.http;
+    const { sourceIp } = event.requestContext.http;
+    const method = event.requestContext.http.method.toUpperCase();
 
     const hasBody = method !== "GET" && method !== "HEAD" && event.body != null;
     const body = !hasBody ? undefined : event.isBase64Encoded ? Buffer.from(event.body!, "base64") : event.body!;
     const query = event.rawQueryString ? `?${event.rawQueryString}` : "";
-    const request = new Request(`${origin}${event.rawPath}${query}`, { method, headers, body });
+    let request: Request;
+    try {
+      request = new Request(`${origin}${event.rawPath}${query}`, { method, headers, body });
+    } catch {
+      // A method or path that cannot be a request at all, such as TRACE.
+      return refusal(400, { error: "invalid_request" });
+    }
     // The gateway reports the address. It is not read from any header.
     if (sourceIp) setClientIp(request, sourceIp);
     const response = await valet.handle(request);
@@ -76,16 +98,7 @@ export function lambdaHandler(valet: Valet, options: LambdaHandlerOptions) {
     });
     result.cookies = response.headers.getSetCookie();
     const bytes = await readCapped(response);
-    if (!bytes) {
-      const refusal = JSON.stringify({ error: "response_too_large", error_description: "The answer is too large to pass on." });
-      return {
-        statusCode: 502,
-        headers: { "content-type": "application/json", "cache-control": "no-store" },
-        cookies: [],
-        body: Buffer.from(refusal).toString("base64"),
-        isBase64Encoded: true,
-      };
-    }
+    if (!bytes) return refusal(502, { error: "response_too_large", error_description: "The answer is too large to pass on." });
     // Always base64, so a binary answer from the API survives.
     result.body = bytes.toString("base64");
     return result;

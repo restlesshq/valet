@@ -77,7 +77,7 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
     },
     registrations: {
       async create(registration) {
-        if (registrations.has(registration.id)) throw new Error("Registration already exists.");
+        if (registrations.has(registration.id)) throw new StaleWrite();
         registrations.set(registration.id, structuredClone(registration));
       },
       async find(id) {
@@ -139,7 +139,10 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
         for (const [name, counter] of counters) {
           if (counter.expiresAt <= current) counters.delete(name);
         }
-        const counter = counters.get(key) ?? { total: 0, expiresAt };
+        // A counter must outlive the moment it is made, or every caller would find it expired
+        // and start it again at one. So an expiry that has already passed is moved just ahead.
+        const soonest = new Date(current.getTime() + 1000);
+        const counter = counters.get(key) ?? { total: 0, expiresAt: expiresAt > soonest ? expiresAt : soonest };
         counter.total++;
         counters.set(key, counter);
         return counter.total;
