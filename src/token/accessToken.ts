@@ -1,0 +1,88 @@
+import { createLocalJWKSet, jwtVerify } from "jose";
+
+import type { Context } from "../config.js";
+import { base64url, randomBytes } from "../encoding.js";
+import { json, splitScope } from "../http.js";
+import { ALGORITHMS } from "../jwt/assertion.js";
+
+/** Who a token was issued to, and under which standard. */
+export type Principal =
+  | { standard: "wag"; platform: string; agent: string }
+  | { standard: "auth.md"; registration: string; epoch: number };
+
+export interface AccessTokenClaims {
+  iss: string;
+  sub: string;
+  aud: string;
+  exp: number;
+  iat: number;
+  jti: string;
+  /** Space-delimited, as RFC 9068 has it. */
+  scope: string;
+  client_id: string;
+  valet: Principal;
+}
+
+/** A platform ID has no ":", so an agent's subject never reads as another platform's. */
+export function subjectOf(principal: Principal): string {
+  if (principal.standard === "wag") return `agent:${principal.platform}:${principal.agent}`;
+  return principal.registration;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: "Bearer";
+  expires_in: number;
+  scope: string;
+}
+
+export async function issueAccessToken(ctx: Context, principal: Principal, scopes: string[]): Promise<TokenResponse> {
+  const now = ctx.nowSeconds();
+  const subject = subjectOf(principal);
+  const claims: AccessTokenClaims = {
+    iss: ctx.issuer,
+    sub: subject,
+    aud: ctx.resource,
+    exp: now + ctx.lifetimes.accessTokenSeconds,
+    iat: now,
+    jti: base64url(randomBytes(16)),
+    scope: scopes.join(" "),
+    client_id: subject,
+    valet: principal,
+  };
+  const token = await ctx.keys.signJwt({ ...claims }, { typ: "at+jwt" });
+  ctx.emit({ type: "token.issued", standard: principal.standard, subject, scopes });
+  return {
+    access_token: token,
+    token_type: "Bearer",
+    expires_in: ctx.lifetimes.accessTokenSeconds,
+    scope: claims.scope,
+  };
+}
+
+/** `extra` carries auth.md's additions to the standard token response. */
+export function tokenResponse(token: TokenResponse, extra: Record<string, unknown> = {}): Response {
+  return json(200, { ...token, ...extra });
+}
+
+/** Check a token Valet issued. Null for anything that does not verify. */
+export async function verifyAccessToken(ctx: Context, token: string): Promise<AccessTokenClaims | null> {
+  try {
+    const { payload } = await jwtVerify(token, createLocalJWKSet(await ctx.keys.jwks()), {
+      algorithms: ALGORITHMS,
+      issuer: ctx.issuer,
+      audience: ctx.resource,
+      typ: "at+jwt",
+      requiredClaims: ["sub", "exp", "iat", "jti", "scope"],
+      currentDate: ctx.now(),
+    });
+    return payload as unknown as AccessTokenClaims;
+  } catch {
+    return null;
+  }
+}
+
+/** True when a token's scope string holds `wanted`. */
+export function hasScope(claims: Pick<AccessTokenClaims, "scope">, wanted: string): boolean {
+  return splitScope(claims.scope).includes(wanted);
+}

@@ -1,0 +1,107 @@
+import type { Context } from "../config.js";
+import { base64url, randomBytes, randomCode, randomToken, sha256Hex } from "../encoding.js";
+import type { Registration, RegistrationKind } from "../storage.js";
+
+/** The `typ` header of an ID-JAG, and of the assertion Valet signs in return. */
+export const ID_JAG_TYPE = "oauth-id-jag+jwt";
+export const ID_JAG_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id-jag";
+export const JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+export const CLAIM_GRANT = "urn:workos:agent-auth:grant-type:claim";
+
+export function endpoints(ctx: Pick<Context, "issuer">) {
+  return {
+    token: `${ctx.issuer}/oauth/token`,
+    jwks: `${ctx.issuer}/.well-known/jwks.json`,
+    identity: `${ctx.issuer}/agent/identity`,
+    claim: `${ctx.issuer}/agent/identity/claim`,
+    claimComplete: `${ctx.issuer}/agent/identity/claim/complete`,
+    claimPage: `${ctx.issuer}/claim`,
+  };
+}
+
+/** Lower-cased and trimmed, or null when it does not look like an email. */
+export function normalizeEmail(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const email = value.trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  return email;
+}
+
+/** An unclaimed registration ends when its window closes. A claimed one does not. */
+export function isExpired(ctx: Pick<Context, "now">, registration: Registration): boolean {
+  if (registration.claimedBy) return false;
+  return !!registration.expiresAt && registration.expiresAt <= ctx.now();
+}
+
+export function newRegistration(ctx: Context, kind: RegistrationKind, scopes: string[]): Registration {
+  const now = ctx.now();
+  return {
+    id: randomToken("reg", 16),
+    kind,
+    createdAt: now,
+    epoch: 0,
+    scopes,
+    expiresAt: new Date(now.getTime() + ctx.lifetimes.claimWindowSeconds * 1000),
+  };
+}
+
+/** Give the registration a new claim token. Only its hash is kept. */
+export async function setClaimToken(ctx: Context, registration: Registration) {
+  const token = randomToken("clm");
+  const expires = new Date(ctx.now().getTime() + ctx.lifetimes.claimWindowSeconds * 1000);
+  registration.claimTokenHash = await sha256Hex(token);
+  registration.claimTokenExpiresAt = expires;
+  return { claim_url: endpoints(ctx).claim, claim_token: token, claim_token_expires: expires.toISOString() };
+}
+
+export function codeHash(attemptId: string, code: string): Promise<string> {
+  return sha256Hex(`${attemptId}:${code}`);
+}
+
+/** Start a new run of the ceremony. The link and code of any earlier run stop working. */
+export async function startAttempt(ctx: Context, registration: Registration) {
+  const id = randomToken("cla", 16);
+  const token = randomToken("cat");
+  const code = randomCode();
+  const seconds = ctx.lifetimes.userCodeSeconds;
+  registration.attempt = {
+    id,
+    tokenHash: await sha256Hex(token),
+    codeHash: await codeHash(id, code),
+    expiresAt: new Date(ctx.now().getTime() + seconds * 1000),
+  };
+  return {
+    user_code: code,
+    expires_in: seconds,
+    verification_uri: `${endpoints(ctx).claimPage}?claim_attempt_token=${token}`,
+    interval: ctx.lifetimes.pollIntervalSeconds,
+  };
+}
+
+/** The scopes a person could grant: what an agent is told to expect after a claim. */
+export function grantableScopes(ctx: Context): string[] {
+  return ctx.scopes.map((scope) => scope.name);
+}
+
+/** Sign the assertion an agent exchanges for access tokens. `sub` is the registration. */
+export async function mintIdentityAssertion(ctx: Context, registration: Registration) {
+  const now = ctx.nowSeconds();
+  const exp = now + ctx.lifetimes.identityAssertionSeconds;
+  const claims: Record<string, unknown> = {
+    iss: ctx.issuer,
+    aud: ctx.issuer,
+    sub: registration.id,
+    jti: base64url(randomBytes(16)),
+    iat: now,
+    exp,
+    epoch: registration.epoch,
+  };
+  if (registration.claimedBy) {
+    claims.email = registration.claimedBy.email;
+    claims.email_verified = true;
+  }
+  return {
+    identity_assertion: await ctx.keys.signJwt(claims, { typ: ID_JAG_TYPE }),
+    assertion_expires: new Date(exp * 1000).toISOString(),
+  };
+}

@@ -1,0 +1,96 @@
+import type { Agent, Platform, Provider, Registration, Storage } from "../storage.js";
+import { checkPlatforms, checkProviders } from "../trust.js";
+
+export interface MemoryStorageOptions {
+  platforms?: Platform[];
+  providers?: Provider[];
+  now?: () => Date;
+}
+
+/** Storage that lives in this process: for tests, demos and one small server. */
+export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
+  const platforms = structuredClone(options.platforms ?? []);
+  const providers = structuredClone(options.providers ?? []);
+  checkPlatforms(platforms);
+  checkProviders(providers);
+
+  const now = options.now ?? (() => new Date());
+  const agents = new Map<string, Agent>();
+  const registrations = new Map<string, Registration>();
+  const counters = new Map<string, { total: number; expiresAt: Date }>();
+
+  // JSON keeps the pair unambiguous whatever characters a subject holds.
+  const agentKey = (platformId: string, subject: string) => JSON.stringify([platformId, subject]);
+
+  const findRegistration = (match: (registration: Registration) => boolean) => {
+    for (const registration of registrations.values()) {
+      if (match(registration)) return structuredClone(registration);
+    }
+    return null;
+  };
+
+  return {
+    platforms: {
+      async findByIssuer(issuer) {
+        return structuredClone(platforms.filter((platform) => platform.issuer === issuer));
+      },
+    },
+    providers: {
+      async findByIssuer(issuer) {
+        return structuredClone(providers.find((provider) => provider.issuer === issuer) ?? null);
+      },
+    },
+    agents: {
+      async find(platformId, subject) {
+        return structuredClone(agents.get(agentKey(platformId, subject)) ?? null);
+      },
+      async count(platformId) {
+        let total = 0;
+        for (const agent of agents.values()) if (agent.platformId === platformId) total++;
+        return total;
+      },
+      async seen(platformId, subject, at) {
+        const key = agentKey(platformId, subject);
+        const existing = agents.get(key);
+        if (existing) existing.lastSeenAt = at;
+        else agents.set(key, { platformId, subject, firstSeenAt: at, lastSeenAt: at });
+      },
+    },
+    registrations: {
+      async create(registration) {
+        if (registrations.has(registration.id)) throw new Error("Registration already exists.");
+        registrations.set(registration.id, structuredClone(registration));
+      },
+      async find(id) {
+        return structuredClone(registrations.get(id) ?? null);
+      },
+      async findByClaimToken(hash) {
+        return findRegistration((registration) => registration.claimTokenHash === hash);
+      },
+      async findByAttemptToken(hash) {
+        return findRegistration((registration) => registration.attempt?.tokenHash === hash);
+      },
+      async findByProvider(issuer, subject) {
+        return findRegistration(
+          (registration) => registration.provider?.issuer === issuer && registration.provider.subject === subject,
+        );
+      },
+      async save(registration) {
+        if (!registrations.has(registration.id)) throw new Error("Registration does not exist.");
+        registrations.set(registration.id, structuredClone(registration));
+      },
+    },
+    counters: {
+      async increment(key, expiresAt) {
+        const current = now();
+        for (const [name, counter] of counters) {
+          if (counter.expiresAt <= current) counters.delete(name);
+        }
+        const counter = counters.get(key) ?? { total: 0, expiresAt };
+        counter.total++;
+        counters.set(key, counter);
+        return counter.total;
+      },
+    },
+  };
+}
