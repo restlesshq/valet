@@ -74,9 +74,8 @@ export async function currentGeneration(ctx: Context, personId: string, clientId
 }
 
 /** False once the person or the agent has been signed out everywhere since this grant was made. */
-export async function isCurrent(ctx: Context, grant: Grant): Promise<boolean> {
-  const now = await currentGeneration(ctx, grant.person.id, grant.clientId);
-  return now.person === grant.generation.person && now.client === grant.generation.client;
+export function isCurrent(ctx: Context, grant: Grant): Promise<boolean> {
+  return isCurrentPass(ctx, grant.person.id, grant.clientId, grant.generation);
 }
 
 /** Sign a person, or an agent, out of every sign-in at once. Raising the generation strands them all. */

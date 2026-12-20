@@ -689,9 +689,26 @@ describe("signing a person out of everything", () => {
     await t.approve(first.claim, ALICE);
     expect((await present("j2")).status).toBe(200);
 
+    const linked = await body(await present("j2b"));
+    const pass = (await body(await exchange(t, linked.identity_assertion))).access_token;
+    expect(await t.valet.verifyAccessToken(pass)).not.toBeNull();
+
     await t.valet.signOut({ person: "user_alice" });
+    expect(await t.valet.verifyAccessToken(pass)).toBeNull();
     const after = await present("j3");
     await refused(after, 401, "interaction_required");
+    // Asking again must not bring back what the sign-out ended: neither the pass nor the assertion.
+    expect(await t.valet.verifyAccessToken(pass)).toBeNull();
+    await refused(await exchange(t, linked.identity_assertion), 400, "invalid_grant");
+  });
+
+  it("refuses a pass for a registration that needs a person and has none", async () => {
+    const { t, registered, tokens } = await claimed();
+    // The record loses its person some other way, a bad write for one, with the epoch unchanged.
+    const row = (await t.storage.registrations.find(registered.registration_id))!;
+    const { claimedBy: _gone, claimedGeneration: _generation, ...unclaimed } = row;
+    await t.storage.registrations.save(unclaimed);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
   });
 });
 

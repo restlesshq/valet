@@ -154,6 +154,9 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     delete existing.claimedAt;
     delete existing.claimedGeneration;
     existing.scopes = [];
+    // The passes and assertions from before name the old epoch. Without this they would come
+    // back to life, since nothing on the record would say the person had signed out.
+    existing.epoch += 1;
   }
   if (existing?.claimedBy) {
     return json(200, {

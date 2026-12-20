@@ -175,6 +175,25 @@ describe("a Valet on DynamoDB and KMS", () => {
   });
 });
 
+describe("the agent count on DynamoDB", () => {
+  it("starts from the agents already there, when they were added before the count was kept", async () => {
+    const { PutItemCommand } = await import("@aws-sdk/client-dynamodb");
+    const platform = `legacy-${crypto.randomUUID()}`;
+    // Two agent rows written the old way, with no count item beside them.
+    for (const subject of ["a", "b"]) {
+      await dynamo.client.send(
+        new PutItemCommand({ TableName: dynamo.table, Item: { pk: { S: `agents#${platform}` }, sk: { S: `old-${subject}` }, data: { S: "{}" } } }),
+      );
+    }
+    const storage = dynamoStorage({ client: dynamo.client, table: dynamo.table });
+    expect(await storage.agents.count(platform)).toBe(2);
+    // Already at a cap of two, so a new agent is refused instead of being let in as the first.
+    expect(await storage.agents.admit(platform, "new", new Date(), 2)).toBe(false);
+    expect(await storage.agents.admit(platform, "new", new Date(), 3)).toBe(true);
+    expect(await storage.agents.count(platform)).toBe(3);
+  });
+});
+
 describe("an ID-JAG registration on DynamoDB", () => {
   it("is found again when the pointer to it has been removed before the row itself", async () => {
     // DynamoDB removes expired items one by one, in no order. The row can outlive its pointer.

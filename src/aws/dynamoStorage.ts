@@ -4,6 +4,7 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
+  QueryCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 
@@ -115,6 +116,40 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
     return registration && matches(registration) ? registration : null;
   }
 
+  /** The number of agents a platform has, kept as one item beside them. */
+  async function readCount(platformId: string): Promise<number> {
+    const pk = `agents#${platformId}`;
+    const { Item } = await db.send(new GetCommand({ TableName, Key: { pk, sk: COUNT_SK }, ConsistentRead: true }));
+    if (Item) return Number(Item.total ?? 0);
+    // No count yet. Agents may be there from before it was kept, so it starts from the rows.
+    let total = 0;
+    let start: Record<string, unknown> | undefined;
+    do {
+      const page = await db.send(
+        new QueryCommand({
+          TableName,
+          KeyConditionExpression: "pk = :pk",
+          ExpressionAttributeValues: { ":pk": pk },
+          Select: "COUNT",
+          ConsistentRead: true,
+          ExclusiveStartKey: start,
+        }),
+      );
+      total += page.Count ?? 0;
+      start = page.LastEvaluatedKey;
+    } while (start);
+    try {
+      await db.send(
+        new PutCommand({ TableName, Item: { pk, sk: COUNT_SK, total }, ConditionExpression: "attribute_not_exists(pk)" }),
+      );
+    } catch (error) {
+      // Another request wrote it first. Theirs stands.
+      if (!(error instanceof ConditionalCheckFailedException)) throw error;
+      return readCount(platformId);
+    }
+    return total;
+  }
+
   return {
     platforms: {
       async findByIssuer(issuer) {
@@ -131,11 +166,7 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         return get<Agent>(`agents#${platformId}`, await sha256Hex(subject));
       },
       async count(platformId) {
-        // Kept as one number beside the agents, so the cap never depends on reading every row.
-        const { Item } = await db.send(
-          new GetCommand({ TableName, Key: { pk: `agents#${platformId}`, sk: COUNT_SK }, ConsistentRead: true }),
-        );
-        return Number(Item?.total ?? 0);
+        return readCount(platformId);
       },
       async admit(platformId, subject, at, max) {
         const key = { pk: `agents#${platformId}`, sk: await sha256Hex(subject) };
@@ -147,6 +178,7 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         }
         // A new agent takes a place in the count first, and the count refuses to pass the cap.
         // That one conditional write is what holds the cap when many arrive together.
+        await readCount(platformId);
         const countKey = { pk: key.pk, sk: COUNT_SK };
         try {
           await db.send(

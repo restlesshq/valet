@@ -460,6 +460,32 @@ describe("signing out everywhere", () => {
     expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
   });
 
+  it("refuses a pass from before sign-outs were tracked, without failing", async () => {
+    const t = start();
+    // As an older version signed it: no sign-in and no generation to check a sign-out against.
+    const now = t.clock.seconds();
+    const old = await keys.signJwt(
+      {
+        iss: ISSUER,
+        aud: RESOURCE,
+        sub: "person:user_alice",
+        client_id: agent.clientId,
+        scope: "api.read",
+        iat: now,
+        exp: now + 300,
+        jti: "old-1",
+        valet: { standard: "poppy", client: agent.clientId, person: "user_alice" },
+      },
+      { typ: "at+jwt" },
+    );
+    expect(await t.valet.verifyAccessToken(old)).toBeNull();
+    const session = await agent.sessionJwt({ method: "GET", url: `${ISSUER}/api/projects`, accessToken: old });
+    const call = await t.valet.handle(
+      new Request(`${ISSUER}/api/projects`, { headers: { authorization: `Bearer ${old}`, "poppy-session": session, "poppy-version": "1.0" } }),
+    );
+    expect(call.status).not.toBe(500);
+  });
+
   it("makes the public check refuse a pass whose agent has signed out", async () => {
     const t = start();
     const tokens = await body(await exchange(t, await approve(t, ["api.read"])));
