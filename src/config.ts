@@ -82,7 +82,9 @@ export type ValetEvent =
   | { type: "agent.refused"; where: "authorize" | "token" | "session"; detail: string }
   | { type: "registration.created"; registrationId: string; kind: RegistrationKind }
   | { type: "claim.requested"; registrationId: string }
-  | { type: "claim.confirmed"; registrationId: string; personId: string };
+  | { type: "claim.confirmed"; registrationId: string; personId: string }
+  /** An account was created on a trusted provider's word, with no person confirming. */
+  | { type: "account.created"; registrationId: string; personId: string };
 
 export interface ValetConfig {
   /** Where Valet is served, and its issuer identifier. No trailing slash. */

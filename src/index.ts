@@ -11,7 +11,7 @@ export type {
   ValetEvent,
 } from "./config.js";
 
-export type { Identity, Person } from "./identity.js";
+export type { Identity, NewPerson, Person } from "./identity.js";
 export type { Keys } from "./keys.js";
 export type {
   Agent,

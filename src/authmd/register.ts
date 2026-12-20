@@ -151,10 +151,41 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     });
   }
 
-  // First link: a provider's word alone never binds an account. The person confirms.
   const registration = existing ?? newRegistration(ctx, "identity_assertion", []);
   registration.provider = { issuer: provider.issuer, subject: claims.sub };
   registration.claimEmail = email;
+
+  // Nobody has this email yet, so there is no account to take over. If the owner allows it,
+  // one is created on the provider's word and the agent is let straight in.
+  const identity = ctx.identity!;
+  if (identity.findByEmail && identity.create && !(await identity.findByEmail(email))) {
+    const person = await identity.create({
+      email,
+      ...(typeof claims.name === "string" ? { name: claims.name } : {}),
+      provider: { issuer: provider.issuer, name: provider.name, subject: claims.sub },
+    });
+    // The account is new and empty, so there is nothing a write scope could damage.
+    registration.scopes = grantableScopes(ctx);
+    registration.claimedBy = { id: person.id, email };
+    registration.claimedAt = ctx.now();
+    registration.epoch += 1;
+    delete registration.expiresAt;
+    delete registration.attempt;
+    delete registration.claimTokenHash;
+    delete registration.claimTokenExpiresAt;
+    await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));
+    if (!existing) ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
+    ctx.emit({ type: "account.created", registrationId: registration.id, personId: person.id });
+    return json(200, {
+      registration_id: registration.id,
+      registration_type: "identity_assertion",
+      ...(await mintIdentityAssertion(ctx, registration)),
+      scopes: registration.scopes,
+    });
+  }
+
+  // An account exists (or the owner creates none this way): a provider's word alone never
+  // binds one. The person signs in and confirms.
   registration.expiresAt = new Date(ctx.now().getTime() + ctx.lifetimes.claimWindowSeconds * 1000);
   const claimToken = await setClaimToken(ctx, registration);
   const claim = await startAttempt(ctx, registration);

@@ -1,6 +1,8 @@
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 
+import type { CredentialRequest } from "../config.js";
+import type { Identity, NewPerson } from "../identity.js";
 import type { Platform, Provider } from "../storage.js";
 import {
   ALICE,
@@ -458,6 +460,109 @@ describe("ID-JAG registration", () => {
     const assertion = await idJag(t);
     await refused(await present(t, assertion), 401, "interaction_required");
     await refused(await present(t, assertion), 400, "invalid_request");
+  });
+
+  describe("when the owner lets a provider's word create an account", () => {
+    /** A sign-in system with accounts that can be looked up and created. */
+    function accounts(existing: string[] = []) {
+      const created: NewPerson[] = [];
+      const emails = new Set(existing);
+      const identity: Identity = {
+        ...testIdentity,
+        findByEmail: async (email) => (emails.has(email) ? { id: `user_${email}`, email, emailVerified: true } : null),
+        create: async (person) => {
+          created.push(person);
+          emails.add(person.email);
+          return { id: `new_${person.email}`, email: person.email, emailVerified: true };
+        },
+      };
+      return { identity, created };
+    }
+    const withAccounts = (existing?: string[], options: Parameters<typeof setup>[0] = {}) => {
+      const { identity, created } = accounts(existing);
+      return { t: setup({ identity, providers: trusted(), ...options }), created };
+    };
+
+    it("creates one for an email nobody has, and lets the agent straight in", async () => {
+      const { t, created } = withAccounts();
+      const response = await present(t, await idJag(t, { email: "New.Person@Example.com", name: "New Person" }));
+      expect(response.status).toBe(200);
+      const registered = await body(response);
+      expect(registered).toMatchObject({ registration_type: "identity_assertion", scopes: ["api.read", "api.write"] });
+      expect(registered.claim).toBeUndefined();
+      expect(created).toEqual([
+        {
+          email: "new.person@example.com",
+          name: "New Person",
+          provider: { issuer: PROVIDER, name: "Acme Assistant", subject: "provider-user-1" },
+        },
+      ]);
+      expect(t.events).toContainEqual({
+        type: "account.created",
+        registrationId: registered.registration_id,
+        personId: "new_new.person@example.com",
+      });
+
+      const token = await body(await exchange(t, registered.identity_assertion));
+      expect(token.scope).toBe("api.read api.write");
+    });
+
+    it("hands the new person to the owner's credential function when the agent calls the API", async () => {
+      const asked: CredentialRequest[] = [];
+      const { t } = withAccounts([], {
+        upstream: { url: "https://api.internal.example" },
+        upstreamFetch: (async () => Response.json({ ok: true })) as typeof fetch,
+        credential: async (request) => (asked.push(request), "sk_for_new_account"),
+      });
+      const { identity_assertion } = await body(await present(t, await idJag(t, { email: "new@example.com" })));
+      const { access_token } = await body(await exchange(t, identity_assertion));
+      const call = await t.valet.handle(new Request(`${ISSUER}/api/projects`, { headers: { authorization: `Bearer ${access_token}` } }));
+      expect(call.status).toBe(200);
+      expect(asked[0]!.person).toEqual({ id: "new_new@example.com", email: "new@example.com" });
+    });
+
+    it("creates it once: the next ID-JAG for the same person finds the link", async () => {
+      const { t, created } = withAccounts();
+      const first = await body(await present(t, await idJag(t, { email: "new@example.com" })));
+      const second = await body(await present(t, await idJag(t, { email: "new@example.com" })));
+      expect(second.registration_id).toBe(first.registration_id);
+      expect(created).toHaveLength(1);
+    });
+
+    it("still asks the person to confirm when the email already has an account", async () => {
+      const { t, created } = withAccounts(["alice@example.com"]);
+      await refused(await present(t, await idJag(t)), 401, "interaction_required");
+      expect(created).toEqual([]);
+    });
+
+    it("creates nothing for an ID-JAG that fails any check", async () => {
+      const { t, created } = withAccounts();
+      await present(t, await idJag(t, { email: "new@example.com", email_verified: false }));
+      await present(t, await idJag(t, { email: "new@example.com", auth_time: t.clock.seconds() - 7200 }));
+      await present(t, await idJag(t, { email: "new@example.com" }, stranger));
+      const used = await idJag(t, { sub: "someone-else" });
+      await present(t, used);
+      await present(t, await idJag(t, { email: "new@example.com", jti: (await import("jose")).decodeJwt(used).jti }));
+      expect(created.map((person) => person.email)).toEqual(["alice@example.com"]);
+    });
+
+    it("creates nothing unless the owner supplies both halves", async () => {
+      const { identity, created } = accounts();
+      const { create: _create, ...lookupOnly } = identity;
+      const t = setup({ identity: lookupOnly, providers: trusted() });
+      await refused(await present(t, await idJag(t, { email: "new@example.com" })), 401, "interaction_required");
+      expect(created).toEqual([]);
+    });
+
+    it("issues nothing when the owner's function fails", async () => {
+      const { identity } = accounts();
+      const failing: Identity = { ...identity, create: async () => { throw new Error("signups are closed"); } };
+      const t = setup({ identity: failing, providers: trusted() });
+      const response = await present(t, await idJag(t, { email: "new@example.com" }));
+      expect(response.status).toBe(500);
+      expect(await response.text()).not.toContain("signups are closed");
+      expect(await t.storage.registrations.findByProvider(PROVIDER, "provider-user-1")).toBeNull();
+    });
   });
 
   describe("an issuer that is both a provider and a WAG platform", () => {

@@ -83,6 +83,7 @@ Valet does not store that key. It locks it with a key of its own and hands the l
 From there you can:
 
 - **Bring your own sign-in** by passing `identity`. That also turns on the auth.md flows that need a verified email. People then have accounts, so a pasted key is kept, encrypted, in storage.
+- **Let agents sign people up** by adding `findByEmail` and `create` to your sign-in. An agent whose provider vouches for an email nobody has yet then gets a new account with no one confirming. An email that already has an account always needs its owner to confirm.
 - **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
 
