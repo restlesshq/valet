@@ -2,6 +2,8 @@ import type { Identity } from "./identity.js";
 import type { KeyCache } from "./jwt/issuerKeys.js";
 import { createKeyCache } from "./jwt/issuerKeys.js";
 import type { Keys } from "./keys.js";
+import type { FetchAgentJson } from "./poppy/agentIdentity.js";
+import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import { isIssuerIdentifier } from "./trust.js";
 
@@ -18,6 +20,9 @@ export interface Lifetimes {
   accessTokenSeconds: number;
   /** How long an auth.md identity assertion can be exchanged for tokens. */
   identityAssertionSeconds: number;
+  authCodeSeconds: number;
+  /** A refresh token unused for this long stops working. */
+  refreshTokenSeconds: number;
   claimWindowSeconds: number;
   userCodeSeconds: number;
   pollIntervalSeconds: number;
@@ -37,10 +42,15 @@ export interface Limits {
   providerRegistrationsPerHourPerIp: number;
   /** Wrong codes allowed before a claim link stops working. */
   userCodeAttempts: number;
+  /** Requests a minute from one address that can cost a fetch of a URL the caller chose. */
+  agentFetchesPerMinutePerIp: number;
 }
 
 export type ValetEvent =
-  | { type: "token.issued"; standard: "wag" | "auth.md"; subject: string; scopes: string[] }
+  | { type: "token.issued"; standard: "wag" | "auth.md" | "poppy"; subject: string; scopes: string[] }
+  | { type: "signin.approved"; clientId: string; personId: string; scopes: string[] }
+  /** An agent's documents or signature did not check out. `detail` is for the owner only. */
+  | { type: "agent.refused"; where: "authorize" | "token" | "session"; detail: string }
   | { type: "registration.created"; registrationId: string; kind: RegistrationKind }
   | { type: "claim.requested"; registrationId: string }
   | { type: "claim.confirmed"; registrationId: string; personId: string };
@@ -67,6 +77,8 @@ export interface ValetConfig {
   onError?: (error: unknown) => void;
   /** Used to fetch the keys of trusted issuers. */
   fetch?: typeof fetch;
+  /** Fetches a Personal Agent's metadata and keys. The default refuses private addresses. */
+  agentFetch?: FetchAgentJson;
   /** Share one between Valet instances to keep fetched keys across calls. */
   keyCache?: KeyCache;
   now?: () => Date;
@@ -75,6 +87,8 @@ export interface ValetConfig {
 const DEFAULT_LIFETIMES: Lifetimes = {
   accessTokenSeconds: 300,
   identityAssertionSeconds: 3600,
+  authCodeSeconds: 60,
+  refreshTokenSeconds: 30 * 24 * 3600,
   claimWindowSeconds: 24 * 3600,
   userCodeSeconds: 600,
   pollIntervalSeconds: 5,
@@ -89,6 +103,7 @@ const DEFAULT_LIMITS: Limits = {
   providerRegistrationsPerHour: 1000,
   providerRegistrationsPerHourPerIp: 60,
   userCodeAttempts: 5,
+  agentFetchesPerMinutePerIp: 30,
 };
 
 /** A checked config with every default filled in. */
@@ -110,6 +125,9 @@ export interface Context {
   emit: (event: ValetEvent) => void;
   onError: (error: unknown) => void;
   keyCache: KeyCache;
+  agentFetch: FetchAgentJson;
+  /** True when the issuer is http on this machine. A local test agent is then allowed too. */
+  local: boolean;
   now: () => Date;
   /** The current time in whole seconds. */
   nowSeconds: () => number;
@@ -140,6 +158,7 @@ export function createContext(config: ValetConfig): Context {
   }
   if (anonymousScopes?.length === 0) throw new Error("Valet: anonymous needs at least one scope.");
 
+  const local = config.issuer.startsWith("http:");
   const now = config.now ?? (() => new Date());
   const onEvent = config.onEvent;
   const onError = config.onError ?? (() => {});
@@ -168,6 +187,8 @@ export function createContext(config: ValetConfig): Context {
     },
     onError,
     keyCache: config.keyCache ?? createKeyCache(config.fetch),
+    agentFetch: config.agentFetch ?? createAgentFetcher({ allowLoopback: local }),
+    local,
     now,
     nowSeconds: () => Math.floor(now().getTime() / 1000),
   };

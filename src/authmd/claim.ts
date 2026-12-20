@@ -1,9 +1,9 @@
 import type { Context } from "../config.js";
 import { safeEqual, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, readJson } from "../http.js";
-import type { Identity, Person } from "../identity.js";
+import type { Person } from "../identity.js";
 import type { ClaimAttempt, Registration } from "../storage.js";
-import { escapeHtml, notice, page } from "./page.js";
+import { escapeHtml, notice, page, redirect, signedOut } from "../page.js";
 import { profileError } from "./register.js";
 import { codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
 
@@ -78,10 +78,9 @@ function isIntendedPerson(person: Person, registration: Registration): boolean {
   return normalizeEmail(person.email) === registration.claimEmail;
 }
 
-function signIn(ctx: Context, identity: Identity, token: string): Response {
-  // Built from our own issuer, so a forged Host header cannot steer the return.
-  const returnTo = `${endpoints(ctx).claimPage}?claim_attempt_token=${encodeURIComponent(token)}`;
-  return new Response(null, { status: 303, headers: { location: identity.signInUrl(returnTo), "cache-control": "no-store" } });
+/** Built from our own issuer, so a forged Host header cannot steer the return. */
+function claimUrl(ctx: Context, token: string): string {
+  return `${endpoints(ctx).claimPage}?claim_attempt_token=${encodeURIComponent(token)}`;
 }
 
 async function claimForm(ctx: Context, open: Open, person: Person, token: string, error?: string): Promise<Response> {
@@ -134,7 +133,7 @@ export async function claimPage(ctx: Context, request: Request): Promise<Respons
   if (!open) return expiredLink();
 
   const person = await ctx.identity.current(request);
-  if (!person) return signIn(ctx, ctx.identity, token!);
+  if (!person) return redirect(ctx.identity.signInUrl(claimUrl(ctx, token!)));
   if (!isIntendedPerson(person, open.registration)) return wrongAccount(person);
   return claimForm(ctx, open, person, token!);
 }
@@ -160,7 +159,7 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   const { registration, attempt } = open;
 
   const person = await ctx.identity.current(request);
-  if (!person) return signIn(ctx, ctx.identity, token!);
+  if (!person) return signedOut(ctx.identity.signInUrl(claimUrl(ctx, token!)));
   if (!isIntendedPerson(person, registration)) return wrongAccount(person);
 
   // Every submission counts, right or wrong: six digits are only safe behind a lockout.

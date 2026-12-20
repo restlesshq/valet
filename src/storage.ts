@@ -72,6 +72,40 @@ export interface Registration {
   claimedAt?: Date;
 }
 
+/** What a person approved for one agent when it signed in (Poppy). */
+export interface Grant {
+  /** The agent's `client_id`: the URL of its metadata. */
+  clientId: string;
+  person: { id: string; email?: string };
+  scopes: string[];
+  /** The one resource the sign-in named. Absent when it covers every resource. */
+  resource?: string;
+  expiresAt: Date;
+}
+
+/** A single-use authorization code. Only its hash is kept. */
+export interface AuthCode extends Grant {
+  codeHash: string;
+  redirectUri: string;
+  codeChallenge: string;
+}
+
+/** A refresh token, replaced each time it is used. Only its hash is kept. */
+export interface RefreshToken extends Grant {
+  tokenHash: string;
+}
+
+export interface GrantStore {
+  createCode(code: AuthCode): Promise<void>;
+  findCode(hash: string): Promise<AuthCode | null>;
+  /** Find and delete in one step, so a code redeems once. This must be atomic. */
+  takeCode(hash: string): Promise<AuthCode | null>;
+  createRefreshToken(token: RefreshToken): Promise<void>;
+  findRefreshToken(hash: string): Promise<RefreshToken | null>;
+  /** Find and delete in one step, so two uses of one token cannot both succeed. */
+  takeRefreshToken(hash: string): Promise<RefreshToken | null>;
+}
+
 export interface PlatformStore {
   /** Every registration for this issuer. More than one when they share it. */
   findByIssuer(issuer: string): Promise<Platform[]>;
@@ -109,5 +143,6 @@ export interface Storage {
   providers: ProviderStore;
   agents: AgentStore;
   registrations: RegistrationStore;
+  grants: GrantStore;
   counters: CounterStore;
 }

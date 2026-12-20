@@ -3,6 +3,7 @@ import type { Context } from "../config.js";
 import { BadRequest, oauthError, readForm } from "../http.js";
 import { AssertionError, peek } from "../jwt/assertion.js";
 import { claimGrant, identityAssertionGrant } from "./authmd.js";
+import { poppyGrant } from "./poppy.js";
 import { wagGrant } from "./wag.js";
 
 /** POST /oauth/token: one endpoint for every standard, told apart by grant and issuer. */
@@ -17,6 +18,7 @@ export async function tokenEndpoint(ctx: Context, request: Request): Promise<Res
 
   const grantType = form.get("grant_type");
   if (grantType === CLAIM_GRANT) return claimGrant(ctx, form);
+  if (grantType === "authorization_code" || grantType === "refresh_token") return poppyGrant(ctx, request, form);
   if (grantType !== JWT_BEARER_GRANT) {
     return oauthError("unsupported_grant_type", grantType ? "This grant_type is not supported." : "grant_type is required.");
   }

@@ -79,6 +79,9 @@ describe("metadata", () => {
       resource: RESOURCE,
     });
     expect(document.agent_auth).toBeUndefined();
+    expect(document.authorization_endpoint).toBeUndefined();
+    // Some clients read this flag as leave to act as a public client. It is never set.
+    expect(document.client_id_metadata_document_supported).toBeUndefined();
   });
 
   it("offers anonymous registration alone when nobody can sign in", () => {
@@ -95,7 +98,18 @@ describe("metadata", () => {
       grant_types_supported: [
         "urn:ietf:params:oauth:grant-type:jwt-bearer",
         "urn:workos:agent-auth:grant-type:claim",
+        "authorization_code",
+        "refresh_token",
       ],
+      // What a Personal Agent reads before it signs a person in.
+      authorization_endpoint: `${ISSUER}/oauth/authorize`,
+      revocation_endpoint: `${ISSUER}/oauth/revoke`,
+      response_types_supported: ["code"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+      token_endpoint_auth_signing_alg_values_supported: ["ES256", "PS384"],
+      authorization_response_iss_parameter_supported: true,
+      protected_resources: [RESOURCE, ISSUER],
       agent_auth: {
         claim_endpoint: `${ISSUER}/agent/identity/claim`,
         identity_types_supported: ["anonymous", "identity_assertion", "service_auth"],

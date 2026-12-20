@@ -1,4 +1,4 @@
-import { base64url, randomBytes } from "../encoding.js";
+import { base64url, randomBytes } from "./encoding.js";
 
 export function escapeHtml(value: string): string {
   return value
@@ -27,12 +27,18 @@ button { appearance: none; display: block; width: 100%; margin-top: 24px; paddin
 :focus-visible { outline: 3px solid #2f6fed; outline-offset: 2px; }
 .muted { color: #555; font-size: 14px; }
 form + .muted { margin-top: 16px; }
+.row { display: flex; gap: 12px; }
+.row button { flex: 1; }
+button.quiet { background: #fff; color: #111; }
+a { color: #111; }
 .error { padding: 10px 12px; border: 1px solid #b00020; color: #b00020; }
 `;
 
-/** A whole page. `body` is trusted HTML, so escape anything a caller supplied. */
-export function page(status: number, title: string, body: string): Response {
+/** A whole page. `body` is trusted HTML, so escape anything a caller supplied. `formTargets`
+ *  are origins a form may end up at: a browser applies the rule to redirects after a post too. */
+export function page(status: number, title: string, body: string, formTargets: string[] = []): Response {
   const nonce = base64url(randomBytes(16));
+  const formAction = ["'self'", ...formTargets].join(" ");
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -59,7 +65,7 @@ ${body}
       "referrer-policy": "same-origin",
       "x-frame-options": "DENY",
       "x-content-type-options": "nosniff",
-      "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+      "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
     },
   });
 }
@@ -67,4 +73,17 @@ ${body}
 /** A page with a message and nothing to do. */
 export function notice(status: number, title: string, message: string): Response {
   return page(status, title, `<p>${escapeHtml(message)}</p>`);
+}
+
+export function redirect(location: string): Response {
+  return new Response(null, { status: 303, headers: { location, "cache-control": "no-store" } });
+}
+
+/** For a form posted after the session ended. A link, because a page's form may not redirect off-site. */
+export function signedOut(signInUrl: string): Response {
+  return page(
+    401,
+    "Sign in to continue",
+    `<p>Your session has ended.</p><p><a href="${escapeHtml(signInUrl)}">Sign in and try again</a></p>`,
+  );
 }

@@ -1,4 +1,4 @@
-import type { Agent, Platform, Provider, Registration, Storage } from "../storage.js";
+import type { Agent, AuthCode, Platform, Provider, RefreshToken, Registration, Storage } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
 
 export interface MemoryStorageOptions {
@@ -18,6 +18,14 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
   const agents = new Map<string, Agent>();
   const registrations = new Map<string, Registration>();
   const counters = new Map<string, { total: number; expiresAt: Date }>();
+  const codes = new Map<string, AuthCode>();
+  const refreshTokens = new Map<string, RefreshToken>();
+
+  const take = <T>(map: Map<string, T>, hash: string): T | null => {
+    const found = map.get(hash) ?? null;
+    map.delete(hash);
+    return found;
+  };
 
   // JSON keeps the pair unambiguous whatever characters a subject holds.
   const agentKey = (platformId: string, subject: string) => JSON.stringify([platformId, subject]);
@@ -78,6 +86,26 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
       async save(registration) {
         if (!registrations.has(registration.id)) throw new Error("Registration does not exist.");
         registrations.set(registration.id, structuredClone(registration));
+      },
+    },
+    grants: {
+      async createCode(code) {
+        codes.set(code.codeHash, structuredClone(code));
+      },
+      async findCode(hash) {
+        return structuredClone(codes.get(hash) ?? null);
+      },
+      async takeCode(hash) {
+        return take(codes, hash);
+      },
+      async createRefreshToken(token) {
+        refreshTokens.set(token.tokenHash, structuredClone(token));
+      },
+      async findRefreshToken(hash) {
+        return structuredClone(refreshTokens.get(hash) ?? null);
+      },
+      async takeRefreshToken(hash) {
+        return take(refreshTokens, hash);
       },
     },
     counters: {

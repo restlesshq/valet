@@ -3,8 +3,10 @@ import { registerAgent } from "./authmd/register.js";
 import { createContext, type Context, type ValetConfig } from "./config.js";
 import { json } from "./http.js";
 import { metadata } from "./metadata.js";
+import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
 import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
 import { tokenEndpoint } from "./token/endpoint.js";
+import { revokeEndpoint } from "./token/poppy.js";
 
 export interface Valet {
   /** Answer one request. Paths are matched under the issuer's path. */
@@ -30,7 +32,9 @@ const publicJson = (body: unknown) =>
 const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
   "/.well-known/oauth-authorization-server": { GET: async (ctx) => publicJson(metadata(ctx)) },
   "/.well-known/jwks.json": { GET: async (ctx) => publicJson(await ctx.keys.jwks()) },
+  "/oauth/authorize": { GET: authorizePage, POST: authorizeDecision },
   "/oauth/token": { POST: tokenEndpoint },
+  "/oauth/revoke": { POST: revokeEndpoint },
   "/agent/identity": { POST: registerAgent },
   "/agent/identity/claim": { POST: startClaim },
   "/agent/identity/claim/complete": { POST: completeClaim },

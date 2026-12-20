@@ -157,7 +157,7 @@ describe("claiming an anonymous registration", () => {
     expect((await t.claimPage(block, MALLORY)).status).toBe(403);
     expect((await t.approve(block, MALLORY)).status).toBe(403);
     expect((await t.approve(block, { ...ALICE, emailVerified: false })).status).toBe(403);
-    expect((await t.approve(block, null)).status).toBe(303);
+    expect((await t.approve(block, null)).status).toBe(401);
     await refused(await poll(t, registration.claim_token), 400, "authorization_pending");
   });
 

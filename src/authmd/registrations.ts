@@ -10,7 +10,9 @@ export const CLAIM_GRANT = "urn:workos:agent-auth:grant-type:claim";
 
 export function endpoints(ctx: Pick<Context, "issuer">) {
   return {
+    authorize: `${ctx.issuer}/oauth/authorize`,
     token: `${ctx.issuer}/oauth/token`,
+    revoke: `${ctx.issuer}/oauth/revoke`,
     jwks: `${ctx.issuer}/.well-known/jwks.json`,
     identity: `${ctx.issuer}/agent/identity`,
     claim: `${ctx.issuer}/agent/identity/claim`,

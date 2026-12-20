@@ -8,7 +8,8 @@ import { ALGORITHMS } from "../jwt/assertion.js";
 /** Who a token was issued to, and under which standard. */
 export type Principal =
   | { standard: "wag"; platform: string; agent: string }
-  | { standard: "auth.md"; registration: string; epoch: number };
+  | { standard: "auth.md"; registration: string; epoch: number }
+  | { standard: "poppy"; client: string; person: string };
 
 export interface AccessTokenClaims {
   iss: string;
@@ -26,7 +27,13 @@ export interface AccessTokenClaims {
 /** A platform ID has no ":", so an agent's subject never reads as another platform's. */
 export function subjectOf(principal: Principal): string {
   if (principal.standard === "wag") return `agent:${principal.platform}:${principal.agent}`;
+  if (principal.standard === "poppy") return `person:${principal.person}`;
   return principal.registration;
+}
+
+/** Every `resource` a token request may name. A Personal Agent may name the issuer itself. */
+export function resources(ctx: Pick<Context, "issuer" | "resource">): string[] {
+  return [...new Set([ctx.resource, ctx.issuer])];
 }
 
 export interface TokenResponse {
@@ -36,18 +43,24 @@ export interface TokenResponse {
   scope: string;
 }
 
-export async function issueAccessToken(ctx: Context, principal: Principal, scopes: string[]): Promise<TokenResponse> {
+export async function issueAccessToken(
+  ctx: Context,
+  principal: Principal,
+  scopes: string[],
+  audience = ctx.resource,
+): Promise<TokenResponse> {
   const now = ctx.nowSeconds();
   const subject = subjectOf(principal);
   const claims: AccessTokenClaims = {
     iss: ctx.issuer,
     sub: subject,
-    aud: ctx.resource,
+    aud: audience,
     exp: now + ctx.lifetimes.accessTokenSeconds,
     iat: now,
     jti: base64url(randomBytes(16)),
     scope: scopes.join(" "),
-    client_id: subject,
+    // For a Personal Agent this is the agent, which its Session header must then name.
+    client_id: principal.standard === "poppy" ? principal.client : subject,
     valet: principal,
   };
   const token = await ctx.keys.signJwt({ ...claims }, { typ: "at+jwt" });
@@ -71,7 +84,7 @@ export async function verifyAccessToken(ctx: Context, token: string): Promise<Ac
     const { payload } = await jwtVerify(token, createLocalJWKSet(await ctx.keys.jwks()), {
       algorithms: ALGORITHMS,
       issuer: ctx.issuer,
-      audience: ctx.resource,
+      audience: resources(ctx),
       typ: "at+jwt",
       requiredClaims: ["sub", "exp", "iat", "jti", "scope"],
       currentDate: ctx.now(),

@@ -1,5 +1,7 @@
 import { CLAIM_GRANT, ID_JAG_TOKEN_TYPE, JWT_BEARER_GRANT, endpoints } from "./authmd/registrations.js";
 import type { Context } from "./config.js";
+import { CLIENT_ASSERTION_ALGS } from "./oauth/clientAssertion.js";
+import { resources } from "./token/accessToken.js";
 
 /** The authorization server metadata (RFC 8414), with auth.md's `agent_auth` block. */
 export function metadata(ctx: Context): Record<string, unknown> {
@@ -14,15 +16,31 @@ export function metadata(ctx: Context): Record<string, unknown> {
     issuer: ctx.issuer,
     token_endpoint: urls.token,
     jwks_uri: urls.jwks,
-    // The jwt-bearer grant needs no client, so there is no client authentication.
-    token_endpoint_auth_methods_supported: ["none"],
-    grant_types_supported: [JWT_BEARER_GRANT, ...(canApprove ? [CLAIM_GRANT] : [])],
-    response_types_supported: [],
+    // The jwt-bearer grant needs no client. A Personal Agent signs in with its own key.
+    token_endpoint_auth_methods_supported: ["none", ...(canApprove ? ["private_key_jwt"] : [])],
+    grant_types_supported: [
+      JWT_BEARER_GRANT,
+      ...(canApprove ? [CLAIM_GRANT, "authorization_code", "refresh_token"] : []),
+    ],
+    response_types_supported: canApprove ? ["code"] : [],
     scopes_supported: ctx.scopes.map((scope) => scope.name),
     resource: ctx.resource,
     authorization_servers: [ctx.issuer],
     bearer_methods_supported: ["header"],
   };
+
+  // What a Personal Agent needs to sign a person in (Poppy 4). The issuer must list each
+  // resource back, or an agent that found us through one refuses us.
+  if (canApprove) {
+    Object.assign(document, {
+      authorization_endpoint: urls.authorize,
+      revocation_endpoint: urls.revoke,
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_signing_alg_values_supported: CLIENT_ASSERTION_ALGS,
+      authorization_response_iss_parameter_supported: true,
+      protected_resources: resources(ctx),
+    });
+  }
 
   if (identityTypes.length > 0) {
     document.agent_auth = {

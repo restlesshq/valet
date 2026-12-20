@@ -18,6 +18,12 @@ export function profileError(status: number, error: string, description: string,
   return json(status, { error, error_description: description, ...extra });
 }
 
+const openLimit = (ctx: Context) => ({
+  windowSeconds: 3600,
+  perIp: ctx.limits.openRegistrationsPerHourPerIp,
+  total: ctx.limits.openRegistrationsPerHour,
+});
+
 function rateLimited(): Response {
   return json(429, { error: "rate_limited", error_description: "Too many registrations. Try again later." }, {
     "retry-after": "3600",
@@ -37,8 +43,7 @@ async function registerAnonymous(ctx: Context, request: Request): Promise<Respon
   if (!ctx.anonymousScopes) {
     return profileError(400, "anonymous_not_enabled", "This service does not accept anonymous agents.");
   }
-  const { openRegistrationsPerHourPerIp: perIp, openRegistrationsPerHour: total } = ctx.limits;
-  if (await overLimit(ctx, request, "open", perIp, total)) return rateLimited();
+  if (await overLimit(ctx, request, "open", openLimit(ctx))) return rateLimited();
 
   const registration = newRegistration(ctx, "anonymous", ctx.anonymousScopes);
   // With nobody to sign in, there is no claim to offer.
@@ -63,8 +68,7 @@ async function registerServiceAuth(ctx: Context, request: Request, body: Record<
   }
   const email = normalizeEmail(body.login_hint);
   if (!email) return profileError(400, "invalid_login_hint", "login_hint must be an email address.");
-  const { openRegistrationsPerHourPerIp: perIp, openRegistrationsPerHour: total } = ctx.limits;
-  if (await overLimit(ctx, request, "open", perIp, total)) return rateLimited();
+  if (await overLimit(ctx, request, "open", openLimit(ctx))) return rateLimited();
 
   const registration = newRegistration(ctx, "service_auth", []);
   registration.claimEmail = email;
@@ -128,7 +132,7 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
   }
 
   const { providerRegistrationsPerHourPerIp: perIp, providerRegistrationsPerHour: total } = ctx.limits;
-  if (await overLimit(ctx, request, "provider", perIp, total)) return rateLimited();
+  if (await overLimit(ctx, request, "provider", { windowSeconds: 3600, perIp, total })) return rateLimited();
 
   // Single use, and scoped to the provider: two providers may reuse a jti.
   const replayKey = `idjag-jti:${await sha256Hex(provider.issuer)}:${await sha256Hex(claims.jti)}`;
