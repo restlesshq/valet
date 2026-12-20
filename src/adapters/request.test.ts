@@ -41,6 +41,37 @@ describe("nodeListener", () => {
     expect(await valet.seen[0]!.text()).toBe("grant_type=x");
   });
 
+  it("keeps the whole path when an app mounts it under a prefix, as Express does", async () => {
+    const acme = await makeSigner("https://acme.agents.platform.example");
+    const issuer = "https://example.com/valet";
+    const t = setup({ issuer, platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }] });
+    const listener = nodeListener(t.valet, { origin: issuer });
+    // What `app.use("/valet", listener)` does: `url` loses the prefix, `originalUrl` keeps it.
+    server = createServer((req, res) => {
+      Object.assign(req, { originalUrl: req.url, url: req.url!.replace(/^\/valet/, "") || "/" });
+      return listener(req, res);
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const metadata = await fetch(`${base}/valet/.well-known/oauth-authorization-server`);
+    expect(metadata.status).toBe(200);
+    expect(((await metadata.json()) as { token_endpoint: string }).token_endpoint).toBe(`${issuer}/oauth/token`);
+    expect((await fetch(`${base}/valet/api/projects`)).status).not.toBe(200);
+    expect((await fetch(`${base}/.well-known/oauth-authorization-server`)).status).toBe(404);
+  });
+
+  it("reports a failure of its own, and answers 500", async () => {
+    const errors: unknown[] = [];
+    const broken: Valet = { ...echo(), handle: async () => { throw new Error("adapter broke"); } };
+    server = createServer(nodeListener(broken, { origin: ISSUER, onError: (error) => errors.push(error) }));
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/x`);
+    expect(response.status).toBe(500);
+    expect(await response.text()).toBe("");
+    expect(String(errors[0])).toContain("adapter broke");
+  });
+
   it("takes the caller's address from the socket, not from a header the caller sent", async () => {
     const valet = echo();
     const base = await listen(valet);

@@ -13,7 +13,7 @@ Parameters:
       Leave empty to use the address API Gateway assigns.
 
 Resources:
-  # Everything Valet remembers. No API key is ever written here.
+  # What Valet remembers. With no sign-in of your own configured, no API key is written here.
   Table:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -32,7 +32,8 @@ Resources:
         AttributeName: expires
         Enabled: true
 
-  # Signs the passes Valet issues. The private half cannot leave KMS.
+  # Signs the passes Valet issues. The private half cannot leave KMS, and the policy below
+  # refuses a signature to every principal but the function, whatever IAM allows them.
   SigningKey:
     Type: AWS::KMS::Key
     Properties:
@@ -48,8 +49,25 @@ Resources:
               AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
             Action: kms:*
             Resource: "*"
+          - Sid: FunctionSigns
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt FunctionRole.Arn
+            Action:
+              - kms:Sign
+              - kms:GetPublicKey
+            Resource: "*"
+          - Sid: NobodyElseSigns
+            Effect: Deny
+            Principal: "*"
+            Action: kms:Sign
+            Resource: "*"
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt FunctionRole.Arn
 
-  # Locks a pasted API key before an agent is given it to carry. Only Valet can ask KMS to open one.
+  # Locks a pasted API key before an agent carries it. The policy refuses to open one for any
+  # principal but the function, whatever IAM allows. Editing the policy lifts that, and is logged.
   EncryptionKey:
     Type: AWS::KMS::Key
     Properties:
@@ -64,6 +82,25 @@ Resources:
               AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
             Action: kms:*
             Resource: "*"
+          - Sid: FunctionLocksAndOpens
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt FunctionRole.Arn
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+            Resource: "*"
+          # Re-encrypting moves a locked key under another KMS key, which is opening it by another name.
+          - Sid: NobodyElseOpens
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - kms:Decrypt
+              - kms:ReEncryptFrom
+            Resource: "*"
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt FunctionRole.Arn
 
   Function:
     Type: AWS::Serverless::Function
@@ -82,20 +119,11 @@ Resources:
           SIGNING_KEY_ID: !GetAtt SigningKey.Arn
           ENCRYPTION_KEY_ID: !GetAtt EncryptionKey.Arn
           VALET_ISSUER: !Ref PublicUrl
+      # The function's rights to the two keys are in the key policies, not here: a key policy
+      # can name the function's role, and the role then needs no statement that names the keys.
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref Table
-        - Statement:
-            - Effect: Allow
-              Action:
-                - kms:Sign
-                - kms:GetPublicKey
-              Resource: !GetAtt SigningKey.Arn
-            - Effect: Allow
-              Action:
-                - kms:Encrypt
-                - kms:Decrypt
-              Resource: !GetAtt EncryptionKey.Arn
       Events:
         Everything:
           Type: HttpApi

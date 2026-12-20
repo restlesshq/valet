@@ -2,7 +2,7 @@
 
 One template that runs Valet in your own AWS account, in front of your API.
 
-> This template passes `cfn-lint`, and the function it deploys has been run locally against a stand-in for DynamoDB and KMS. It has not yet been deployed to a real account. Treat the first deploy as a test.
+> This template passes `cfn-lint`, and the function it deploys has been run locally against a stand-in for DynamoDB and KMS. It has not yet been deployed to a real account, so the key policies in particular are untested against real KMS. Treat the first deploy as a test.
 
 ## What it creates
 
@@ -11,10 +11,17 @@ One template that runs Valet in your own AWS account, in front of your API.
 | A Lambda function | Valet itself |
 | An HTTP API (API Gateway) | Valet's public address |
 | A DynamoDB table | What Valet remembers: sign-ins, registrations, counters |
-| A KMS signing key (RSA 2048) | Signs the passes. The private half cannot leave KMS |
-| A KMS encryption key | Locks a pasted API key before an agent is given it to carry |
+| A KMS signing key (RSA 2048) | Signs the passes. The private half cannot leave KMS, and only the function may sign |
+| A KMS encryption key | Locks a pasted API key before an agent is given it to carry. Only the function may open one |
 
-No API key is ever written to the table. When a person pastes their key, Valet asks KMS to lock it and hands the locked form to the agent. Each call the agent makes brings it back, and only Valet's function may ask KMS to open it.
+When a person pastes their key, Valet asks KMS to lock it and hands the locked form to the agent. Each call the agent makes brings it back for Valet to open.
+
+**Who can open a locked key.** The encryption key's policy refuses `kms:Decrypt` to every principal except the function's own role, even one whose IAM policy allows it, administrators included. The signing key refuses `kms:Sign` the same way, so nobody else can mint a pass. Two things to plan for:
+
+- Anyone who may edit a key's policy (`kms:PutKeyPolicy`) can lift that rule. AWS records it in CloudTrail when they do.
+- Anyone who can change the function's code, or assume its role, acts as the function.
+
+**What the table holds.** With no sign-in of your own, no API key is written to the table, locked or not. If you add your own sign-in and still have people paste keys (see below), each person's key is kept in the table, locked by the same KMS key.
 
 The two KMS keys are billed monthly whether or not Valet is used. Everything else is billed by use.
 

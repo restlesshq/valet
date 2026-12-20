@@ -27,7 +27,10 @@ export async function carryKey(ctx: Context, owner: string, key: string): Promis
 export async function openCarriedKey(ctx: Context, owner: string, sealed: string): Promise<string | null> {
   try {
     return await ctx.keys.open(sealed, owner);
-  } catch {
+  } catch (error) {
+    // The caller only learns that no credential is connected. The owner needs the real reason,
+    // which may be an outage or a missing permission and not a tampered value.
+    ctx.onError(error);
     return null;
   }
 }

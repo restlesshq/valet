@@ -9,6 +9,8 @@ export { adapterClientIp } from "./clientIp.js";
 export interface NodeListenerOptions {
   /** The public origin, such as `https://valet.example.com`. The Host header is never trusted for it. */
   origin: string;
+  /** Told of a failure in the adapter itself. Failures inside Valet go to the config's `onError`. */
+  onError?: (error: unknown) => void;
 }
 
 /** Turns a Valet into a listener for `http.createServer`, or a route in an existing Node app. */
@@ -26,7 +28,9 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions) {
       if (req.socket.remoteAddress) headers.set(CLIENT_IP_HEADER, req.socket.remoteAddress);
 
       const hasBody = req.method !== "GET" && req.method !== "HEAD";
-      const request = new Request(`${origin}${req.url ?? "/"}`, {
+      // Express cuts the mount path off `url` and keeps the whole path in `originalUrl`.
+      const path = (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url ?? "/";
+      const request = new Request(`${origin}${path}`, {
         method: req.method,
         headers,
         ...(hasBody ? { body: Readable.toWeb(req) as ReadableStream, duplex: "half" } : {}),
@@ -46,8 +50,14 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions) {
         return;
       }
       // Streamed, so a long answer from the API reaches the agent as it arrives.
-      Readable.fromWeb(response.body as never).on("error", () => res.destroy()).pipe(res);
-    } catch {
+      Readable.fromWeb(response.body as never)
+        .on("error", (error) => {
+          options.onError?.(error);
+          res.destroy();
+        })
+        .pipe(res);
+    } catch (error) {
+      options.onError?.(error);
       if (!res.headersSent) res.statusCode = 500;
       res.end();
     }

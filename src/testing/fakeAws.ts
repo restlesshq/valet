@@ -42,6 +42,8 @@ export async function startKms() {
   const signing = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const secret = randomBytes(32);
   const calls: string[] = [];
+  /** Every encryption context received, as AWS would log it. */
+  const contexts: Record<string, string>[] = [];
   const signingKeyId = "11111111-1111-1111-1111-111111111111";
   const encryptionKeyId = "22222222-2222-2222-2222-222222222222";
 
@@ -64,6 +66,7 @@ export async function startKms() {
     },
     Encrypt: (input) => {
       if (input.KeyId !== encryptionKeyId) throw new Error("NotFoundException");
+      contexts.push(input.EncryptionContext ?? {});
       const iv = randomBytes(12);
       const cipher = createCipheriv("aes-256-gcm", secret, iv);
       // The encryption context is bound in, as KMS does, so the same one is needed to decrypt.
@@ -73,6 +76,7 @@ export async function startKms() {
     },
     Decrypt: (input) => {
       if (input.KeyId !== encryptionKeyId) throw new Error("IncorrectKeyException");
+      contexts.push(input.EncryptionContext ?? {});
       const blob = Buffer.from(input.CiphertextBlob, "base64");
       const decipher = createDecipheriv("aes-256-gcm", secret, blob.subarray(0, 12));
       decipher.setAAD(Buffer.from(JSON.stringify(input.EncryptionContext ?? {})));
@@ -100,6 +104,7 @@ export async function startKms() {
   return {
     client,
     calls,
+    contexts,
     signingKeyId,
     encryptionKeyId,
     stop: () => new Promise<void>((resolve) => (client.destroy(), server.close(() => resolve()))),

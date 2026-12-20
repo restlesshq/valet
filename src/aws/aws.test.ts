@@ -2,7 +2,7 @@ import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { storageContract } from "../testing/storageContract.js";
-import { sha256Base64url } from "../encoding.js";
+import { sha256Base64url, sha256Hex } from "../encoding.js";
 import { startDynamo, startKms } from "../testing/fakeAws.js";
 import { Clock, ISSUER, JWT_BEARER, body, makeSigner, setup } from "../testing/harness.js";
 import { makeTestAgent, serveAgents } from "../testing/testAgent.js";
@@ -79,10 +79,17 @@ describe("kmsKeys", () => {
   });
 
   it("never sends a person's ID to AWS as the encryption context", async () => {
-    // AWS logs the context in the clear. The fake binds it, so a hash that differs would fail to open.
-    const adapter = keys();
+    // AWS logs the context in the clear, so what goes there must not name anyone.
+    const adapter = kmsKeys({ client: kms.client, signingKeyId: kms.signingKeyId, encryptionKeyId: kms.encryptionKeyId, cacheSeconds: 0 });
+    const before = kms.contexts.length;
     const sealed = await adapter.seal("sk_live_123", "alice@example.com");
     expect(await adapter.open(sealed, "alice@example.com")).toBe("sk_live_123");
+
+    const sent = kms.contexts.slice(before);
+    expect(sent).toHaveLength(2);
+    expect(JSON.stringify(sent)).not.toContain("alice");
+    expect(sent[0]).toEqual({ valet: await sha256Hex("alice@example.com") });
+    expect(sent[1]).toEqual(sent[0]);
   });
 });
 

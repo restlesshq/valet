@@ -2,7 +2,7 @@ import { decodeJwt } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { sha256Base64url } from "./encoding.js";
-import { ISSUER, JWT_BEARER, body, setup } from "./testing/harness.js";
+import { ISSUER, JWT_BEARER, body, keys, setup } from "./testing/harness.js";
 import { makeTestAgent, serveAgents, type TestAgent } from "./testing/testAgent.js";
 
 const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -145,6 +145,24 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     );
     expect((await callApi(t, again.access_token)).status).toBe(200);
     expect(t.seen).toEqual(["Bearer sk_first_key"]);
+  });
+
+  it("tells the owner when a carried key will not open, and the agent only that none is connected", async () => {
+    const t = start();
+    const token = await tokenFrom(t, await decide(t, { api_key: "sk_first_key" }));
+    // Stands in for a KMS outage or a missing permission.
+    const open = keys.open;
+    keys.open = async () => {
+      throw new Error("AccessDeniedException");
+    };
+    try {
+      const response = await callApi(t, token);
+      expect(response.status).toBe(403);
+      expect(await response.text()).not.toContain("AccessDenied");
+      expect(String(t.errors[0])).toContain("AccessDeniedException");
+    } finally {
+      keys.open = open;
+    }
   });
 
   it("refuses a refresh token whose carried key was swapped for another", async () => {
