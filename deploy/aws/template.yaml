@@ -1,0 +1,106 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Valet, a proxy that lets AI agents sign in to your API.
+
+Parameters:
+  PublicUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^https://[^/?#]+$"
+    ConstraintDescription: Must be empty, or an https address with no path, such as https://valet.example.com.
+    Description: >-
+      Valet's public address, once you put your own domain in front of it.
+      Leave empty to use the address API Gateway assigns.
+
+Resources:
+  # Everything Valet remembers. No API key is ever written here.
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expires
+        Enabled: true
+
+  # Signs the passes Valet issues. The private half cannot leave KMS.
+  SigningKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Valet signing key
+      KeySpec: RSA_2048
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountManagesKeyThroughIam
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: "*"
+
+  # Locks a pasted API key before an agent is given it to carry. Only Valet can ask KMS to open one.
+  EncryptionKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Valet encryption key
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountManagesKeyThroughIam
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: "*"
+
+  Function:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: dist/
+      Handler: index.handler
+      Runtime: nodejs22.x
+      Architectures:
+        - arm64
+      MemorySize: 512
+      # API Gateway gives up at 30 seconds, so the function must answer first.
+      Timeout: 29
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Table
+          SIGNING_KEY_ID: !GetAtt SigningKey.Arn
+          ENCRYPTION_KEY_ID: !GetAtt EncryptionKey.Arn
+          VALET_ISSUER: !Ref PublicUrl
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Table
+        - Statement:
+            - Effect: Allow
+              Action:
+                - kms:Sign
+                - kms:GetPublicKey
+              Resource: !GetAtt SigningKey.Arn
+            - Effect: Allow
+              Action:
+                - kms:Encrypt
+                - kms:Decrypt
+              Resource: !GetAtt EncryptionKey.Arn
+      Events:
+        Everything:
+          Type: HttpApi
+
+Outputs:
+  Url:
+    Description: Valet's address. Agents call your API at this address followed by /api.
+    Value: !Sub https://${ServerlessHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}

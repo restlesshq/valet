@@ -11,7 +11,7 @@ export interface LambdaHttpEvent {
   cookies?: string[];
   body?: string | null;
   isBase64Encoded?: boolean;
-  requestContext: { http: { method: string; sourceIp?: string } };
+  requestContext: { domainName?: string; http: { method: string; sourceIp?: string } };
 }
 
 export interface LambdaHttpResult {

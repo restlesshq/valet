@@ -29,13 +29,13 @@ Valet puts three agent standards behind one token endpoint:
 
 Viewing and making changes are separate permissions. Making changes is off unless the person turns it on, and the API's owner can switch it off entirely.
 
-## Where it will run
+## Where it runs
 
-Valet is a small web service. It needs somewhere to run, a small database and a place to keep a secret key. The plan is to support:
+Valet is a small web service. It needs somewhere to run, a small database and a place to keep its keys.
 
-- **AWS**, from a deploy template
-- **A container**, for everywhere else
+- **AWS**, from [a deploy template](deploy/aws): a Lambda function, a DynamoDB table and two KMS keys
 - **Inside an existing Node app**, mounted as a route
+- **A container**, for everywhere else (not built yet)
 
 It will run with no outside service. [Restless](https://restless.ai) will run the same code as a hosted option for teams that would rather not deploy it.
 
@@ -50,7 +50,7 @@ All three standards, behind one token endpoint, and the forwarder:
 
 Passes are signed JWTs (RS256 by default), and the keys to check them are published, so an API or a gateway can verify one without sharing a secret.
 
-Not built yet: the deploy targets, token revocation for auth.md, and a way to map permissions to individual endpoints.
+Not built yet: the container image, token revocation for auth.md, and a way to map permissions to individual endpoints.
 
 Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs and encrypts with) and **identity** (who is approving).
 
@@ -76,11 +76,13 @@ const valet = createValet({
 const response = await valet.handle(request);
 ```
 
-That is a working setup with no sign-in system at all. A person approving an agent pastes their own API key on the consent page. Valet stores it encrypted, never shows it to the agent, and remembers the browser with a cookie.
+That is a working setup with no sign-in system at all. A person approving an agent pastes their own API key on the consent page.
+
+Valet does not store that key. It locks it with a key of its own and hands the locked form to the agent to carry. The agent cannot open it, and each call it makes brings it back for Valet to open for that one call. The person's browser keeps the same locked form in a cookie, so they do not have to paste it again.
 
 From there you can:
 
-- **Bring your own sign-in** by passing `identity`. That also turns on the auth.md flows that need a verified email.
+- **Bring your own sign-in** by passing `identity`. That also turns on the auth.md flows that need a verified email. People then have accounts, so a pasted key is kept, encrypted, in storage.
 - **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
 

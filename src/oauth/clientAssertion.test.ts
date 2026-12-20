@@ -53,7 +53,8 @@ describe("verifyClientAssertion", () => {
     ["another issuer as aud", { aud: "https://other.example" }],
     ["a sub that is not the iss", { sub: "https://other.example/agent.json" }],
     ["an iss that is not a URL", { iss: "client_abc", sub: "client_abc" }],
-    ["a lifetime over five minutes", { exp: Math.floor(Date.now() / 1000) + 301 }],
+    // Well over, so a second ticking by between building this table and signing cannot hide it.
+    ["a lifetime over five minutes", { exp: Math.floor(Date.now() / 1000) + 400 }],
     ["an expired assertion", { iat: Math.floor(Date.now() / 1000) - 600, exp: Math.floor(Date.now() / 1000) - 300 }],
     ["no jti", { jti: undefined }],
   ])("refuses %s without fetching anything", async (_name, claims) => {

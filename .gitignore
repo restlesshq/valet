@@ -2,3 +2,5 @@ node_modules
 dist
 *.tsbuildinfo
 .env*
+deploy/aws/dist
+deploy/aws/packaged.yaml
