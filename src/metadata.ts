@@ -52,3 +52,14 @@ export function metadata(ctx: Context): Record<string, unknown> {
   }
   return document;
 }
+
+/** The protected resource metadata (RFC 9728): how an agent that met a 401 finds the issuer. */
+export function resourceMetadata(ctx: Context): Record<string, unknown> {
+  return {
+    resource: ctx.resource,
+    resource_name: ctx.name,
+    authorization_servers: [ctx.issuer],
+    scopes_supported: ctx.scopes.map((scope) => scope.name),
+    bearer_methods_supported: ["header"],
+  };
+}

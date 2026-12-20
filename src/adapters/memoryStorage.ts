@@ -1,4 +1,13 @@
-import type { Agent, AuthCode, Platform, Provider, RefreshToken, Registration, Storage } from "../storage.js";
+import type {
+  Agent,
+  AuthCode,
+  Platform,
+  Provider,
+  RefreshToken,
+  Registration,
+  Storage,
+  StoredCredential,
+} from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
 
 export interface MemoryStorageOptions {
@@ -20,6 +29,7 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
   const counters = new Map<string, { total: number; expiresAt: Date }>();
   const codes = new Map<string, AuthCode>();
   const refreshTokens = new Map<string, RefreshToken>();
+  const credentials = new Map<string, StoredCredential>();
 
   const take = <T>(map: Map<string, T>, hash: string): T | null => {
     const found = map.get(hash) ?? null;
@@ -106,6 +116,17 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
       },
       async takeRefreshToken(hash) {
         return take(refreshTokens, hash);
+      },
+    },
+    credentials: {
+      async find(owner) {
+        return structuredClone(credentials.get(owner) ?? null);
+      },
+      async save(credential) {
+        credentials.set(credential.owner, structuredClone(credential));
+      },
+      async delete(owner) {
+        credentials.delete(owner);
       },
     },
     counters: {

@@ -106,6 +106,24 @@ export interface GrantStore {
   takeRefreshToken(hash: string): Promise<RefreshToken | null>;
 }
 
+/** A person's API key for the API, encrypted before it gets here. */
+export interface StoredCredential {
+  /** The person's ID from the identity plug-in. */
+  owner: string;
+  sealed: string;
+  /** The last few characters, so the person can tell which key is connected. */
+  hint: string;
+  updatedAt: Date;
+}
+
+export interface CredentialStore {
+  find(owner: string): Promise<StoredCredential | null>;
+  /** Create the record, or replace the one this owner has. */
+  save(credential: StoredCredential): Promise<void>;
+  /** Deleting a key cuts off every agent acting for that person at once. */
+  delete(owner: string): Promise<void>;
+}
+
 export interface PlatformStore {
   /** Every registration for this issuer. More than one when they share it. */
   findByIssuer(issuer: string): Promise<Platform[]>;
@@ -144,5 +162,6 @@ export interface Storage {
   agents: AgentStore;
   registrations: RegistrationStore;
   grants: GrantStore;
+  credentials: CredentialStore;
   counters: CounterStore;
 }

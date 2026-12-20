@@ -1,22 +1,38 @@
 export { createValet, type Valet } from "./valet.js";
-export type { Lifetimes, Limits, Scope, ValetConfig, ValetEvent } from "./config.js";
+export type {
+  CredentialRequest,
+  CredentialSource,
+  Lifetimes,
+  Limits,
+  OpenApiDocument,
+  Scope,
+  Upstream,
+  ValetConfig,
+  ValetEvent,
+} from "./config.js";
 
 export type { Identity, Person } from "./identity.js";
 export type { Keys } from "./keys.js";
 export type {
   Agent,
   AgentStore,
+  AuthCode,
   ClaimAttempt,
   CounterStore,
+  CredentialStore,
+  Grant,
+  GrantStore,
   IssuerKeys,
   Platform,
   PlatformStore,
   Provider,
   ProviderStore,
+  RefreshToken,
   Registration,
   RegistrationKind,
   RegistrationStore,
   Storage,
+  StoredCredential,
 } from "./storage.js";
 
 export { memoryStorage, type MemoryStorageOptions } from "./adapters/memoryStorage.js";
@@ -50,3 +66,4 @@ export {
   type VerifiedPoppySession,
   type VerifyPoppySessionInput,
 } from "./poppy/session.js";
+export { POPPY_PROTOCOL_VERSION, poppyAudiences, poppyCompanyIdentifier } from "./poppy/document.js";

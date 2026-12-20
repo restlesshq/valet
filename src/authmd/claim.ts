@@ -3,7 +3,8 @@ import { safeEqual, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, readJson } from "../http.js";
 import type { Person } from "../identity.js";
 import type { ClaimAttempt, Registration } from "../storage.js";
-import { escapeHtml, notice, page, redirect, signedOut } from "../page.js";
+import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
+import { KEY_MISSING, KEY_NOT_STORED, connectKey, keyHint, usesPastedKeys } from "../vault.js";
 import { profileError } from "./register.js";
 import { codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
 
@@ -88,6 +89,7 @@ async function claimForm(ctx: Context, open: Open, person: Person, token: string
     ? await ctx.storage.providers.findByIssuer(open.registration.provider.issuer)
     : null;
   const api = escapeHtml(ctx.name);
+  const key = usesPastedKeys(ctx) ? keyField(ctx.name, await keyHint(ctx, person.id)) : "";
   const reads = ctx.scopes.filter((scope) => !scope.write);
   const writes = ctx.scopes.filter((scope) => scope.write);
 
@@ -117,6 +119,7 @@ ${asking}
 <input type="hidden" name="claim_attempt_token" value="${escapeHtml(token)}">
 ${readList}
 ${writeList}
+${key}
 <h2><label for="user_code">Code from your agent</label></h2>
 <input type="text" id="user_code" name="user_code" inputmode="numeric" autocomplete="off" maxlength="12" required autofocus>
 <button type="submit">Approve</button>
@@ -162,6 +165,12 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   if (!person) return signedOut(ctx.identity.signInUrl(claimUrl(ctx, token!)));
   if (!isIntendedPerson(person, registration)) return wrongAccount(person);
 
+  // A missing key is asked for before the code is tried, so it does not cost one of the tries.
+  const pastedKey = form.get("api_key");
+  if (usesPastedKeys(ctx) && !(pastedKey ?? "").trim() && !(await keyHint(ctx, person.id))) {
+    return claimForm(ctx, open, person, token!, KEY_MISSING);
+  }
+
   // Every submission counts, right or wrong: six digits are only safe behind a lockout.
   const tries = await ctx.storage.counters.increment(`claim-tries:${attempt.id}`, attempt.expiresAt);
   if (tries > ctx.limits.userCodeAttempts) {
@@ -171,6 +180,8 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   if (!safeEqual(await codeHash(attempt.id, code), attempt.codeHash)) {
     return claimForm(ctx, open, person, token!, "That code is not right. Check the code your agent gave you.");
   }
+
+  if ((await connectKey(ctx, person.id, pastedKey)) !== "ok") return notice(500, "Nothing was approved", KEY_NOT_STORED);
 
   const ticked = new Set(form.getAll("scope"));
   registration.scopes = ctx.scopes.filter((scope) => !scope.write || ticked.has(scope.name)).map((scope) => scope.name);

@@ -5,6 +5,7 @@ import type { Keys } from "./keys.js";
 import type { FetchAgentJson } from "./poppy/agentIdentity.js";
 import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
 import type { RegistrationKind, Storage } from "./storage.js";
+import type { Principal } from "./token/accessToken.js";
 import { isIssuerIdentifier } from "./trust.js";
 
 /** One permission an agent can hold. */
@@ -14,7 +15,32 @@ export interface Scope {
   description: string;
   /** True when the scope lets an agent change things. A person must tick it. */
   write?: boolean;
+  /** Told to agents before they ask. Defaults assume the most: a write cannot be undone. */
+  changes?: "none" | "reversible" | "irreversible";
+  personalData?: boolean;
 }
+
+/** Where calls are forwarded, and how the API's own credential is sent with them. */
+export interface Upstream {
+  /** Your API's base URL. A call to `<issuer>/api/...` is forwarded under it. */
+  url: string;
+  /** Where the credential goes. Defaults to `Authorization: Bearer <key>`. */
+  auth?: { header: string; prefix?: string };
+  timeoutSeconds?: number;
+}
+
+/** Who a call is for, handed to the function that supplies the API's credential. */
+export interface CredentialRequest {
+  principal: Principal;
+  /** The person the agent acts for. Absent for a WAG agent and an unclaimed registration. */
+  person?: { id: string; email?: string };
+  scopes: string[];
+}
+
+/** Returns the credential the API accepts for this caller, or null when there is none. */
+export type CredentialSource = (request: CredentialRequest) => Promise<string | null>;
+
+export type OpenApiDocument = Record<string, unknown>;
 
 export interface Lifetimes {
   accessTokenSeconds: number;
@@ -49,6 +75,7 @@ export interface Limits {
 export type ValetEvent =
   | { type: "token.issued"; standard: "wag" | "auth.md" | "poppy"; subject: string; scopes: string[] }
   | { type: "signin.approved"; clientId: string; personId: string; scopes: string[] }
+  | { type: "call.forwarded"; subject: string; method: string; path: string; status: number }
   /** An agent's documents or signature did not check out. `detail` is for the owner only. */
   | { type: "agent.refused"; where: "authorize" | "token" | "session"; detail: string }
   | { type: "registration.created"; registrationId: string; kind: RegistrationKind }
@@ -69,6 +96,14 @@ export interface ValetConfig {
   identity?: Identity;
   /** Let agents register with no person behind them, limited to these read scopes. */
   anonymous?: { scopes: string[] };
+  /** Your API. Without it Valet issues tokens and forwards nothing. */
+  upstream?: Upstream;
+  /** Supplies the API's credential. Without it, each person pastes their own key when approving. */
+  credential?: CredentialSource;
+  /** Your OpenAPI document. Agents are given a copy whose `servers` is Valet. */
+  openapi?: OpenApiDocument | (() => Promise<OpenApiDocument>);
+  /** Sends the forwarded call. Pass a guarded fetch when you do not choose the upstream yourself. */
+  upstreamFetch?: typeof fetch;
   lifetimes?: Partial<Lifetimes>;
   limits?: Partial<Limits>;
   /** The caller's address, for per-address limits. Read it from a header you trust. */
@@ -119,6 +154,10 @@ export interface Context {
   keys: Keys;
   identity: Identity | null;
   anonymousScopes: string[] | null;
+  upstream: Upstream | null;
+  credential: CredentialSource | null;
+  openapi: (() => Promise<OpenApiDocument>) | null;
+  upstreamFetch: typeof fetch;
   lifetimes: Lifetimes;
   limits: Limits;
   clientIp: (request: Request) => string | undefined;
@@ -158,6 +197,14 @@ export function createContext(config: ValetConfig): Context {
   }
   if (anonymousScopes?.length === 0) throw new Error("Valet: anonymous needs at least one scope.");
 
+  if (config.upstream) {
+    const upstream = new URL(config.upstream.url);
+    if (upstream.protocol !== "https:" && upstream.protocol !== "http:") {
+      throw new Error("Valet: upstream.url must be an http or https URL.");
+    }
+    if (upstream.search || upstream.hash) throw new Error("Valet: upstream.url must not have a query or fragment.");
+  }
+  const openapi = config.openapi;
   const local = config.issuer.startsWith("http:");
   const now = config.now ?? (() => new Date());
   const onEvent = config.onEvent;
@@ -174,6 +221,10 @@ export function createContext(config: ValetConfig): Context {
     keys: config.keys,
     identity: config.identity ?? null,
     anonymousScopes,
+    upstream: config.upstream ?? null,
+    credential: config.credential ?? null,
+    openapi: typeof openapi === "function" ? (openapi as () => Promise<OpenApiDocument>) : openapi ? async () => openapi : null,
+    upstreamFetch: config.upstreamFetch ?? ((input, init) => fetch(input, init)),
     lifetimes: { ...DEFAULT_LIFETIMES, ...config.lifetimes },
     limits: { ...DEFAULT_LIMITS, ...config.limits },
     clientIp: config.clientIp ?? (() => undefined),

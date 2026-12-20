@@ -22,7 +22,9 @@ li { padding: 8px 0; border-top: 1px solid #ddd; }
 label { display: flex; gap: 10px; align-items: flex-start; }
 input[type=checkbox] { appearance: none; flex: none; width: 18px; height: 18px; margin: 3px 0 0; border: 1px solid #111; background: #fff; }
 input[type=checkbox]:checked { background: #111; box-shadow: inset 0 0 0 3px #fff; }
-input[type=text] { appearance: none; display: block; width: 100%; padding: 12px; border: 1px solid #111; background: #fff; font: 24px/1.2 ui-monospace, monospace; letter-spacing: 0.3em; }
+input[type=text], input[type=password] { appearance: none; display: block; width: 100%; padding: 12px; border: 1px solid #111; background: #fff; font: inherit; }
+input[type=text] { font: 24px/1.2 ui-monospace, monospace; letter-spacing: 0.3em; }
+input + .muted { margin-top: 8px; }
 button { appearance: none; display: block; width: 100%; margin-top: 24px; padding: 14px; border: 1px solid #111; background: #111; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
 :focus-visible { outline: 3px solid #2f6fed; outline-offset: 2px; }
 .muted { color: #555; font-size: 14px; }
@@ -86,4 +88,15 @@ export function signedOut(signInUrl: string): Response {
     "Sign in to continue",
     `<p>Your session has ended.</p><p><a href="${escapeHtml(signInUrl)}">Sign in and try again</a></p>`,
   );
+}
+
+/** The field a person pastes their API key into. `hint` is the tail of a key already connected. */
+export function keyField(apiName: string, hint: string | null): string {
+  const connected = hint
+    ? `<p class="muted">A key ending in <strong>${escapeHtml(hint)}</strong> is connected. Leave this blank to keep using it.</p>`
+    : "";
+  return `<h2><label for="api_key">Your ${escapeHtml(apiName)} API key</label></h2>
+${connected}
+<input type="password" id="api_key" name="api_key" autocomplete="off"${hint ? "" : " required"}>
+<p class="muted">Calls are made with this key. It is stored encrypted and never shown to the agent.</p>`;
 }

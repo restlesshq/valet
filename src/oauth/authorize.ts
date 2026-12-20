@@ -3,8 +3,9 @@ import { base64url, randomBytes, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, splitScope } from "../http.js";
 import type { Person } from "../identity.js";
 import { overAgentFetchLimit } from "../limit.js";
-import { escapeHtml, notice, page, redirect, signedOut } from "../page.js";
+import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
 import { resources } from "../token/accessToken.js";
+import { KEY_MISSING, KEY_NOT_STORED, connectKey, keyHint, usesPastedKeys } from "../vault.js";
 import { isAgentClientId, redirectUriAllowed, resolveAgentClient, type AgentClient } from "./agentClient.js";
 import { isValidChallenge } from "./pkce.js";
 
@@ -85,7 +86,15 @@ async function validate(ctx: Context, request: Request, params: AuthParams): Pro
   return { ok: true, agent, scopes };
 }
 
-function consentPage(ctx: Context, params: AuthParams, agent: AgentClient, scopes: string[], person: Person): Response {
+async function consentPage(
+  ctx: Context,
+  params: AuthParams,
+  agent: AgentClient,
+  scopes: string[],
+  person: Person,
+  error?: string,
+): Promise<Response> {
+  const key = usesPastedKeys(ctx) ? keyField(ctx.name, await keyHint(ctx, person.id)) : "";
   const domain = new URL(agent.clientId).hostname;
   const name = agent.clientName || domain;
   const hidden = Object.entries(params)
@@ -105,15 +114,17 @@ function consentPage(ctx: Context, params: AuthParams, agent: AgentClient, scope
   const days = Math.round(ctx.lifetimes.refreshTokenSeconds / 86400);
 
   return page(
-    200,
+    error ? 400 : 200,
     `${name} wants to connect to your ${ctx.name} account`,
     // The name is what the agent calls itself. The domain is where its identity was fetched from.
-    `<p><strong>${escapeHtml(name)}</strong>, an AI agent at <strong>${escapeHtml(domain)}</strong>, is asking for the access below.</p>
+    `${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+<p><strong>${escapeHtml(name)}</strong>, an AI agent at <strong>${escapeHtml(domain)}</strong>, is asking for the access below.</p>
 <p class="muted">You are signed in as ${escapeHtml(person.email ?? person.id)}.</p>
 <form method="post" action="${escapeHtml(`${ctx.issuer}/oauth/authorize`)}">
 ${hidden}
 <h2>Allow it to</h2>
 <ul>${rows}</ul>
+${key}
 <div class="row">
 <button class="quiet" type="submit" name="action" value="deny">Deny</button>
 <button type="submit" name="action" value="allow">Allow</button>
@@ -166,6 +177,11 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
   if (form.get("action") !== "allow" || scopes.length === 0) {
     return redirectBack(ctx, params.redirect_uri, params.state, { error: "access_denied" });
   }
+
+  // The key is stored before the code exists, so no grant ever implies a key we failed to keep.
+  const connected = await connectKey(ctx, person.id, form.get("api_key"));
+  if (connected === "missing") return consentPage(ctx, params, checked.agent, checked.scopes, person, KEY_MISSING);
+  if (connected === "failed") return notice(500, "Nothing was approved", KEY_NOT_STORED);
 
   const code = base64url(randomBytes(32));
   await ctx.storage.grants.createCode({

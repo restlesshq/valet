@@ -2,7 +2,9 @@ import { claimPage, completeClaim, startClaim } from "./authmd/claim.js";
 import { registerAgent } from "./authmd/register.js";
 import { createContext, type Context, type ValetConfig } from "./config.js";
 import { json } from "./http.js";
-import { metadata } from "./metadata.js";
+import { forward } from "./forward/forwarder.js";
+import { metadata, resourceMetadata } from "./metadata.js";
+import { forwardedOpenApi, poppyDocument } from "./poppy/document.js";
 import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
 import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
 import { tokenEndpoint } from "./token/endpoint.js";
@@ -29,8 +31,21 @@ const publicJson = (body: unknown) =>
     },
   });
 
+const notFound = () => json(404, { error: "not_found" });
+
 const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
   "/.well-known/oauth-authorization-server": { GET: async (ctx) => publicJson(metadata(ctx)) },
+  "/.well-known/oauth-protected-resource": { GET: async (ctx) => publicJson(resourceMetadata(ctx)) },
+  // Host-root discovery: the document speaks for a whole host, so a path mount does not serve it.
+  "/.well-known/poppy.json": {
+    GET: async (ctx) => (ctx.identity && ctx.basePath === "" ? publicJson(poppyDocument(ctx)) : notFound()),
+  },
+  "/openapi.json": {
+    GET: async (ctx) => {
+      const document = await forwardedOpenApi(ctx);
+      return document ? publicJson(document) : notFound();
+    },
+  },
   "/.well-known/jwks.json": { GET: async (ctx) => publicJson(await ctx.keys.jwks()) },
   "/oauth/authorize": { GET: authorizePage, POST: authorizeDecision },
   "/oauth/token": { POST: tokenEndpoint },
@@ -48,8 +63,21 @@ export function createValet(config: ValetConfig): Valet {
   return {
     async handle(request) {
       const { pathname } = new URL(request.url);
-      const route = pathname.startsWith(`${ctx.basePath}/`) ? ROUTES[pathname.slice(ctx.basePath.length)] : undefined;
-      if (!route) return json(404, { error: "not_found" });
+      if (!pathname.startsWith(`${ctx.basePath}/`)) return notFound();
+      const local = pathname.slice(ctx.basePath.length);
+
+      // Everything under /api is the owner's API, in any method.
+      if (local === "/api" || local.startsWith("/api/")) {
+        try {
+          return await forward(ctx, request, local.slice("/api".length));
+        } catch (error) {
+          ctx.onError(error);
+          return json(500, { error: "server_error" });
+        }
+      }
+
+      const route = ROUTES[local];
+      if (!route) return notFound();
 
       // Own keys only, or a method named "constructor" would find a handler.
       const handler = Object.hasOwn(route, request.method) ? route[request.method as "GET" | "POST"] : undefined;
