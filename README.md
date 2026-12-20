@@ -10,7 +10,7 @@ A valet key starts the car but will not open the trunk, and your real key stays 
 
 Valet does the same for an API. An agent gets a limited, short-lived pass. The person it works for decides how limited. The real API key stays locked away, and the API itself does not have to change.
 
-## What it will support
+## What it supports
 
 Valet puts three agent standards behind one token endpoint:
 
@@ -41,16 +41,18 @@ It will run with no outside service. [Restless](https://restless.ai) will run th
 
 ## What exists today
 
-The token endpoint, for two of the three standards:
+All three standards, behind one token endpoint, and the forwarder:
 
-- **WAG:** a platform an admin registered signs a grant naming one agent, and the agent trades it for a token.
-- **auth.md:** an agent registers with no person, with an email, or with a provider's signed statement (an ID-JAG). A person approves by signing in and typing a six-digit code, and chooses whether the agent may make changes.
+- **WAG:** a platform an admin registered signs a grant naming one agent, and the agent trades it for a pass.
+- **auth.md:** an agent registers with no person, with an email, or with a provider's signed statement (an ID-JAG). A person approves by signing in and typing a six-digit code.
+- **Poppy:** a person's assistant sends them to a consent page that names the assistant and the domain its identity came from. Every call the assistant then makes is signed with its own key, so a copied pass is useless.
+- **The forwarder:** a call to `/api/...` is checked, the pass is swapped for a credential your API already accepts, and the call is sent on. Reading needs a viewing permission. Anything else needs a permission that makes changes, which a person has to tick.
 
 Passes are signed JWTs (RS256 by default), and the keys to check them are published, so an API or a gateway can verify one without sharing a secret.
 
-Not built yet: Poppy, the forwarder that swaps in your API's credential, token revocation, and the deploy targets.
+Not built yet: the deploy targets, token revocation for auth.md, and a way to map permissions to individual endpoints.
 
-Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs with) and **identity** (who is approving).
+Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs and encrypts with) and **identity** (who is approving).
 
 ```ts
 import { createValet, generateSigningKey, localKeys, memoryStorage } from "@restlessai/valet";
@@ -62,23 +64,27 @@ const valet = createValet({
     { name: "api.read", description: "View your projects" },
     { name: "api.write", description: "Change your projects", write: true },
   ],
-  storage: memoryStorage({
-    platforms: [
-      {
-        id: "acme",
-        issuer: "https://agents.acme.example",
-        keys: { jwksUri: "https://agents.acme.example/keys.json" },
-        scopes: ["api.read"],
-      },
-    ],
+  // Your API. Agents call https://valet.example.com/api/... instead.
+  upstream: { url: "https://api.example.com/v1" },
+  storage: memoryStorage(),
+  keys: localKeys({
+    signingKey: await generateSigningKey(),
+    encryptionSecret: process.env.VALET_ENCRYPTION_SECRET,
   }),
-  keys: localKeys({ signingKey: await generateSigningKey() }),
 });
 
 const response = await valet.handle(request);
 ```
 
-`memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its signing key in a secret store and its records in a database.
+That is a working setup with no sign-in system at all. A person approving an agent pastes their own API key on the consent page. Valet stores it encrypted, never shows it to the agent, and remembers the browser with a cookie.
+
+From there you can:
+
+- **Bring your own sign-in** by passing `identity`. That also turns on the auth.md flows that need a verified email.
+- **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
+- **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
+
+`memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
 
 ## Development
 
