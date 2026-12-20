@@ -9,7 +9,7 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19"
   },
   "exports": {
     ".": {
@@ -28,9 +28,11 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "guarded-fetch": "^0.3.0",
     "jose": "^6.3.1"
   },
   "devDependencies": {
+    "@types/node": "^22.20.8",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }

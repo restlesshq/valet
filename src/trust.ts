@@ -2,6 +2,11 @@ import type { IssuerKeys, Platform, Provider } from "./storage.js";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+/** True for a URL hostname that names this machine. */
+export function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK.has(hostname);
+}
+
 /** True for https, and for http on this machine (local development). */
 export function isSecureUrl(value: string): boolean {
   let url: URL;
