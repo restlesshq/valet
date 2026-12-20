@@ -125,8 +125,10 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
   const target = targetOf(ctx, form, seen, false);
   // Told at once to the code's own client. Anyone else is told only that the code is not theirs, below.
   if ("refusal" in target && seen.clientId === clientId) return target.refusal;
-  const token =
-    "refusal" in target ? null : await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carriedIn(code));
+  const signed =
+    "refusal" in target
+      ? target
+      : { ...target, token: await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carriedIn(code)) };
 
   const row = await ctx.storage.grants.takeCode(hash);
   if (!row) return missing(ctx, code, hash, invalid);
@@ -137,8 +139,8 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
   if (!(await verifyPkceS256(form.get("code_verifier") ?? "", row.codeChallenge))) {
     return oauthError("invalid_grant", "The PKCE check failed.");
   }
-  if ("refusal" in target || !token) return "refusal" in target ? target.refusal : oauthError("invalid_grant", invalid);
-  return finish(ctx, row, token, target.scopes, carriedIn(code));
+  if ("refusal" in signed) return signed.refusal;
+  return finish(ctx, row, signed.token, signed.scopes, carriedIn(code));
 }
 
 async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: string): Promise<Response> {
