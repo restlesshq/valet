@@ -1,5 +1,5 @@
 import type { Context } from "../config.js";
-import { base64url, randomBytes, sha256Hex } from "../encoding.js";
+import { sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, splitScope } from "../http.js";
 import type { Person } from "../identity.js";
 import { keyApprover, keySessionCookie, type KeyApprover } from "../keySession.js";
@@ -19,6 +19,7 @@ import {
 } from "../vault.js";
 import { isAgentClientId, redirectUriAllowed, resolveAgentClient, type AgentClient } from "./agentClient.js";
 import { isValidChallenge } from "./pkce.js";
+import { currentGeneration, newFamily, newSecret } from "./signins.js";
 
 const PARAMS = [
   "response_type",
@@ -225,10 +226,13 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
   }
 
   // A carried key rides on the code itself. Only the hash of the whole value is kept.
-  const code = base64url(randomBytes(32)) + (carried ? `.${carried.sealed}` : "");
+  const family = newFamily();
+  const code = newSecret(family, carried?.sealed);
   await ctx.storage.grants.createCode({
     codeHash: await sha256Hex(code),
     issuer: ctx.issuer,
+    family,
+    generation: await currentGeneration(ctx, person.id, checked.agent.clientId),
     clientId: checked.agent.clientId,
     person: { id: person.id, ...(person.email ? { email: person.email } : {}) },
     scopes,

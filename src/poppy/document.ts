@@ -14,6 +14,14 @@ export function poppyAudiences(ctx: Pick<Context, "issuer" | "local">): string[]
   return ctx.local && identifier !== ctx.issuer ? [identifier, ctx.issuer] : [ctx.issuer];
 }
 
+/** True when there is an API to list: a forwarder, and an OpenAPI 3 document for it. Poppy
+ *  wants at least one thing listed, and takes OpenAPI 3.0 or 3.1 only. */
+export async function hasListedApi(ctx: Context): Promise<boolean> {
+  if (!ctx.openapi || !ctx.upstream) return false;
+  const version = (await ctx.openapi()).openapi;
+  return typeof version === "string" && version.startsWith("3.");
+}
+
 /** The discovery document served at `/.well-known/poppy.json`. It speaks for the host that serves it. */
 export function poppyDocument(ctx: Context): Record<string, unknown> {
   const describe = <T>(value: (scope: Context["scopes"][number]) => T) =>
@@ -30,17 +38,13 @@ export function poppyDocument(ctx: Context): Record<string, unknown> {
         personal_data: scope.personalData ?? true,
       })),
     },
-    // Only what exists is listed, so nothing here answers 404.
-    apis:
-      ctx.openapi && ctx.upstream
-        ? [
-            {
-              type: "openapi",
-              url: `${ctx.issuer}/openapi.json`,
-              description: `Every ${ctx.name} endpoint, with its parameters and responses`,
-            },
-          ]
-        : [],
+    apis: [
+      {
+        type: "openapi",
+        url: `${ctx.issuer}/openapi.json`,
+        description: `Every ${ctx.name} endpoint, with its parameters and responses`,
+      },
+    ],
   };
 }
 

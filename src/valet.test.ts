@@ -129,6 +129,13 @@ describe("configuration", () => {
     expect(() => createValet({ ...base, issuer: "http://localhost:4000" })).not.toThrow();
   });
 
+  it("caps how long a pass can live, since one cannot be taken back", () => {
+    const make = (accessTokenSeconds: number) => createValet({ ...base, issuer: ISSUER, lifetimes: { accessTokenSeconds } });
+    expect(() => make(3600)).not.toThrow();
+    expect(() => make(3601)).toThrow(/accessTokenSeconds/);
+    expect(() => make(0)).toThrow(/accessTokenSeconds/);
+  });
+
   it("wants scopes it can put in a token", () => {
     expect(() => createValet({ ...base, issuer: ISSUER, scopes: [] })).toThrow(/scope/);
     expect(() => createValet({ ...base, issuer: ISSUER, scopes: [{ name: "has space", description: "x" }] })).toThrow(/scope/);

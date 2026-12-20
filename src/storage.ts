@@ -93,6 +93,10 @@ export interface Grant {
   scopes: string[];
   /** The one resource the sign-in named. Absent when it covers every resource. */
   resource?: string;
+  /** Shared by the code, every refresh token and every pass that came from one approval. */
+  family: string;
+  /** Sign-out-everywhere counts for the person and the agent when this was approved. */
+  generation: { person: number; client: number };
   expiresAt: Date;
 }
 

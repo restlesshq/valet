@@ -17,6 +17,9 @@ export interface Scope {
   description: string;
   /** True when the scope lets an agent change things. A person must tick it. */
   write?: boolean;
+  /** The parts of the API this scope covers, as path prefixes such as "/orders". Without it,
+   *  the scope covers every path, and only one viewing and one write scope may do that. */
+  paths?: string[];
   /** Told to agents before they ask. Defaults assume the most: a write cannot be undone. */
   changes?: "none" | "reversible" | "irreversible";
   personalData?: boolean;
@@ -143,6 +146,8 @@ const DEFAULT_LIFETIMES: Lifetimes = {
   clockSkewSeconds: 60,
 };
 
+const MAX_ACCESS_TOKEN_SECONDS = 3600;
+
 const DEFAULT_LIMITS: Limits = {
   openRegistrationsPerHour: 100,
   openRegistrationsPerHourPerIp: 5,
@@ -202,6 +207,20 @@ export function createContext(config: ValetConfig): Context {
     if (!SCOPE_TOKEN.test(scope.name)) throw new Error(`Valet: "${scope.name}" is not a valid scope name.`);
     if (scopeNames.has(scope.name)) throw new Error(`Valet: scope "${scope.name}" is listed twice.`);
     scopeNames.add(scope.name);
+    for (const path of scope.paths ?? []) {
+      if (!/^\/[^?#]*$/.test(path) || (path.length > 1 && path.endsWith("/"))) {
+        throw new Error(`Valet: scope "${scope.name}" has the path "${path}". Paths start with "/" and do not end with one.`);
+      }
+    }
+  }
+  // Two scopes that each cover every path cannot be told apart when a call arrives, so the
+  // consent page would promise a narrower grant than is enforced.
+  for (const write of [false, true]) {
+    const everywhere = config.scopes.filter((scope) => !!scope.write === write && !scope.paths);
+    if (everywhere.length > 1) {
+      const names = everywhere.map((scope) => `"${scope.name}"`).join(" and ");
+      throw new Error(`Valet: scopes ${names} would each allow the same calls. Give each one \`paths\`, or keep one.`);
+    }
   }
 
   const anonymousScopes = config.anonymous?.scopes ?? null;
@@ -232,6 +251,11 @@ export function createContext(config: ValetConfig): Context {
   }
   const openapi = config.openapi;
   const keySignIn = !config.identity && !!config.upstream && !config.credential;
+  // A pass cannot be taken back once issued, so its lifetime is the damage a stolen one can do.
+  const accessTokenSeconds = config.lifetimes?.accessTokenSeconds ?? DEFAULT_LIFETIMES.accessTokenSeconds;
+  if (!(accessTokenSeconds > 0 && accessTokenSeconds <= MAX_ACCESS_TOKEN_SECONDS)) {
+    throw new Error(`Valet: lifetimes.accessTokenSeconds must be between 1 and ${MAX_ACCESS_TOKEN_SECONDS}.`);
+  }
   const local = config.issuer.startsWith("http:");
   const now = config.now ?? (() => new Date());
   const onEvent = config.onEvent;

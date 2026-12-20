@@ -22,6 +22,7 @@ function echo(respond?: (request: Request) => Response): Valet & { seen: Request
     },
     metadata: () => ({}),
     verifyAccessToken: async () => null,
+    signOut: async () => {},
   };
 }
 
@@ -165,6 +166,27 @@ describe("lambdaHandler", () => {
     });
     expect(result.headers["set-cookie"]).toBeUndefined();
     expect([...Buffer.from(result.body, "base64")]).toEqual([...bytes]);
+  });
+
+  it("refuses an answer too large for Lambda while reading it, instead of holding all of it", async () => {
+    let produced = 0;
+    const endless = echo(() => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          produced += 1_000_000;
+          controller.enqueue(new Uint8Array(1_000_000));
+        },
+      });
+      return new Response(stream);
+    });
+    const result = await lambdaHandler(endless, { origin: ISSUER })(event());
+    expect(result.statusCode).toBe(502);
+    expect(JSON.parse(Buffer.from(result.body, "base64").toString()).error).toBe("response_too_large");
+    // It stopped reading soon after the limit, though the stream would never have ended.
+    expect(produced).toBeLessThan(8_000_000);
+
+    const justFits = echo(() => new Response(new Uint8Array(4_000_000)));
+    expect((await lambdaHandler(justFits, { origin: ISSUER })(event())).statusCode).toBe(200);
   });
 
   it("serves a real Valet", async () => {

@@ -1,8 +1,10 @@
 import { isExpired } from "../authmd/registrations.js";
 import type { Context, CredentialRequest } from "../config.js";
+import { sha256Hex } from "../encoding.js";
 import { json, splitScope } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
+import { isEnded } from "../oauth/signins.js";
 import { poppyAudiences } from "../poppy/document.js";
 import { redactStream, redactText } from "./redact.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
@@ -94,12 +96,18 @@ async function credentialFor(ctx: Context, caller: CredentialRequest, claims: Ac
   return claims.valet_key ? openCarriedKey(ctx, caller.person.id, claims.valet_key) : null;
 }
 
-/** The scopes that would allow this method. Reading needs a viewing scope, anything else a write scope. */
-function scopesFor(ctx: Context, method: string): string[] {
-  const writes = ctx.scopes.filter((scope) => scope.write).map((scope) => scope.name);
+/** True when a scope covers this path: it names no paths, or the path is one of them or under one. */
+function covers(scope: Context["scopes"][number], path: string): boolean {
+  return !scope.paths || scope.paths.some((prefix) => prefix === "/" || path === prefix || path.startsWith(`${prefix}/`));
+}
+
+/** The scopes that would allow this call. Reading needs a viewing scope, anything else a write scope. */
+function scopesFor(ctx: Context, method: string, path: string): string[] {
+  const here = ctx.scopes.filter((scope) => covers(scope, path || "/"));
+  const writes = here.filter((scope) => scope.write).map((scope) => scope.name);
   if (!SAFE_METHODS.has(method)) return writes;
-  const reads = ctx.scopes.filter((scope) => !scope.write).map((scope) => scope.name);
-  return reads.length > 0 ? reads : writes;
+  // An owner who defines no viewing scope at all means for a write scope to cover reading too.
+  return ctx.scopes.some((scope) => !scope.write) ? here.filter((scope) => !scope.write).map((scope) => scope.name) : writes;
 }
 
 /** `<issuer>/api/...`: check the pass, swap in the API's own credential, and send the call on. */
@@ -118,7 +126,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   if (sessionJwt) {
     if (await agentChecksBlocked(ctx, request)) return tooManyAgentFetches();
     try {
-      await verifyPoppySession({
+      const session = await verifyPoppySession({
         sessionJwt,
         version: request.headers.get("poppy-version"),
         method,
@@ -131,6 +139,11 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
         fetchJson: ctx.agentFetch,
         now: ctx.nowSeconds(),
       });
+      // One JWT, one request. A second use, with a new body or query, is someone replaying it.
+      const seen = `poppy-jti:${await sha256Hex(session.clientId)}:${await sha256Hex(session.jti)}`;
+      if ((await ctx.storage.counters.increment(seen, new Date(session.acceptedUntil * 1000))) > 1) {
+        return sessionRefused("invalid_session", "This Poppy-Session header was already used. Sign a new one for each request.");
+      }
       hasSession = true;
     } catch (error) {
       const known = error instanceof PoppySessionError;
@@ -142,22 +155,27 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   }
 
   const reading = SAFE_METHODS.has(method);
-  const needed = scopesFor(ctx, method);
+  const needed = scopesFor(ctx, method, path);
   if (!claims) {
     if (bearer) return challenge(ctx, 401, "invalid_token", "The access token is not valid here or has expired.");
-    // An agent that showed a session is told what to ask for when it signs the person in.
-    return challenge(ctx, 401, null, "An access token is required.", hasSession ? needed.join(" ") : undefined);
+    // The agent is told what to ask for when it signs the person in.
+    return challenge(ctx, 401, null, "An access token is required.", needed.join(" ") || undefined);
   }
   // A token issued to an agent is useless without that agent's key, so a copied one gets nowhere.
   if (claims.valet.standard === "poppy" && !hasSession) {
     return sessionRefused("invalid_session", "This access token needs a Poppy-Session header");
   }
 
+  // The agent signed out, or its refresh token was seen twice. The passes it holds end with it.
+  if (claims.valet.standard === "poppy" && (await isEnded(ctx, claims.valet.signin))) {
+    return challenge(ctx, 401, "invalid_token", "This sign-in has ended.");
+  }
+
   const caller = await callerOf(ctx, claims);
   if (!caller) return challenge(ctx, 401, "invalid_token", "The access token is no longer valid.");
   if (!needed.some((scope) => caller.scopes.includes(scope))) {
-    const what = reading ? "view" : "make changes";
-    return challenge(ctx, 403, "insufficient_scope", `This token may not ${what}.`, needed.join(" "));
+    const what = reading ? "view this" : "make this change";
+    return challenge(ctx, 403, "insufficient_scope", `This token may not ${what}.`, needed.join(" ") || undefined);
   }
 
   const credential = await credentialFor(ctx, caller, claims);

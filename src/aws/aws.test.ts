@@ -148,7 +148,6 @@ describe("a Valet on DynamoDB and KMS", () => {
     const code = new URL(decision.headers.get("location")!).searchParams.get("code")!;
     const exchange = { grant_type: "authorization_code", code, redirect_uri: agent.redirectUri, code_verifier: verifier };
     const tokens = await body(await t.token({ ...exchange, ...(await agent.assertion()) }));
-    expect((await body(await t.token({ ...exchange, ...(await agent.assertion()) }))).error).toBe("invalid_grant");
     const refreshed = await body(
       await t.token({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, ...(await agent.assertion()) }),
     );
@@ -161,6 +160,11 @@ describe("a Valet on DynamoDB and KMS", () => {
     );
     expect(call.status).toBe(200);
     expect(seen).toEqual(["Bearer sk_pasted_key"]);
+
+    // The code is shown again: the table remembers it was used, and ends the sign-in it began.
+    expect((await body(await t.token({ ...exchange, ...(await agent.assertion()) }))).error).toBe("invalid_grant");
+    const after = await t.token({ grant_type: "refresh_token", refresh_token: refreshed.refresh_token, ...(await agent.assertion()) });
+    expect((await body(after)).error).toBe("invalid_grant");
 
     // Everything the table holds, and none of it is the key or anything that opens to it.
     const { ScanCommand } = await import("@aws-sdk/client-dynamodb");

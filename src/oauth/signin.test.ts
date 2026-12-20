@@ -300,6 +300,13 @@ describe("the code exchange", () => {
     expect((await exchange(t, await approve(t, ["api.read"]))).status).toBe(200);
   });
 
+  it("takes each client assertion once", async () => {
+    const t = start();
+    const assertion = await agent.assertion();
+    expect((await exchange(t, await approve(t, ["api.read"]), assertion, null)).status).toBe(200);
+    await refusal(await exchange(t, await approve(t, ["api.read"]), assertion, null), 401, "invalid_client");
+  });
+
   it("redeems a code once, and not after it expires", async () => {
     const t = start();
     const code = await approve(t, ["api.read"]);
@@ -340,8 +347,28 @@ describe("refreshing", () => {
     expect(response.status).toBe(200);
     const next = await body(response);
     expect(next.refresh_token).not.toBe(first);
-    await refusal(await refresh(t, first), 400, "invalid_grant");
     expect((await refresh(t, next.refresh_token)).status).toBe(200);
+  });
+
+  it("ends the whole sign-in when a used refresh token comes back", async () => {
+    const t = start();
+    const first = await signIn(t);
+    const next = await body(await refresh(t, first));
+    // Two parties now hold this sign-in, and there is no telling which is the agent.
+    await refusal(await refresh(t, first), 400, "invalid_grant");
+    await refusal(await refresh(t, next.refresh_token), 400, "invalid_grant");
+    // A token nobody ever issued is just wrong, and ends nothing.
+    const other = await signIn(t);
+    await refusal(await refresh(t, `${other.split("~")[0]}~made-up`), 400, "invalid_grant");
+    expect((await refresh(t, other)).status).toBe(200);
+  });
+
+  it("ends what a code bought if the code is shown a second time", async () => {
+    const t = start();
+    const code = await approve(t, ["api.read"]);
+    const tokens = await body(await exchange(t, code));
+    await refusal(await exchange(t, code), 400, "invalid_grant");
+    await refusal(await refresh(t, tokens.refresh_token), 400, "invalid_grant");
   });
 
   it("narrows one access token and keeps the full grant on the new refresh token", async () => {
@@ -363,8 +390,9 @@ describe("refreshing", () => {
   it("keeps a sign-in that named one resource to that resource", async () => {
     const t = start();
     const token = await signIn(t, ["api.read"], { resource: ISSUER });
-    await refusal(await refresh(t, token), 400, "invalid_target");
-    const kept = await body(await refresh(t, token, { resource: ISSUER }));
+    await refusal(await refresh(t, token, { resource: RESOURCE }), 400, "invalid_target");
+    // Naming none asks for the default token, which for this sign-in is the one resource it named.
+    const kept = await body(await refresh(t, token));
     expect((await t.valet.verifyAccessToken(kept.access_token))?.aud).toBe(ISSUER);
   });
 
@@ -383,6 +411,36 @@ describe("refreshing", () => {
     const again = await body(await refresh(t, used.refresh_token));
     t.clock.advance(31 * DAY);
     await refusal(await refresh(t, again.refresh_token), 400, "invalid_grant");
+  });
+});
+
+describe("signing out everywhere", () => {
+  const signIn = async (t: Started) => (await body(await exchange(t, await approve(t, ["api.read"])))).refresh_token as string;
+
+  it("ends every sign-in of a person, and lets them sign in again", async () => {
+    const t = start();
+    const [one, two] = [await signIn(t), await signIn(t)];
+    await t.valet.signOut({ person: "user_alice" });
+    await refusal(await refresh(t, one), 400, "invalid_grant");
+    await refusal(await refresh(t, two), 400, "invalid_grant");
+    expect((await refresh(t, await signIn(t))).status).toBe(200);
+  });
+
+  it("ends every sign-in of an agent, such as one whose key leaked", async () => {
+    const t = start();
+    const token = await signIn(t);
+    await t.valet.signOut({ client: other.clientId });
+    expect((await refresh(t, token)).status).toBe(200);
+    const next = await signIn(t);
+    await t.valet.signOut({ client: agent.clientId });
+    await refusal(await refresh(t, next), 400, "invalid_grant");
+  });
+
+  it("stops a code approved before the sign-out from being redeemed after it", async () => {
+    const t = start();
+    const code = await approve(t, ["api.read"]);
+    await t.valet.signOut({ person: "user_alice" });
+    await refusal(await exchange(t, code), 400, "invalid_grant");
   });
 });
 

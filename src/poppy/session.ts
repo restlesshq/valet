@@ -8,14 +8,15 @@ import {
 } from "jose";
 
 import { sha256Base64url } from "../encoding.js";
-import { findAgentKey, loadAgentIdentity, type AgentIdentity, type FetchAgentJson } from "./agentIdentity.js";
+import { candidateAgentKeys, loadAgentIdentity, verifyWithAny, type AgentIdentity, type FetchAgentJson } from "./agentIdentity.js";
 
 const SESSION_TYP = "poppy-session+jwt";
 const DELEGATION_TYP = "poppy-delegation+jwt";
 const DELEGATION_ALGS = ["ES256", "PS384"];
 const DELEGATION_MAX_SECONDS = 24 * 60 * 60;
-/** A minute, plus skew. A Session JWT is signed fresh for each request. */
-const IAT_WINDOW_SECONDS = 90;
+/** A Session JWT is signed fresh for each request: good for a minute, plus drift between clocks. */
+const MAX_AGE_SECONDS = 60;
+const SKEW_SECONDS = 30;
 
 export type PoppyErrorCode = "invalid_session" | "version_unsupported";
 
@@ -38,6 +39,10 @@ export interface VerifiedPoppySession {
   /** The agent's opaque, per-Company ID for its user. Never an email. */
   userId: string;
   agentId?: string;
+  /** Unique to this one JWT. A caller that tracks these can refuse a second use. */
+  jti: string;
+  /** Unix seconds. */
+  acceptedUntil: number;
 }
 
 export interface VerifyPoppySessionInput {
@@ -109,9 +114,12 @@ export async function verifyPoppySession(input: VerifyPoppySessionInput): Promis
   if (typeof claims.htu !== "string" || !sameUrlIgnoringQuery(claims.htu, input.url)) {
     throw invalid("htu does not match the request");
   }
-  if (typeof claims.iat !== "number" || Math.abs(now - claims.iat) > IAT_WINDOW_SECONDS) {
+  // Not symmetric: one dated ahead would otherwise stay good for twice the window.
+  const age = typeof claims.iat === "number" ? now - claims.iat : NaN;
+  if (!(age >= -SKEW_SECONDS && age <= MAX_AGE_SECONDS + SKEW_SECONDS)) {
     throw invalid("iat is outside the acceptance window");
   }
+  if (typeof claims.jti !== "string" || !claims.jti) throw invalid("jti");
   if (typeof claims.sid !== "string" || typeof claims.sub !== "string") throw invalid("sid or sub");
   // Signed in: the JWT is bound to this token, and the token to this agent (Poppy 5.3 step 3).
   if (input.accessToken) {
@@ -141,17 +149,24 @@ export async function verifyPoppySession(input: VerifyPoppySessionInput): Promis
   try {
     const delegationHeader = decodeProtectedHeader(delegation);
     if (!delegationHeader.alg || !DELEGATION_ALGS.includes(delegationHeader.alg)) throw invalid("delegation alg");
-    const published = await findAgentKey(agent.jwksUri, delegationHeader.kid, input.fetchJson);
-    const { payload } = await jwtVerify(delegation, await importJWK(published, delegationHeader.alg), {
-      algorithms: [delegationHeader.alg],
-      typ: DELEGATION_TYP,
-      issuer: iss,
-      requiredClaims: ["iat", "exp"],
-      currentDate,
-    });
+    const delegationAlg = delegationHeader.alg;
+    const published = await candidateAgentKeys(agent.jwksUri, delegationHeader.kid, input.fetchJson);
+    const { payload } = await verifyWithAny(published, async (key) =>
+      jwtVerify(delegation, await importJWK(key, delegationAlg), {
+        algorithms: [delegationAlg],
+        typ: DELEGATION_TYP,
+        issuer: iss,
+        requiredClaims: ["iat", "exp"],
+        clockTolerance: SKEW_SECONDS,
+        currentDate,
+      }),
+    );
     if ((payload.exp ?? 0) - (payload.iat ?? 0) > DELEGATION_MAX_SECONDS) {
       throw invalid("delegation lasts more than 24 hours");
     }
+    // Without this, a delegation dated next week would be good from today until then:
+    // the 24-hour cap only measures the distance between its two dates.
+    if ((payload.iat ?? 0) > now + SKEW_SECONDS) throw invalid("delegation is dated in the future");
     delegatedJwk = asRecord(asRecord(payload.cnf, "cnf").jwk, "cnf.jwk") as JWK;
     if ("d" in delegatedJwk) throw invalid("delegated key has private members");
   } catch (error) {
@@ -171,6 +186,7 @@ export async function verifyPoppySession(input: VerifyPoppySessionInput): Promis
       issuer: iss,
       audience: aud,
       requiredClaims: ["sid", "sub", "htm", "htu", "iat", "jti"],
+      clockTolerance: SKEW_SECONDS,
       currentDate,
     });
     if (header.kid !== (await calculateJwkThumbprint(delegatedJwk))) throw invalid("kid is not the key's thumbprint");
@@ -185,5 +201,8 @@ export async function verifyPoppySession(input: VerifyPoppySessionInput): Promis
     sessionId: claims.sid,
     userId: claims.sub,
     agentId: typeof claims.agent_id === "string" ? claims.agent_id : undefined,
+    jti: claims.jti,
+    // When this JWT stops being accepted, so a record of having seen it can be dropped then.
+    acceptedUntil: (claims.iat as number) + MAX_AGE_SECONDS + SKEW_SECONDS,
   };
 }

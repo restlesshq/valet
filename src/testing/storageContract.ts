@@ -47,6 +47,8 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       const code = {
         codeHash,
         issuer: ISSUER,
+        family: "f1",
+        generation: { person: 0, client: 0 },
         clientId: "https://agent.example/agent.json",
         person: { id: "p1", email: "alice@example.com" },
         scopes: ["api.read"],
@@ -63,7 +65,7 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
 
     it("keeps a refresh token until it is taken, dates and optional fields intact", async () => {
       const { storage } = await make();
-      const token = { tokenHash: unique(), issuer: ISSUER, clientId: "c", person: { id: "p1" }, scopes: ["a", "b"], resource: "https://r/", expiresAt: later(3600) };
+      const token = { tokenHash: unique(), issuer: ISSUER, family: "f1", generation: { person: 0, client: 0 }, clientId: "c", person: { id: "p1" }, scopes: ["a", "b"], resource: "https://r/", expiresAt: later(3600) };
       await storage.grants.createRefreshToken(token);
       const found = await storage.grants.findRefreshToken(token.tokenHash);
       expect(found).toEqual(token);

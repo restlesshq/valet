@@ -1,10 +1,11 @@
 import type { Context } from "../config.js";
-import { base64url, randomBytes, sha256Hex } from "../encoding.js";
+import { sha256Hex } from "../encoding.js";
 import { BadRequest, oauthError, readForm, splitScope } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { ClientAssertionError, verifyClientAssertion } from "../oauth/clientAssertion.js";
 import { verifyPkceS256 } from "../oauth/pkce.js";
+import { carriedIn, endIfReused, endSignIn, isCurrent, isEnded, markUsed, newSecret } from "../oauth/signins.js";
 import type { Grant } from "../storage.js";
 import { issueAccessToken, resources, tokenResponse } from "./accessToken.js";
 
@@ -18,7 +19,7 @@ async function identifyClient(ctx: Context, request: Request, form: URLSearchPar
   // Checking an assertion fetches a URL the caller chose.
   if (await agentChecksBlocked(ctx, request)) return { ok: false, response: tooManyAgentFetches() };
   try {
-    const { clientId } = await verifyClientAssertion({
+    const { clientId, jti, expiresAt } = await verifyClientAssertion({
       assertionType: form.get("client_assertion_type") ?? "",
       assertion,
       issuer: ctx.issuer,
@@ -28,6 +29,9 @@ async function identifyClient(ctx: Context, request: Request, form: URLSearchPar
     });
     const named = form.get("client_id");
     if (named && named !== clientId) return refused;
+    // Good once. A copy of an assertion, lifted from a log or a proxy, buys nothing.
+    const seen = `assertion-jti:${await sha256Hex(clientId)}:${await sha256Hex(jti)}`;
+    if ((await ctx.storage.counters.increment(seen, new Date((expiresAt + 60) * 1000))) > 1) return refused;
     return { ok: true, clientId };
   } catch (error) {
     const detail = error instanceof ClientAssertionError ? error.detail || error.message : "error";
@@ -41,8 +45,8 @@ type Target = { audience: string; scopes: string[] } | { refusal: Response };
 
 /** Which resource and scopes this one access token is for (Poppy 4.4, 4.5). */
 function targetOf(ctx: Context, form: URLSearchParams, grant: Grant, narrowing: boolean): Target {
-  // No `resource` asks for the default token. A sign-in that named a resource covers only that one.
-  const audience = form.get("resource") || ctx.resource;
+  // No `resource` asks for the default token: the one resource the sign-in named, or else the API.
+  const audience = form.get("resource") || grant.resource || ctx.resource;
   if (!resources(ctx).includes(audience) || (grant.resource && grant.resource !== audience)) {
     return { refusal: oauthError("invalid_target", "resource is not served here or not covered by this grant.") };
   }
@@ -53,12 +57,6 @@ function targetOf(ctx: Context, form: URLSearchParams, grant: Grant, narrowing: 
   return { audience, scopes: asked.length > 0 ? asked : grant.scopes };
 }
 
-/** The locked key an agent carries after the first "." of its code or refresh token, if any. */
-function carriedIn(value: string): string | undefined {
-  const dot = value.indexOf(".");
-  return dot === -1 ? undefined : value.slice(dot + 1);
-}
-
 async function issue(
   ctx: Context,
   grant: Grant,
@@ -67,13 +65,13 @@ async function issue(
 ): Promise<Response> {
   const token = await issueAccessToken(
     ctx,
-    { standard: "poppy", client: grant.clientId, person: grant.person.id },
+    { standard: "poppy", client: grant.clientId, person: grant.person.id, signin: grant.family },
     target.scopes,
     target.audience,
     carried,
   );
   // The new refresh token keeps everything that was granted, not what this one access token asked for.
-  const refreshToken = base64url(randomBytes(32)) + (carried ? `.${carried}` : "");
+  const refreshToken = newSecret(grant.family, carried);
   await ctx.storage.grants.createRefreshToken({
     tokenHash: await sha256Hex(refreshToken),
     issuer: ctx.issuer,
@@ -81,10 +79,24 @@ async function issue(
     person: grant.person,
     scopes: grant.scopes,
     ...(grant.resource ? { resource: grant.resource } : {}),
+    family: grant.family,
+    generation: grant.generation,
     expiresAt: new Date(ctx.now().getTime() + ctx.lifetimes.refreshTokenSeconds * 1000),
   });
   return tokenResponse(token, { refresh_token: refreshToken });
 }
+
+/** What every redemption checks once the row is in hand, whichever kind of secret it was. */
+async function refusalFor(ctx: Context, row: Grant, clientId: string, what: string): Promise<Response | null> {
+  if (row.expiresAt <= ctx.now()) return oauthError("invalid_grant", `The ${what} has expired.`);
+  if (row.clientId !== clientId) return oauthError("invalid_grant", `The ${what} was issued to another client.`);
+  if ((await isEnded(ctx, row.family)) || !(await isCurrent(ctx, row))) {
+    return oauthError("invalid_grant", "This sign-in has ended. The person must approve again.");
+  }
+  return null;
+}
+
+const REUSED = "This was already used, so the sign-in it belongs to has been ended. The person must approve again.";
 
 async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string): Promise<Response> {
   const code = form.get("code");
@@ -99,9 +111,14 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
   }
 
   const row = await ctx.storage.grants.takeCode(hash);
-  if (!row) return oauthError("invalid_grant", "The code is not valid or was already used.");
-  if (row.expiresAt <= ctx.now()) return oauthError("invalid_grant", "The code has expired.");
-  if (row.clientId !== clientId) return oauthError("invalid_grant", "The code was issued to another client.");
+  if (!row) {
+    // A code that comes back was copied. Whatever it bought the first time is taken away.
+    if (await endIfReused(ctx, code, hash)) return oauthError("invalid_grant", REUSED);
+    return oauthError("invalid_grant", "The code is not valid.");
+  }
+  await markUsed(ctx, hash);
+  const refusal = await refusalFor(ctx, row, clientId, "code");
+  if (refusal) return refusal;
   if (row.redirectUri !== form.get("redirect_uri")) return oauthError("invalid_grant", "redirect_uri does not match.");
   if (!(await verifyPkceS256(form.get("code_verifier") ?? "", row.codeChallenge))) {
     return oauthError("invalid_grant", "The PKCE check failed.");
@@ -122,11 +139,16 @@ async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: strin
     if ("refusal" in early) return early.refusal;
   }
 
-  // Each use replaces the token, so a stolen one shows up when the real agent next refreshes.
+  // Each use replaces the token. If an old one is ever shown again, two parties hold the
+  // sign-in and there is no telling which is the agent, so it ends for both.
   const row = await ctx.storage.grants.takeRefreshToken(hash);
-  if (!row) return oauthError("invalid_grant", "The refresh token is not valid or was revoked.");
-  if (row.expiresAt <= ctx.now()) return oauthError("invalid_grant", "The refresh token has expired.");
-  if (row.clientId !== clientId) return oauthError("invalid_grant", "The refresh token was issued to another client.");
+  if (!row) {
+    if (await endIfReused(ctx, refreshToken, hash)) return oauthError("invalid_grant", REUSED);
+    return oauthError("invalid_grant", "The refresh token is not valid or was revoked.");
+  }
+  await markUsed(ctx, hash);
+  const refusal = await refusalFor(ctx, row, clientId, "refresh token");
+  if (refusal) return refusal;
   const target = targetOf(ctx, form, row, true);
   return "refusal" in target ? target.refusal : issue(ctx, row, target, carriedIn(refreshToken));
 }
@@ -157,6 +179,11 @@ export async function revokeEndpoint(ctx: Context, request: Request): Promise<Re
   const hash = await sha256Hex(token);
   const row = await ctx.storage.grants.findRefreshToken(hash);
   // Another client's token is left alone, and looks unknown.
-  if (row?.clientId === client.clientId) await ctx.storage.grants.takeRefreshToken(hash);
+  if (row?.clientId === client.clientId) {
+    await ctx.storage.grants.takeRefreshToken(hash);
+    await markUsed(ctx, hash);
+    // Signing out ends the passes already issued as well, not only the way to get more.
+    await endSignIn(ctx, row.family);
+  }
   return new Response(null, { status: 200, headers: { "cache-control": "no-store" } });
 }

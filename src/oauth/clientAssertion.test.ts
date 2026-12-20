@@ -44,7 +44,7 @@ const verify = async (jwt: string) =>
 
 describe("verifyClientAssertion", () => {
   it.each(["ES256", "PS384"])("accepts a %s assertion addressed to the issuer", async (alg) => {
-    expect(await verify(await assertion({}, alg))).toEqual({ clientId: CLIENT_ID });
+    expect(await verify(await assertion({}, alg))).toMatchObject({ clientId: CLIENT_ID, jti: "a1" });
   });
 
   it.each([
@@ -60,6 +60,20 @@ describe("verifyClientAssertion", () => {
   ])("refuses %s without fetching anything", async (_name, claims) => {
     await expect(verify(await assertion(claims))).rejects.toThrow();
     expect(fetched).toEqual([]);
+  });
+
+  it("accepts an assertion that names no key, by trying the ones the agent publishes", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const unnamed = await new SignJWT({ iss: CLIENT_ID, sub: CLIENT_ID, aud: ISSUER, iat: now, exp: now + 60, jti: "n1" })
+      .setProtectedHeader({ alg: "PS384" })
+      .sign(keys.PS384!.key);
+    expect((await verify(unnamed)).clientId).toBe(CLIENT_ID);
+
+    const stranger = await generateKeyPair("ES256");
+    const forged = await new SignJWT({ iss: CLIENT_ID, sub: CLIENT_ID, aud: ISSUER, iat: now, exp: now + 60, jti: "n2" })
+      .setProtectedHeader({ alg: "ES256" })
+      .sign(stranger.privateKey);
+    await expect(verify(forged)).rejects.toThrow("client assertion did not verify");
   });
 
   it("refuses another assertion type", async () => {

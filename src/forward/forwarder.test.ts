@@ -194,7 +194,7 @@ describe("what a pass allows", () => {
   it("needs a token, and says where to get one", async () => {
     const t = start();
     const header = await refused(await t.call("GET", "/projects"), 401, "unauthorized");
-    expect(header).toBe(`Bearer resource_metadata="${ISSUER}/.well-known/oauth-protected-resource"`);
+    expect(header).toBe(`Bearer scope="api.read", resource_metadata="${ISSUER}/.well-known/oauth-protected-resource"`);
     expect(t.calls).toEqual([]);
   });
 
@@ -233,6 +233,63 @@ describe("what a pass allows", () => {
     const token = await t.workloadToken("api.read");
     expect((await t.call("GET", "/projects", { token })).status).toBe(200);
     await refused(await t.call("DELETE", "/projects/1", { token }), 403, "insufficient_scope");
+  });
+});
+
+describe("scopes that cover part of the API", () => {
+  const scopes = [
+    { name: "orders:read", description: "View your orders", paths: ["/orders"] },
+    { name: "orders:write", description: "Change your orders", write: true, paths: ["/orders"] },
+    { name: "addresses:read", description: "View your addresses", paths: ["/addresses", "/me/address"] },
+    { name: "payments:write", description: "Make payments", write: true, paths: ["/payments"] },
+  ];
+  const partial = () =>
+    start({
+      scopes,
+      platforms: [{ id: "acme", issuer: PLATFORM, keys: { jwks: acme.jwks }, scopes: scopes.map((scope) => scope.name) }],
+    });
+
+  it("hold a token to the paths its scopes name, and to reading or changing as each says", async () => {
+    const t = partial();
+    const token = await t.workloadToken("orders:read orders:write");
+    expect((await t.call("GET", "/orders", { token })).status).toBe(200);
+    expect((await t.call("GET", "/orders/7/items", { token })).status).toBe(200);
+    expect((await t.call("POST", "/orders", { token, body: "{}" })).status).toBe(200);
+
+    // What the person approved was orders. Neither of these was on the consent page.
+    const addresses = await refused(await t.call("GET", "/addresses", { token }), 403, "insufficient_scope");
+    expect(addresses).toContain('scope="addresses:read"');
+    const payments = await refused(await t.call("POST", "/payments", { token, body: "{}" }), 403, "insufficient_scope");
+    expect(payments).toContain('scope="payments:write"');
+    expect(t.calls).toHaveLength(3);
+  });
+
+  it("match whole path segments, exactly as written", async () => {
+    const t = partial();
+    const token = await t.workloadToken("orders:read addresses:read");
+    expect((await t.call("GET", "/me/address", { token })).status).toBe(200);
+    for (const path of ["/orders-archive", "/ordersX/1", "/Orders", "/me", "/x/orders", "/%6frders"]) {
+      await refused(await t.call("GET", path, { token }), 403, "insufficient_scope");
+    }
+  });
+
+  it("refuse a call no scope covers, and name no scope that would allow it", async () => {
+    const t = partial();
+    const token = await t.workloadToken("orders:read orders:write addresses:read payments:write");
+    const header = await refused(await t.call("GET", "/admin/users", { token }), 403, "insufficient_scope");
+    expect(header).not.toContain("scope=");
+    await refused(await t.call("DELETE", "/addresses/1", { token }), 403, "insufficient_scope");
+  });
+
+  it("must not leave two scopes that would allow the same calls", () => {
+    const two = [
+      { name: "api.read", description: "View your projects" },
+      { name: "logs.read", description: "View your logs" },
+    ];
+    expect(() => start({ scopes: two })).toThrow(/would each allow the same calls/);
+    expect(() => start({ scopes: [two[0]!, { ...two[1]!, paths: ["/logs"] }] })).not.toThrow();
+    expect(() => start({ scopes: [{ ...two[0]!, paths: ["logs"] }] })).toThrow(/Paths start with/);
+    expect(() => start({ scopes: [{ ...two[0]!, paths: ["/logs/"] }] })).toThrow(/Paths start with/);
   });
 });
 
@@ -526,6 +583,48 @@ describe("a signed-in Personal Agent", () => {
     expect((await header(good)).status).toBe(200);
   });
 
+  it("loses its passes at once when it signs out", async () => {
+    const t = pasted();
+    const form = new URLSearchParams({
+      response_type: "code",
+      client_id: agent.clientId,
+      redirect_uri: agent.redirectUri,
+      code_challenge: await sha256Base64url(VERIFIER),
+      code_challenge_method: "S256",
+      scope: "api.read",
+      action: "allow",
+      grant_scope: "api.read",
+      api_key: "sk_alice_key",
+    });
+    const decision = await t.valet.handle(
+      new Request(`${ISSUER}/oauth/authorize`, { method: "POST", headers: { origin: ISSUER, "x-test-person": JSON.stringify(ALICE) }, body: form }),
+    );
+    const code = new URL(decision.headers.get("location")!).searchParams.get("code")!;
+    const tokens = await body(
+      await t.token({ grant_type: "authorization_code", code, redirect_uri: agent.redirectUri, code_verifier: VERIFIER, ...(await agent.assertion()) }),
+    );
+    expect((await callAs(t, "GET", "/projects", tokens.access_token)).status).toBe(200);
+
+    const revoked = await t.valet.handle(
+      new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: tokens.refresh_token, ...(await agent.assertion()) }) }),
+    );
+    expect(revoked.status).toBe(200);
+    // The pass had minutes left to run. It stops now, not then.
+    await refused(await callAs(t, "GET", "/projects", tokens.access_token), 401, "invalid_token");
+  });
+
+  it("cannot have one signed request replayed, with a new body or query", async () => {
+    const t = pasted();
+    const { token } = await signIn(t);
+    const session = await agent.sessionJwt({ method: "POST", url: `${ISSUER}/api/projects`, accessToken: token });
+    const send = (path: string, payload: string) =>
+      t.call("POST", path, { token, headers: { "poppy-session": session, "poppy-version": "1.0" }, body: payload });
+    expect((await send("/projects", '{"name":"mine"}')).status).toBe(200);
+    await refused(await send("/projects", '{"name":"theirs"}'), 400, "invalid_session");
+    await refused(await send("/projects?admin=1", '{"name":"mine"}'), 400, "invalid_session");
+    expect(t.calls).toHaveLength(1);
+  });
+
   it("is held to the scopes its person ticked", async () => {
     const t = pasted();
     const { token } = await signIn(t, "sk_alice_key", ["api.read"]);
@@ -639,7 +738,8 @@ describe("discovery", () => {
   it("tells an agent that met a 401 where the issuer is", async () => {
     const t = start();
     expect(await body(await get(t, "/.well-known/oauth-protected-resource"))).toEqual({
-      resource: "https://api.example/",
+      // The document describes this host, so the resource is the issuer whatever the tokens are for.
+      resource: ISSUER,
       resource_name: "Example API",
       authorization_servers: [ISSUER],
       scopes_supported: ["api.read", "api.write"],
@@ -664,9 +764,13 @@ describe("discovery", () => {
   });
 
   it("lists no API it cannot serve, and is not served from a path mount or without sign-in", async () => {
+    // Poppy wants at least one thing listed, and an OpenAPI 3 document for it.
     const bare = start({ identity: testIdentity });
-    expect((await body(await get(bare, "/.well-known/poppy.json"))).apis).toEqual([]);
+    expect((await get(bare, "/.well-known/poppy.json")).status).toBe(404);
     expect((await get(bare, "/openapi.json")).status).toBe(404);
+    const old = start({ identity: testIdentity, openapi: { swagger: "2.0", paths: {} } });
+    expect((await get(old, "/.well-known/poppy.json")).status).toBe(404);
+    expect((await get(old, "/openapi.json")).status).toBe(200);
 
     expect((await get(start({ openapi }), "/.well-known/poppy.json")).status).toBe(404);
     const mounted = start({ identity: testIdentity, issuer: "https://example.com/valet" });

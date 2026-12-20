@@ -101,6 +101,6 @@ export const handler = awsHandler(config, {
 
 ## Limits to know
 
-- A request or an answer larger than 6 MB does not fit through Lambda.
+- A request larger than 6 MB, or an answer larger than about 4 MB, does not fit through Lambda. Valet answers 502 for an answer that is too large.
 - An answer from your API is passed on whole, not streamed.
 - Your API has 25 seconds to start answering.

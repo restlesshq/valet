@@ -98,6 +98,8 @@ describe("verifyPoppySession", () => {
       sessionId: "Yx2b7Qd_Kp8mR3vT1nWc4A",
       userId: "usr_Q7c1vK",
       agentId: undefined,
+      jti: "e1j3V_bKic8",
+      acceptedUntil: NOW + 90,
     });
   });
 
@@ -135,6 +137,35 @@ describe("verifyPoppySession", () => {
     expect(await refusal(input(await sessionJwt({ dlg: expired })))).toBe("invalid_session");
     const tooLong = await delegation({ iat: NOW - 60, exp: NOW + 25 * 3600 });
     expect(await refusal(input(await sessionJwt({ dlg: tooLong })))).toBe("invalid_session");
+  });
+
+  it("refuses a delegation dated in the future, which would outlast the 24-hour cap", async () => {
+    // Its two dates are 24 hours apart, so the cap alone would pass it today and for a week.
+    const week = 7 * 24 * 3600;
+    const postdated = await delegation({ iat: NOW + week, exp: NOW + week + 24 * 3600 });
+    expect(await refusal(input(await sessionJwt({ dlg: postdated })))).toBe("invalid_session");
+    const slightlyAhead = await delegation({ iat: NOW + 20, exp: NOW + 3600 });
+    expect(await refusal(input(await sessionJwt({ dlg: slightlyAhead })))).toBe("accepted");
+  });
+
+  it("accepts a Session JWT for a minute and a half, and one dated ahead only by clock drift", async () => {
+    const at = async (offset: number) => refusal(input(await sessionJwt({ claims: { iat: NOW + offset } })));
+    expect(await at(-90)).toBe("accepted");
+    expect(await at(-91)).toBe("invalid_session");
+    expect(await at(30)).toBe("accepted");
+    // Dated further ahead, it would stay good for longer than the window.
+    expect(await at(31)).toBe("invalid_session");
+  });
+
+  it("accepts a delegation that names no key, and needs a jti on the Session JWT", async () => {
+    const unnamed = await new SignJWT({ cnf: { jwk: delegatedJwk }, jti: "dlg-2" })
+      .setProtectedHeader({ alg: "ES256", typ: "poppy-delegation+jwt" })
+      .setIssuer(CLIENT_ID)
+      .setIssuedAt(NOW - 60)
+      .setExpirationTime(NOW + 3600)
+      .sign(rootKey);
+    expect(await refusal(input(await sessionJwt({ dlg: unnamed })))).toBe("accepted");
+    expect(await refusal(input(await sessionJwt({ claims: { jti: undefined } })))).toBe("invalid_session");
   });
 
   it("refuses a kid that is not the delegated key's thumbprint", async () => {

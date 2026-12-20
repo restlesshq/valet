@@ -1,6 +1,6 @@
 import { decodeJwt, decodeProtectedHeader, importJWK, jwtVerify } from "jose";
 
-import { findAgentKey, loadAgentIdentity, type FetchAgentJson } from "../poppy/agentIdentity.js";
+import { candidateAgentKeys, loadAgentIdentity, verifyWithAny, type FetchAgentJson } from "../poppy/agentIdentity.js";
 import { isAgentClientId } from "./agentClient.js";
 
 export const CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -34,7 +34,9 @@ export interface VerifyClientAssertionInput {
 }
 
 /** Verifies a Personal Agent's `private_key_jwt` client assertion (RFC 7523, Poppy 4.1). */
-export async function verifyClientAssertion(input: VerifyClientAssertionInput): Promise<{ clientId: string }> {
+export async function verifyClientAssertion(
+  input: VerifyClientAssertionInput,
+): Promise<{ clientId: string; jti: string; expiresAt: number }> {
   if (input.assertionType !== CLIENT_ASSERTION_TYPE) throw refuse("unsupported client_assertion_type");
   const now = input.now ?? Math.floor(Date.now() / 1000);
 
@@ -64,17 +66,20 @@ export async function verifyClientAssertion(input: VerifyClientAssertionInput): 
   // One message for every failure past here: which one it was describes what our fetch saw.
   try {
     const agent = await loadAgentIdentity(iss, input.fetchJson);
-    const key = await findAgentKey(agent.jwksUri, header.kid, input.fetchJson);
-    await jwtVerify(input.assertion, await importJWK(key, header.alg), {
-      algorithms: [header.alg],
-      issuer: iss,
-      subject: iss,
-      audience: input.issuer,
-      clockTolerance: SKEW_SECONDS,
-      currentDate: new Date(now * 1000),
-    });
+    const alg = header.alg;
+    const keys = await candidateAgentKeys(agent.jwksUri, header.kid, input.fetchJson);
+    await verifyWithAny(keys, async (key) =>
+      jwtVerify(input.assertion, await importJWK(key, alg), {
+        algorithms: [alg],
+        issuer: iss,
+        subject: iss,
+        audience: input.issuer,
+        clockTolerance: SKEW_SECONDS,
+        currentDate: new Date(now * 1000),
+      }),
+    );
   } catch (error) {
     throw new ClientAssertionError("client assertion did not verify", error instanceof Error ? error.message : "error");
   }
-  return { clientId: iss };
+  return { clientId: iss, jti, expiresAt: exp };
 }

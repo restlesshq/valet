@@ -54,6 +54,13 @@ describe("redirectUriAllowed", () => {
     expect(redirectUriAllowed(client, "https://agent.example/oauth/other")).toBe(false);
   });
 
+  it("does not count the name localhost as loopback for a redirect", async () => {
+    // RFC 8252 section 7.3 means the address. A name can be made to resolve somewhere else.
+    const named = { ...good, redirect_uris: ["http://localhost/callback"] };
+    await expect(resolveAgentClient(CLIENT_ID, serving(named))).rejects.toThrow();
+    expect(redirectUriAllowed({ redirectUris: ["http://[::1]/callback"] }, "http://[::1]:4000/callback")).toBe(true);
+  });
+
   it("ignores only the port of a loopback URI", () => {
     expect(redirectUriAllowed(client, "http://127.0.0.1:53211/callback")).toBe(true);
     expect(redirectUriAllowed(client, "http://127.0.0.1:53211/other")).toBe(false);

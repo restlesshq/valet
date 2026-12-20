@@ -27,6 +27,28 @@ export interface LambdaHandlerOptions {
   origin: string;
 }
 
+// Lambda returns at most 6 MB, and base64 makes an answer a third larger. Anything bigger is
+// refused while it is being read, so a huge answer from the API cannot fill the function's memory.
+const MAX_RESPONSE_BYTES = 4_400_000;
+
+/** The whole body, or null once it passes the limit. */
+async function readCapped(response: Response): Promise<Buffer | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks);
+    size += value.byteLength;
+    if (size > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+}
+
 /** Turns a Valet into a Lambda handler behind an API Gateway HTTP API or a function URL. */
 export function lambdaHandler(valet: Valet, options: LambdaHandlerOptions) {
   const origin = new URL(options.origin).origin;
@@ -53,8 +75,19 @@ export function lambdaHandler(valet: Valet, options: LambdaHandlerOptions) {
       if (name !== "set-cookie") result.headers[name] = value;
     });
     result.cookies = response.headers.getSetCookie();
-    // Always base64, so a binary answer from the API survives. Lambda buffers the whole answer.
-    result.body = Buffer.from(await response.arrayBuffer()).toString("base64");
+    const bytes = await readCapped(response);
+    if (!bytes) {
+      const refusal = JSON.stringify({ error: "response_too_large", error_description: "The answer is too large to pass on." });
+      return {
+        statusCode: 502,
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+        cookies: [],
+        body: Buffer.from(refusal).toString("base64"),
+        isBase64Encoded: true,
+      };
+    }
+    // Always base64, so a binary answer from the API survives.
+    result.body = bytes.toString("base64");
     return result;
   };
 }

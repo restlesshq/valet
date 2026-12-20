@@ -45,3 +45,27 @@ export async function findAgentKey(jwksUri: string, kid: string | undefined, fet
   if (!key) throw new Error("signing key is not in jwks_uri");
   return key;
 }
+
+const MAX_CANDIDATE_KEYS = 8;
+
+/** The keys a signature may have been made with: the one its `kid` names, or with no `kid`, any published. */
+export async function candidateAgentKeys(jwksUri: string, kid: string | undefined, fetchJson: FetchAgentJson): Promise<JWK[]> {
+  if (kid !== undefined) return [await findAgentKey(jwksUri, kid, fetchJson)];
+  const keys = await loadAgentKeys(jwksUri, fetchJson);
+  if (keys.length === 0) throw new Error("key set has no keys");
+  // Bounded, so a key set padded with junk cannot be turned into many signature checks.
+  return keys.slice(0, MAX_CANDIDATE_KEYS);
+}
+
+/** Run `verify` with each candidate until one passes. Throws the last failure when none does. */
+export async function verifyWithAny<T>(keys: JWK[], verify: (key: JWK) => Promise<T>): Promise<T> {
+  let failure: unknown = new Error("no key to verify with");
+  for (const key of keys) {
+    try {
+      return await verify(key);
+    } catch (error) {
+      failure = error;
+    }
+  }
+  throw failure;
+}
