@@ -1,3 +1,4 @@
+import { decodeJwt } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { sha256Base64url } from "./encoding.js";
@@ -58,7 +59,7 @@ async function decide(t: Started, fields: Record<string, string>, cookie?: strin
 /** The `name=value` part of a Set-Cookie header: what a browser would send back. */
 const cookiePair = (response: Response) => response.headers.get("set-cookie")!.split(";")[0]!;
 
-async function tokenFrom(t: Started, decision: Response) {
+async function tokensFrom(t: Started, decision: Response) {
   const code = new URL(decision.headers.get("location")!).searchParams.get("code")!;
   const exchanged = await t.token({
     grant_type: "authorization_code",
@@ -67,8 +68,10 @@ async function tokenFrom(t: Started, decision: Response) {
     code_verifier: VERIFIER,
     ...(await agent.assertion()),
   });
-  return (await body(exchanged)).access_token as string;
+  return (await body(exchanged)) as { access_token: string; refresh_token: string };
 }
+
+const tokenFrom = async (t: Started, decision: Response) => (await tokensFrom(t, decision)).access_token;
 
 async function callApi(t: Started, token: string) {
   const session = await agent.sessionJwt({ method: "GET", url: `${ISSUER}/api/projects`, accessToken: token });
@@ -113,6 +116,56 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     expect((await callApi(t, token)).status).toBe(200);
     expect(t.seen).toEqual(["Bearer sk_first_key"]);
     expect((await t.valet.verifyAccessToken(token))?.sub).toMatch(/^person:key_/);
+  });
+
+  it("stores the key nowhere: the agent carries it, locked, and cannot read it", async () => {
+    const t = start();
+    const decision = await decide(t, { api_key: "sk_first_key" });
+    const tokens = await tokensFrom(t, decision);
+    const claims = decodeJwt(tokens.access_token);
+    const person = (claims.valet as { person: string }).person;
+
+    expect(await t.storage.credentials.find(person)).toBeNull();
+    expect(claims.valet_key).toEqual(expect.any(String));
+    // Everything the agent or the browser holds, and none of it shows the key.
+    const held = [decision.headers.get("location"), decision.headers.get("set-cookie"), tokens.refresh_token, JSON.stringify(claims)];
+    expect(held.join(" ")).not.toContain("sk_first");
+    expect((await callApi(t, tokens.access_token)).status).toBe(200);
+    expect(t.seen).toEqual(["Bearer sk_first_key"]);
+  });
+
+  it("keeps the key with the agent through each refresh", async () => {
+    const t = start();
+    const first = await tokensFrom(t, await decide(t, { api_key: "sk_first_key" }));
+    const refreshed = await body(
+      await t.token({ grant_type: "refresh_token", refresh_token: first.refresh_token, ...(await agent.assertion()) }),
+    );
+    const again = await body(
+      await t.token({ grant_type: "refresh_token", refresh_token: refreshed.refresh_token, ...(await agent.assertion()) }),
+    );
+    expect((await callApi(t, again.access_token)).status).toBe(200);
+    expect(t.seen).toEqual(["Bearer sk_first_key"]);
+  });
+
+  it("refuses a refresh token whose carried key was swapped for another", async () => {
+    const t = start();
+    const mine = await tokensFrom(t, await decide(t, { api_key: "sk_first_key" }));
+    const theirs = await tokensFrom(t, await decide(t, { api_key: "sk_second_key" }));
+    const swapped = `${mine.refresh_token.split(".")[0]}.${theirs.refresh_token.slice(theirs.refresh_token.indexOf(".") + 1)}`;
+    const response = await t.token({ grant_type: "refresh_token", refresh_token: swapped, ...(await agent.assertion()) });
+    expect((await body(response)).error).toBe("invalid_grant");
+  });
+
+  it("lets a returning browser replace its key, which later sign-ins then use", async () => {
+    const t = start();
+    const first = await decide(t, { api_key: "sk_first_key" });
+    const replaced = await decide(t, { api_key: "sk_newer_key" }, cookiePair(first));
+    expect(await (await consent(t, cookiePair(replaced))).text()).toContain("A key ending in <strong>_key</strong> is connected");
+
+    await callApi(t, await tokenFrom(t, await decide(t, {}, cookiePair(replaced))));
+    // An agent that signed in earlier keeps the key it was given.
+    await callApi(t, await tokenFrom(t, first));
+    expect(t.seen).toEqual(["Bearer sk_newer_key", "Bearer sk_first_key"]);
   });
 
   it("shows a returning browser its key as connected, and keeps it when the field is blank", async () => {

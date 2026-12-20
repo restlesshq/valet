@@ -22,6 +22,8 @@ export interface AccessTokenClaims {
   scope: string;
   client_id: string;
   valet: Principal;
+  /** The person's API key, locked so only Valet can open it. Set when nothing is stored. */
+  valet_key?: string;
 }
 
 /** A platform ID has no ":", so an agent's subject never reads as another platform's. */
@@ -48,6 +50,7 @@ export async function issueAccessToken(
   principal: Principal,
   scopes: string[],
   audience = ctx.resource,
+  carriedKey?: string,
 ): Promise<TokenResponse> {
   const now = ctx.nowSeconds();
   const subject = subjectOf(principal);
@@ -62,6 +65,7 @@ export async function issueAccessToken(
     // For a Personal Agent this is the agent, which its Session header must then name.
     client_id: principal.standard === "poppy" ? principal.client : subject,
     valet: principal,
+    ...(carriedKey ? { valet_key: carriedKey } : {}),
   };
   const token = await ctx.keys.signJwt({ ...claims }, { typ: "at+jwt" });
   ctx.emit({ type: "token.issued", standard: principal.standard, subject, scopes });

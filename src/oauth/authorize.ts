@@ -6,7 +6,17 @@ import { keyApprover, keySessionCookie, type KeyApprover } from "../keySession.j
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
 import { resources } from "../token/accessToken.js";
-import { KEY_INVALID, KEY_MISSING, KEY_NOT_STORED, connectKey, keyHint, usesPastedKeys } from "../vault.js";
+import {
+  KEY_INVALID,
+  KEY_MISSING,
+  KEY_NOT_STORED,
+  carryKey,
+  connectKey,
+  isSendable,
+  keyHint,
+  usesPastedKeys,
+  type CarriedKey,
+} from "../vault.js";
 import { isAgentClientId, redirectUriAllowed, resolveAgentClient, type AgentClient } from "./agentClient.js";
 import { isValidChallenge } from "./pkce.js";
 
@@ -93,10 +103,13 @@ async function consentPage(
   params: AuthParams,
   agent: AgentClient,
   scopes: string[],
-  person: Person,
+  who: KeyApprover,
   error?: string,
 ): Promise<Response> {
-  const key = usesPastedKeys(ctx) ? keyField(ctx.name, await keyHint(ctx, person.id)) : "";
+  const { person } = who;
+  // Under key sign-in the browser's cookie remembers the key. Otherwise it is looked up in storage.
+  const hint = ctx.keySignIn ? (who.key?.hint ?? null) : await keyHint(ctx, person.id);
+  const key = usesPastedKeys(ctx) ? keyField(ctx.name, hint) : "";
   const domain = new URL(agent.clientId).hostname;
   const name = agent.clientName || domain;
   const hidden = Object.entries(params)
@@ -156,7 +169,7 @@ export async function authorizePage(ctx: Context, request: Request): Promise<Res
   const who = await approver(ctx, request);
   if (!who) return redirect(ctx.identity!.signInUrl(`${ctx.issuer}/oauth/authorize?${queryOf(params)}`));
   // Shown on every request. Remembering consent would let a forwarded link sign an agent in.
-  return consentPage(ctx, params, checked.agent, checked.scopes, who.person);
+  return consentPage(ctx, params, checked.agent, checked.scopes, who);
 }
 
 /** POST /oauth/authorize: the person chose. Only this mints a code, so a silent grant is impossible. */
@@ -189,15 +202,24 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
     return redirectBack(ctx, params.redirect_uri, params.state, { error: "access_denied" });
   }
 
-  // The key is stored before the code exists, so no grant ever implies a key we failed to keep.
-  const connected = await connectKey(ctx, person.id, form.get("api_key"));
-  if (connected === "missing" || connected === "invalid") {
-    const why = connected === "missing" ? KEY_MISSING : KEY_INVALID;
-    return consentPage(ctx, params, checked.agent, checked.scopes, person, why);
+  const again = (why: string) => consentPage(ctx, params, checked.agent, checked.scopes, who, why);
+  const pasted = (form.get("api_key") ?? "").trim();
+  let carried: CarriedKey | undefined;
+  if (ctx.keySignIn) {
+    // Nothing is stored: the key is locked and handed to the agent to carry.
+    if (pasted && !isSendable(pasted)) return again(KEY_INVALID);
+    carried = pasted ? await carryKey(ctx, person.id, pasted) : who.key;
+    if (!carried) return again(KEY_MISSING);
+  } else {
+    // The key is stored before the code exists, so no grant ever implies a key we failed to keep.
+    const connected = await connectKey(ctx, person.id, pasted);
+    if (connected === "missing") return again(KEY_MISSING);
+    if (connected === "invalid") return again(KEY_INVALID);
+    if (connected === "failed") return notice(500, "Nothing was approved", KEY_NOT_STORED);
   }
-  if (connected === "failed") return notice(500, "Nothing was approved", KEY_NOT_STORED);
 
-  const code = base64url(randomBytes(32));
+  // A carried key rides on the code itself. Only the hash of the whole value is kept.
+  const code = base64url(randomBytes(32)) + (carried ? `.${carried.sealed}` : "");
   await ctx.storage.grants.createCode({
     codeHash: await sha256Hex(code),
     clientId: checked.agent.clientId,
@@ -210,8 +232,8 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
   });
   ctx.emit({ type: "signin.approved", clientId: checked.agent.clientId, personId: person.id, scopes });
   const back = redirectBack(ctx, params.redirect_uri, params.state, { code });
-  // A browser seen for the first time is remembered, so its key shows as connected next time.
-  if (ctx.keySignIn && who.isNew) back.headers.append("set-cookie", await keySessionCookie(ctx, person.id));
+  // The browser is remembered, with its locked key, so the key shows as connected next time.
+  if (carried && (who.isNew || pasted)) back.headers.append("set-cookie", await keySessionCookie(ctx, person.id, carried));
   return back;
 }
 

@@ -10,6 +10,28 @@ export function isSendable(key: string): boolean {
   return key.length <= 4096 && /^[\x20-\x7E]+$/.test(key);
 }
 
+/** A key that travels with the agent's own tokens, locked so that only Valet can open it. */
+export interface CarriedKey {
+  sealed: string;
+  /** The last few characters, so the person can tell which key a browser remembers. */
+  hint: string;
+}
+
+/** Lock a pasted key for the agent to carry. Nothing is kept on this side. */
+export async function carryKey(ctx: Context, owner: string, key: string): Promise<CarriedKey> {
+  const value = clean(key);
+  return { sealed: await ctx.keys.seal(value, owner), hint: value.slice(-4) };
+}
+
+/** Open a key an agent carried in. Null when it does not open for this person. */
+export async function openCarriedKey(ctx: Context, owner: string, sealed: string): Promise<string | null> {
+  try {
+    return await ctx.keys.open(sealed, owner);
+  } catch {
+    return null;
+  }
+}
+
 /** True when each person supplies their own key, which is the case unless the owner supplies one. */
 export function usesPastedKeys(ctx: Pick<Context, "upstream" | "credential">): boolean {
   return ctx.upstream !== null && ctx.credential === null;

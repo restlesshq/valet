@@ -53,15 +53,27 @@ function targetOf(ctx: Context, form: URLSearchParams, grant: Grant, narrowing: 
   return { audience, scopes: asked.length > 0 ? asked : grant.scopes };
 }
 
-async function issue(ctx: Context, grant: Grant, target: { audience: string; scopes: string[] }): Promise<Response> {
+/** The locked key an agent carries after the first "." of its code or refresh token, if any. */
+function carriedIn(value: string): string | undefined {
+  const dot = value.indexOf(".");
+  return dot === -1 ? undefined : value.slice(dot + 1);
+}
+
+async function issue(
+  ctx: Context,
+  grant: Grant,
+  target: { audience: string; scopes: string[] },
+  carried: string | undefined,
+): Promise<Response> {
   const token = await issueAccessToken(
     ctx,
     { standard: "poppy", client: grant.clientId, person: grant.person.id },
     target.scopes,
     target.audience,
+    carried,
   );
   // The new refresh token keeps everything that was granted, not what this one access token asked for.
-  const refreshToken = base64url(randomBytes(32));
+  const refreshToken = base64url(randomBytes(32)) + (carried ? `.${carried}` : "");
   await ctx.storage.grants.createRefreshToken({
     tokenHash: await sha256Hex(refreshToken),
     clientId: grant.clientId,
@@ -94,7 +106,7 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
     return oauthError("invalid_grant", "The PKCE check failed.");
   }
   const target = targetOf(ctx, form, row, false);
-  return "refusal" in target ? target.refusal : issue(ctx, row, target);
+  return "refusal" in target ? target.refusal : issue(ctx, row, target, carriedIn(code));
 }
 
 async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: string): Promise<Response> {
@@ -115,7 +127,7 @@ async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: strin
   if (row.expiresAt <= ctx.now()) return oauthError("invalid_grant", "The refresh token has expired.");
   if (row.clientId !== clientId) return oauthError("invalid_grant", "The refresh token was issued to another client.");
   const target = targetOf(ctx, form, row, true);
-  return "refusal" in target ? target.refusal : issue(ctx, row, target);
+  return "refusal" in target ? target.refusal : issue(ctx, row, target, carriedIn(refreshToken));
 }
 
 /** The two grants a signed-in Personal Agent uses: its code, then its refresh token. */

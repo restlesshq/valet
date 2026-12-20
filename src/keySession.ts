@@ -4,6 +4,7 @@ import type { Context } from "./config.js";
 import { randomToken } from "./encoding.js";
 import type { Person } from "./identity.js";
 import { ALGORITHMS } from "./jwt/assertion.js";
+import type { CarriedKey } from "./vault.js";
 
 const SESSION_TYPE = "valet-session+jwt";
 
@@ -17,6 +18,8 @@ function cookieName(ctx: Pick<Context, "local">): string {
 export interface KeyApprover {
   person: Person;
   isNew: boolean;
+  /** The locked key this browser remembers. Only the cookie holds it: nothing is stored here. */
+  key?: CarriedKey;
 }
 
 /** The cookie's value. Two cookies of the same name mean one was planted, so neither is used. */
@@ -42,7 +45,11 @@ export async function keyApprover(ctx: Context, request: Request): Promise<KeyAp
         requiredClaims: ["sub", "exp"],
         currentDate: ctx.now(),
       });
-      if (payload.sub) return { person: { id: payload.sub }, isNew: false };
+      if (payload.sub) {
+        const { key, hint } = payload;
+        const carried = typeof key === "string" && typeof hint === "string" ? { key: { sealed: key, hint } } : {};
+        return { person: { id: payload.sub }, isNew: false, ...carried };
+      }
     } catch {
       // Falls through: an expired or forged cookie is the same as none.
     }
@@ -51,11 +58,11 @@ export async function keyApprover(ctx: Context, request: Request): Promise<KeyAp
 }
 
 /** The `Set-Cookie` value that remembers this person in their browser. */
-export async function keySessionCookie(ctx: Context, personId: string): Promise<string> {
+export async function keySessionCookie(ctx: Context, personId: string, key: CarriedKey): Promise<string> {
   const now = ctx.nowSeconds();
   const seconds = ctx.lifetimes.keySessionSeconds;
   const jwt = await ctx.keys.signJwt(
-    { iss: ctx.issuer, aud: ctx.issuer, sub: personId, iat: now, exp: now + seconds },
+    { iss: ctx.issuer, aud: ctx.issuer, sub: personId, iat: now, exp: now + seconds, key: key.sealed, hint: key.hint },
     { typ: SESSION_TYPE },
   );
   // `__Host-` requires the whole host as the path, and no Domain.

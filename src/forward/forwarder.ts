@@ -6,7 +6,7 @@ import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { poppyAudiences } from "../poppy/document.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
 import { verifyAccessToken, type AccessTokenClaims } from "../token/accessToken.js";
-import { loadKey } from "../vault.js";
+import { loadKey, openCarriedKey } from "../vault.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const DEFAULT_TIMEOUT_SECONDS = 25;
@@ -54,6 +54,14 @@ async function callerOf(ctx: Context, claims: AccessTokenClaims): Promise<Creden
   // A claim raises the epoch, which is what ends the tokens issued before it.
   if (!registration || isExpired(ctx, registration) || registration.epoch !== principal.epoch) return null;
   return { principal, scopes, ...(registration.claimedBy ? { person: registration.claimedBy } : {}) };
+}
+
+/** The API's own credential for this caller: from the owner, from the token itself, or from storage. */
+async function credentialFor(ctx: Context, caller: CredentialRequest, claims: AccessTokenClaims): Promise<string | null> {
+  if (ctx.credential) return ctx.credential(caller);
+  if (!caller.person) return null;
+  if (!ctx.keySignIn) return loadKey(ctx, caller.person.id);
+  return claims.valet_key ? openCarriedKey(ctx, caller.person.id, claims.valet_key) : null;
 }
 
 /** The scopes that would allow this method. Reading needs a viewing scope, anything else a write scope. */
@@ -122,11 +130,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     return challenge(ctx, 403, "insufficient_scope", `This token may not ${what}.`, needed.join(" "));
   }
 
-  const credential = ctx.credential
-    ? await ctx.credential(caller)
-    : caller.person
-      ? await loadKey(ctx, caller.person.id)
-      : null;
+  const credential = await credentialFor(ctx, caller, claims);
   if (!credential) {
     return json(403, {
       error: "credential_required",
