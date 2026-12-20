@@ -91,12 +91,13 @@ export function signedOut(signInUrl: string): Response {
 }
 
 /** The field a person pastes their API key into. `hint` is the tail of a key already connected. */
-export function keyField(apiName: string, hint: string | null): string {
+export function keyField(apiName: string, hint: string | null, stored: boolean): string {
+  const kept = stored ? "It is stored encrypted" : "It is locked before the agent carries it, not stored,";
   const connected = hint
     ? `<p class="muted">A key ending in <strong>${escapeHtml(hint)}</strong> is connected. Leave this blank to keep using it.</p>`
     : "";
   return `<h2><label for="api_key">Your ${escapeHtml(apiName)} API key</label></h2>
 ${connected}
 <input type="password" id="api_key" name="api_key" autocomplete="off"${hint ? "" : " required"}>
-<p class="muted">Calls are made with this key. It is stored encrypted and never shown to the agent.</p>`;
+<p class="muted">Calls are made with this key. ${kept} and never shown to the agent.</p>`;
 }

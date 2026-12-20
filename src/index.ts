@@ -35,6 +35,7 @@ export type {
   StoredCredential,
 } from "./storage.js";
 
+export { StaleWrite } from "./storage.js";
 export { memoryStorage, type MemoryStorageOptions } from "./adapters/memoryStorage.js";
 export { generateSigningKey, localKeys, type LocalKeysOptions } from "./adapters/localKeys.js";
 

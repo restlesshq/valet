@@ -109,7 +109,7 @@ async function consentPage(
   const { person } = who;
   // Under key sign-in the browser's cookie remembers the key. Otherwise it is looked up in storage.
   const hint = ctx.keySignIn ? (who.key?.hint ?? null) : await keyHint(ctx, person.id);
-  const key = usesPastedKeys(ctx) ? keyField(ctx.name, hint) : "";
+  const key = usesPastedKeys(ctx) ? keyField(ctx.name, hint, !ctx.keySignIn) : "";
   const domain = new URL(agent.clientId).hostname;
   const name = agent.clientName || domain;
   const hidden = Object.entries(params)
@@ -208,7 +208,13 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
   if (ctx.keySignIn) {
     // Nothing is stored: the key is locked and handed to the agent to carry.
     if (pasted && !isSendable(pasted)) return again(KEY_INVALID);
-    carried = pasted ? await carryKey(ctx, person.id, pasted) : who.key;
+    try {
+      carried = pasted ? await carryKey(ctx, person.id, pasted) : who.key;
+    } catch (error) {
+      // No encryption key, or it cannot be reached. The person gets a page and the owner the reason.
+      ctx.onError(error);
+      return notice(500, "Nothing was approved", KEY_NOT_STORED);
+    }
     if (!carried) return again(KEY_MISSING);
   } else {
     // The key is stored before the code exists, so no grant ever implies a key we failed to keep.

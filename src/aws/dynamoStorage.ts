@@ -1,4 +1,4 @@
-import type { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { ConditionalCheckFailedException, type DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DeleteCommand,
   DynamoDBDocumentClient,
@@ -9,7 +9,7 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 
 import { sha256Hex } from "../encoding.js";
-import type { Agent, Platform, Provider, Registration, Storage } from "../storage.js";
+import { StaleWrite, type Agent, type Platform, type Provider, type Registration, type Storage } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
 
 export interface DynamoStorageOptions {
@@ -60,14 +60,8 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
     return Item?.data ? decode<T>(Item.data as string) : null;
   }
 
-  async function put(pk: string, record: unknown, expires?: Date, condition?: string): Promise<void> {
-    await db.send(
-      new PutCommand({
-        TableName,
-        Item: { pk, sk: SK, data: encode(record), ...expiry(expires) },
-        ...(condition ? { ConditionExpression: condition } : {}),
-      }),
-    );
+  async function put(pk: string, record: unknown, expires?: Date): Promise<void> {
+    await db.send(new PutCommand({ TableName, Item: { pk, sk: SK, data: encode(record), ...expiry(expires) } }));
   }
 
   /** Read and delete in one request, which is what makes a code or token single use. */
@@ -87,10 +81,27 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
   const providerKey = async (issuer: string, subject: string) =>
     `provider#${await sha256Hex(JSON.stringify([issuer, subject]))}`;
 
-  async function writeRegistration(registration: Registration, condition: string): Promise<void> {
+  /** `expected` is the version the stored record must still have, or null for a record that must not exist. */
+  async function writeRegistration(registration: Registration, expected: number | null): Promise<void> {
     // An unclaimed registration is dropped after its window. A claimed one is kept.
     const expires = registration.claimedBy ? undefined : registration.expiresAt;
-    await put(`reg#${registration.id}`, registration, expires, condition);
+    const item = { pk: `reg#${registration.id}`, sk: SK, data: encode(registration), ...expiry(expires) };
+    try {
+      await db.send(
+        new PutCommand({
+          TableName,
+          Item: { ...item, version: registration.version },
+          // The version sits beside the record, so the check and the write are one request.
+          ConditionExpression: expected === null ? "attribute_not_exists(pk)" : "#version = :expected",
+          ...(expected === null
+            ? {}
+            : { ExpressionAttributeNames: { "#version": "version" }, ExpressionAttributeValues: { ":expected": expected } }),
+        }),
+      );
+    } catch (error) {
+      if (expected !== null && error instanceof ConditionalCheckFailedException) throw new StaleWrite();
+      throw error;
+    }
     const pointerExpires = expires ?? registration.claimTokenExpiresAt;
     for (const pk of await pointers(registration)) {
       await put(pk, { id: registration.id }, pk.startsWith("provider#") ? expires : pointerExpires);
@@ -146,7 +157,7 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
     },
     registrations: {
       async create(registration) {
-        await writeRegistration(registration, "attribute_not_exists(pk)");
+        await writeRegistration(registration, null);
       },
       async find(id) {
         return get<Registration>(`reg#${id}`);
@@ -164,7 +175,14 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         );
       },
       async save(registration) {
-        await writeRegistration(registration, "attribute_exists(pk)");
+        const expected = registration.version;
+        registration.version += 1;
+        try {
+          await writeRegistration(registration, expected);
+        } catch (error) {
+          registration.version = expected;
+          throw error;
+        }
       },
     },
     grants: {
@@ -200,18 +218,46 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
     },
     counters: {
       async increment(key, expiresAt) {
-        // ADD is atomic on the server, so two requests can never both read the same total.
-        const { Attributes } = await db.send(
-          new UpdateCommand({
-            TableName,
-            Key: { pk: `counter#${key}`, sk: SK },
-            UpdateExpression: "ADD #total :one SET #expires = if_not_exists(#expires, :expires)",
-            ExpressionAttributeNames: { "#total": "total", "#expires": "expires" },
-            ExpressionAttributeValues: { ":one": 1, ":expires": Math.floor(expiresAt.getTime() / 1000) },
-            ReturnValues: "UPDATED_NEW",
-          }),
-        );
-        return Number(Attributes?.total ?? 1);
+        const Key = { pk: `counter#${key}`, sk: SK };
+        const names = { "#total": "total", "#expires": "expires" };
+        const expires = Math.floor(expiresAt.getTime() / 1000);
+        const current = Math.floor(now().getTime() / 1000);
+        // DynamoDB removes an expired counter late, so one found expired is started again here.
+        // Each step is a single conditional request, and a lost race simply goes round again.
+        for (let attempt = 0; attempt < 5; attempt++) {
+          try {
+            const { Attributes } = await db.send(
+              new UpdateCommand({
+                TableName,
+                Key,
+                UpdateExpression: "ADD #total :one SET #expires = if_not_exists(#expires, :expires)",
+                ConditionExpression: "attribute_not_exists(#expires) OR #expires > :now",
+                ExpressionAttributeNames: names,
+                ExpressionAttributeValues: { ":one": 1, ":expires": expires, ":now": current },
+                ReturnValues: "UPDATED_NEW",
+              }),
+            );
+            return Number(Attributes?.total ?? 1);
+          } catch (error) {
+            if (!(error instanceof ConditionalCheckFailedException)) throw error;
+          }
+          try {
+            await db.send(
+              new UpdateCommand({
+                TableName,
+                Key,
+                UpdateExpression: "SET #total = :one, #expires = :expires",
+                ConditionExpression: "#expires <= :now",
+                ExpressionAttributeNames: names,
+                ExpressionAttributeValues: { ":one": 1, ":expires": expires, ":now": current },
+              }),
+            );
+            return 1;
+          } catch (error) {
+            if (!(error instanceof ConditionalCheckFailedException)) throw error;
+          }
+        }
+        throw new Error("dynamoStorage: a counter could not be updated.");
       },
       async read(key) {
         const { Item } = await db.send(

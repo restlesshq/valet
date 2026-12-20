@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { Registration, Storage } from "../storage.js";
+import { StaleWrite, type Registration, type Storage } from "../storage.js";
 
 /** What every storage adapter must do. Run it against each one. */
 export function storageContract(name: string, make: () => Promise<{ storage: Storage; advance(seconds: number): void }>) {
@@ -9,6 +9,7 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
 
   const registration = (over: Partial<Registration> = {}): Registration => ({
     id: `reg_${unique()}`,
+    version: 0,
     kind: "service_auth",
     createdAt: later(0),
     epoch: 0,
@@ -101,10 +102,42 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       expect(await storage.registrations.findByClaimToken(oldClaim)).toBeNull();
       expect((await storage.registrations.findByAttemptToken(second.tokenHash))?.attempt?.id).toBe("cla_2");
 
-      const { attempt: _gone, ...claimed } = { ...stored, claimedBy: { id: "p1", email: "alice@example.com" }, epoch: 1 };
+      const current = (await storage.registrations.find(stored.id))!;
+      const { attempt: _gone, ...claimed } = { ...current, claimedBy: { id: "p1", email: "alice@example.com" }, epoch: 1 };
       await storage.registrations.save(claimed);
       expect(await storage.registrations.findByAttemptToken(second.tokenHash)).toBeNull();
       expect((await storage.registrations.find(stored.id))?.claimedBy).toEqual({ id: "p1", email: "alice@example.com" });
+    });
+
+    it("refuses to save over a newer copy, so one writer cannot undo another", async () => {
+      const { storage } = await make();
+      const stored = registration();
+      await storage.registrations.create(stored);
+
+      // Two requests read the same record. One approves a claim, the other starts a new attempt.
+      const approving = (await storage.registrations.find(stored.id))!;
+      const restarting = (await storage.registrations.find(stored.id))!;
+      await storage.registrations.save({ ...approving, claimedBy: { id: "p1", email: "alice@example.com" }, epoch: 1 });
+      await expect(storage.registrations.save({ ...restarting, claimEmail: "other@example.com" })).rejects.toThrow(StaleWrite);
+
+      const kept = (await storage.registrations.find(stored.id))!;
+      expect(kept.claimedBy).toEqual({ id: "p1", email: "alice@example.com" });
+      expect(kept.version).toBe(1);
+      // A copy read after the change saves fine, and the version on it moves with each save.
+      await storage.registrations.save(kept);
+      await storage.registrations.save(kept);
+      expect((await storage.registrations.find(stored.id))!.version).toBe(3);
+    });
+
+    it("starts a counter again once it has expired", async () => {
+      const { storage, advance } = await make();
+      const key = unique();
+      await storage.counters.increment(key, later(60));
+      expect(await storage.counters.increment(key, later(60))).toBe(2);
+      advance(61);
+      expect(await storage.counters.increment(key, later(180))).toBe(1);
+      expect(await storage.counters.increment(key, later(180))).toBe(2);
+      expect(await storage.counters.read(key)).toBe(2);
     });
 
     it("will not create a registration twice, or save one that does not exist", async () => {

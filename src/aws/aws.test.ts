@@ -104,6 +104,8 @@ describe("a Valet on DynamoDB and KMS", () => {
         client: dynamo.client,
         table: dynamo.table,
         platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }],
+        // Storage and Valet must agree on the time, or a counter looks expired the moment it is made.
+        now: () => clock.now(),
       }),
       keys: kmsKeys({ client: kms.client, signingKeyId: kms.signingKeyId, encryptionKeyId: kms.encryptionKeyId }),
       upstream: { url: "https://api.internal.example" },

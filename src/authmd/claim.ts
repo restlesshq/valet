@@ -2,7 +2,7 @@ import type { Context } from "../config.js";
 import { safeEqual, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, readJson } from "../http.js";
 import type { Person } from "../identity.js";
-import type { ClaimAttempt, Registration } from "../storage.js";
+import { StaleWrite, type ClaimAttempt, type Registration } from "../storage.js";
 import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
 import { KEY_INVALID, KEY_MISSING, KEY_NOT_STORED, connectKey, isSendable, keyHint, usesPastedKeys } from "../vault.js";
 import { profileError } from "./register.js";
@@ -89,7 +89,7 @@ async function claimForm(ctx: Context, open: Open, person: Person, token: string
     ? await ctx.storage.providers.findByIssuer(open.registration.provider.issuer)
     : null;
   const api = escapeHtml(ctx.name);
-  const key = usesPastedKeys(ctx) ? keyField(ctx.name, await keyHint(ctx, person.id)) : "";
+  const key = usesPastedKeys(ctx) ? keyField(ctx.name, await keyHint(ctx, person.id), true) : "";
   const reads = ctx.scopes.filter((scope) => !scope.write);
   const writes = ctx.scopes.filter((scope) => scope.write);
 
@@ -191,7 +191,13 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   registration.epoch += 1;
   delete registration.attempt;
   delete registration.expiresAt;
-  await ctx.storage.registrations.save(registration);
+  try {
+    await ctx.storage.registrations.save(registration);
+  } catch (error) {
+    if (!(error instanceof StaleWrite)) throw error;
+    // The agent asked for a new code, or registered again, while the person was approving.
+    return notice(409, "That did not go through", "Something changed while you were approving. Ask your agent for a new link and code.");
+  }
   ctx.emit({ type: "claim.confirmed", registrationId: registration.id, personId: person.id });
 
   return notice(200, "Agent connected", "You can close this page and go back to your agent.");

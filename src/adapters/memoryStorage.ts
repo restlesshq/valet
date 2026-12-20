@@ -1,12 +1,13 @@
-import type {
-  Agent,
-  AuthCode,
-  Platform,
-  Provider,
-  RefreshToken,
-  Registration,
-  Storage,
-  StoredCredential,
+import {
+  StaleWrite,
+  type Agent,
+  type AuthCode,
+  type Platform,
+  type Provider,
+  type RefreshToken,
+  type Registration,
+  type Storage,
+  type StoredCredential,
 } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
 
@@ -94,7 +95,10 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
         );
       },
       async save(registration) {
-        if (!registrations.has(registration.id)) throw new Error("Registration does not exist.");
+        const stored = registrations.get(registration.id);
+        if (!stored) throw new Error("Registration does not exist.");
+        if (stored.version !== registration.version) throw new StaleWrite();
+        registration.version += 1;
         registrations.set(registration.id, structuredClone(registration));
       },
     },

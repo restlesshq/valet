@@ -50,9 +50,18 @@ export interface ClaimAttempt {
   expiresAt: Date;
 }
 
+/** Thrown by `save` when the stored record changed after this copy of it was read. */
+export class StaleWrite extends Error {
+  constructor() {
+    super("The record changed since it was read.");
+  }
+}
+
 /** An auth.md registration: one agent, and the person it acts for once claimed. */
 export interface Registration {
   id: string;
+  /** Raised by storage on every save. A save of a copy with an older number is refused. */
+  version: number;
   kind: RegistrationKind;
   createdAt: Date;
   /** Raised when a claim completes, so older assertions and tokens stop working. */
@@ -146,7 +155,7 @@ export interface RegistrationStore {
   findByClaimToken(hash: string): Promise<Registration | null>;
   findByAttemptToken(hash: string): Promise<Registration | null>;
   findByProvider(issuer: string, subject: string): Promise<Registration | null>;
-  /** Replace the stored record that has this ID. */
+  /** Replace the record, raising `version` on it. Throws `StaleWrite` if it changed since it was read. */
   save(registration: Registration): Promise<void>;
 }
 

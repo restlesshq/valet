@@ -17,6 +17,8 @@ const DROPPED_REQUEST_HEADERS = new Set([
   "authorization", "cookie", "host", "content-length", "accept-encoding", "expect",
   "poppy-session", "poppy-version", "forwarded", "proxy-authorization", "x-valet-client-ip",
   "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
+  // The scope check goes by the real method. These would let a GET ask the API for a DELETE.
+  "x-http-method-override", "x-http-method", "x-method-override",
 ]);
 
 // `set-cookie` is session material for the API's own site, and the body arrives already decoded.

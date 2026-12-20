@@ -39,6 +39,7 @@ export function newRegistration(ctx: Context, kind: RegistrationKind, scopes: st
   const now = ctx.now();
   return {
     id: randomToken("reg", 16),
+    version: 0,
     kind,
     createdAt: now,
     epoch: 0,

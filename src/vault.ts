@@ -90,4 +90,4 @@ export async function connectKey(
 
 export const KEY_MISSING = "Paste your API key to continue.";
 export const KEY_INVALID = "That does not look like an API key. Copy it again, with nothing before or after it.";
-export const KEY_NOT_STORED = "Your API key could not be stored securely, so nothing was approved. Try again.";
+export const KEY_NOT_STORED = "Your API key could not be protected, so nothing was approved. Try again.";

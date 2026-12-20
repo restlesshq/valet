@@ -90,6 +90,9 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     const html = await response.text();
     expect(html).toContain('name="api_key" autocomplete="off" required');
     expect(html).not.toContain("You are signed in as");
+    // Nothing is stored in this mode, and the page must not say otherwise.
+    expect(html).toContain("It is locked before the agent carries it, not stored,");
+    expect(html).not.toContain("stored encrypted");
   });
 
   it("approves nothing without a key", async () => {
@@ -145,6 +148,25 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     );
     expect((await callApi(t, again.access_token)).status).toBe(200);
     expect(t.seen).toEqual(["Bearer sk_first_key"]);
+  });
+
+  it("shows a page, not raw JSON, when the key cannot be locked", async () => {
+    const t = start();
+    const seal = keys.seal;
+    keys.seal = async () => {
+      throw new Error("localKeys: encryptionSecret is not set");
+    };
+    try {
+      const response = await decide(t, { api_key: "sk_first_key" });
+      expect(response.status).toBe(500);
+      expect(response.headers.get("content-type")).toContain("text/html");
+      const html = await response.text();
+      expect(html).toContain("Your API key could not be protected, so nothing was approved.");
+      expect(html).not.toContain("encryptionSecret");
+      expect(String(t.errors[0])).toContain("encryptionSecret");
+    } finally {
+      keys.seal = seal;
+    }
   });
 
   it("tells the owner when a carried key will not open, and the agent only that none is connected", async () => {

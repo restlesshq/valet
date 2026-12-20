@@ -236,6 +236,19 @@ describe("what is sent on", () => {
     expect(t.calls[0]!.body).toBe("data");
   });
 
+  it("does not pass on a header that asks the API to treat a read as a change", async () => {
+    const t = start();
+    const token = await t.workloadToken("api.read");
+    const response = await t.call("GET", "/projects/1", {
+      token,
+      headers: { "X-HTTP-Method-Override": "DELETE", "X-HTTP-Method": "DELETE", "X-Method-Override": "PATCH" },
+    });
+    expect(response.status).toBe(200);
+    expect(t.calls[0]!.method).toBe("GET");
+    const sent = Object.keys(t.calls[0]!.headers).join(" ");
+    expect(sent).not.toMatch(/method/i);
+  });
+
   it("refuses a credential that cannot be a header, without repeating it", async () => {
     const t = start({ credential: async () => "sk_a\nb" });
     const response = await t.call("GET", "/projects", { token: await t.workloadToken() });
@@ -384,6 +397,7 @@ describe("a signed-in Personal Agent", () => {
       )
     ).text();
     expect(html).toContain("A key ending in <strong>_key</strong> is connected");
+    expect(html).toContain("It is stored encrypted and never shown to the agent.");
     expect(html).not.toContain("sk_alice");
   });
 

@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import type { CredentialRequest } from "../config.js";
 import type { Identity, NewPerson } from "../identity.js";
-import type { Platform, Provider } from "../storage.js";
+import { StaleWrite, type Platform, type Provider } from "../storage.js";
 import {
   ALICE,
   CLAIM_GRANT,
@@ -231,6 +231,20 @@ describe("claiming an anonymous registration", () => {
     const { t, block } = await start();
     const spaced = `${block.user_code.slice(0, 3)} ${block.user_code.slice(3)}`;
     expect((await t.approve(block, ALICE, { code: spaced })).status).toBe(200);
+  });
+
+  it("does not report success when the agent restarted the claim in the same moment", async () => {
+    const { t, registration, block } = await start();
+    // The save loses to a newer copy of the registration, as it would if the agent had just asked again.
+    const save = t.storage.registrations.save;
+    t.storage.registrations.save = async () => {
+      throw new StaleWrite();
+    };
+    const response = await t.approve(block, ALICE);
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain("Agent connected");
+    t.storage.registrations.save = save;
+    await refused(await poll(t, registration.claim_token), 400, "authorization_pending");
   });
 
   it("cannot be claimed twice", async () => {
