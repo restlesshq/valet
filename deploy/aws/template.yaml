@@ -73,7 +73,12 @@ Resources:
                 - dynamodb:ExportTableToPointInTime
                 - dynamodb:RestoreTableToPointInTime
                 - dynamodb:CreateBackup
+                - dynamodb:StartAwsBackupJob
+                - dynamodb:RestoreTableFromAwsBackup
+                - dynamodb:RestoreTableFromBackup
+                - dynamodb:EnableKinesisStreamingDestination
                 - dynamodb:GetRecords
+                - dynamodb:GetShardIterator
               Resource: "*"
               Condition:
                 ArnNotEquals:

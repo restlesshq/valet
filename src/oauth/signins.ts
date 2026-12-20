@@ -80,6 +80,11 @@ export function isCurrent(ctx: Context, grant: Grant): Promise<boolean> {
 
 /** Sign a person, or an agent, out of every sign-in at once. Raising the generation strands them all. */
 export async function signOutEverywhere(ctx: Context, who: { person?: string; client?: string }): Promise<void> {
+  // Called with an ID that turned out to be undefined, this would do nothing and look like it worked.
+  const named = [who.person, who.client].filter((id) => id !== undefined);
+  if (named.length === 0 || named.some((id) => typeof id !== "string" || id === "")) {
+    throw new Error("Valet: signOut needs the ID of a person or of an agent.");
+  }
   const until = later(ctx, TEN_YEARS_SECONDS);
   if (who.person !== undefined) await ctx.storage.counters.increment(await personKey(who.person), until);
   if (who.client !== undefined) await ctx.storage.counters.increment(await clientKey(who.client), until);

@@ -21,7 +21,7 @@ When a person pastes their key, Valet asks KMS to lock it and hands the locked f
 
 - The encryption key refuses to open a locked key (`kms:Decrypt`, `kms:ReEncryptFrom`).
 - The signing key refuses to sign (`kms:Sign`), so nobody else can mint a pass.
-- The table refuses to read or write rows, and to be exported, backed up or restored into a copy. A row can stand for an approved sign-in, so writing one would be as good as minting a pass.
+- The table refuses to read or write rows. A row can stand for an approved sign-in, so writing one would be as good as minting a pass. It also refuses the ways AWS has of copying rows out: export, backup, restore and streaming. That list is written by hand, so treat it as best effort for reading. If AWS adds another way to copy a table, it is not covered until the policy names it.
 
 The role itself only works from inside this one function. Another function given the same role, or the role's credentials used anywhere else, reaches neither the keys nor the table.
 

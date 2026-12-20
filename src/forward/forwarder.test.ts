@@ -675,6 +675,19 @@ describe("a signed-in Personal Agent", () => {
     expect(t.calls).toHaveLength(1);
   });
 
+  it("cannot have a signed request replayed in the last second it is accepted", async () => {
+    const t = pasted();
+    const { token } = await signIn(t);
+    const session = await agent.sessionJwt({ method: "POST", url: `${ISSUER}/api/projects`, accessToken: token });
+    const send = () => t.call("POST", "/projects", { token, headers: { "poppy-session": session, "poppy-version": "1.0" }, body: "{}" });
+    expect((await send()).status).toBe(200);
+    // Ninety seconds on, the header is in its final second. The record of its use must still be there.
+    t.clock.advance(90);
+    await refused(await send(), 400, "invalid_session");
+    t.clock.ms += 900;
+    await refused(await send(), 400, "invalid_session");
+  });
+
   it("is held to the scopes its person ticked", async () => {
     const t = pasted();
     const { token } = await signIn(t, "sk_alice_key", ["api.read"]);
@@ -883,6 +896,25 @@ describe("discovery", () => {
     expect(served.paths["/projects"].get.security).toBeUndefined();
     expect(served.info.description).toBe(`See ${ISSUER}/api/docs for more.`);
     expect(served.paths["/projects"].get["x-codeSamples"][0].source).toBe(`curl ${ISSUER}/api/projects`);
+  });
+
+  it("keeps names that are part of the API, even ones that look like gateway settings", async () => {
+    const document = {
+      openapi: "3.1.0",
+      paths: {
+        "/projects": {
+          get: {
+            "x-ms-pageable": { nextLinkName: "next" },
+            responses: { 200: { description: "ok", headers: { "x-amazon-trace-id": { schema: { type: "string" } }, "x-internal-id": { schema: { type: "string" } } } } },
+          },
+        },
+      },
+      components: { schemas: { Project: { type: "object", properties: { "x-internal-id": { type: "string" }, "x-google-ref": { type: "string" } } } } },
+    };
+    const served = await body(await get(start({ identity: testIdentity, openapi: document }), "/openapi.json"));
+    expect(Object.keys(served.paths["/projects"].get.responses[200].headers)).toEqual(["x-amazon-trace-id", "x-internal-id"]);
+    expect(Object.keys(served.components.schemas.Project.properties)).toEqual(["x-internal-id", "x-google-ref"]);
+    expect(served.paths["/projects"].get["x-ms-pageable"]).toEqual({ nextLinkName: "next" });
   });
 
   it("does not let one Swagger 2.0 operation ask for plain http", async () => {

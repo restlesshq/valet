@@ -77,17 +77,20 @@ function cleanPathItem(item: Json): void {
 
 // Gateway and cloud settings that live in a document for the owner's own tooling: the address
 // behind the API, the role it is called with. None of it is for an agent.
-const PRIVATE_EXTENSION = /^x-(amazon|aws|google|azure|ms-|kong|apigee|tyk|internal|private)/i;
+const PRIVATE_EXTENSION = /^x-(amazon|aws|google|kong|apigee|tyk|internal|private)/i;
+// Under these, a key is a name the API itself uses, such as a header or a property. It stays.
+const NAMES_NOT_EXTENSIONS = new Set(["properties", "headers", "example", "examples", "default", "enum", "patternProperties"]);
 const MAX_DEPTH = 64;
 
 /** Walk the whole document: drop private extensions, and point every mention of the API's own address at Valet. */
-function scrub(value: unknown, upstream: string, forwarder: string, depth = 0): unknown {
+function scrub(value: unknown, upstream: string, forwarder: string, depth = 0, under = ""): unknown {
   if (typeof value === "string") return value.split(upstream).join(forwarder);
   if (depth > MAX_DEPTH || !value || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((entry) => scrub(entry, upstream, forwarder, depth + 1));
+  if (Array.isArray(value)) return value.map((entry) => scrub(entry, upstream, forwarder, depth + 1, under));
+  const keepAll = NAMES_NOT_EXTENSIONS.has(under);
   const out: Json = {};
   for (const [key, entry] of Object.entries(value)) {
-    if (!PRIVATE_EXTENSION.test(key)) out[key] = scrub(entry, upstream, forwarder, depth + 1);
+    if (keepAll || !PRIVATE_EXTENSION.test(key)) out[key] = scrub(entry, upstream, forwarder, depth + 1, key);
   }
   return out;
 }

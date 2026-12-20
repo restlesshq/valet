@@ -1,5 +1,5 @@
 import type { Context } from "../config.js";
-import { sha256Hex } from "../encoding.js";
+import { replayExpiry, sha256Hex } from "../encoding.js";
 import { BadRequest, oauthError, readForm, splitScope } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
@@ -32,7 +32,7 @@ async function identifyClient(ctx: Context, request: Request, form: URLSearchPar
     if (named && named !== clientId) return refused;
     // Good once. A copy of an assertion, lifted from a log or a proxy, buys nothing.
     const seen = `assertion-jti:${await sha256Hex(clientId)}:${await sha256Hex(jti)}`;
-    if ((await ctx.storage.counters.increment(seen, new Date((expiresAt + 60) * 1000))) > 1) return refused;
+    if ((await ctx.storage.counters.increment(seen, replayExpiry(expiresAt + 30))) > 1) return refused;
     return { ok: true, clientId };
   } catch (error) {
     if (blocked) return { ok: false, response: tooManyAgentFetches() };
@@ -122,12 +122,11 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
   // A refused resource, or a signing service that is briefly down, then costs the agent nothing.
   const seen = await ctx.storage.grants.findCode(hash);
   if (!seen) return missing(ctx, code, hash, invalid);
-  if (seen.clientId === clientId) {
-    const early = targetOf(ctx, form, seen, false);
-    if ("refusal" in early) return early.refusal;
-  }
   const target = targetOf(ctx, form, seen, false);
-  const token = "refusal" in target ? null : await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carriedIn(code));
+  // Told at once to the code's own client. Anyone else is told only that the code is not theirs, below.
+  if ("refusal" in target && seen.clientId === clientId) return target.refusal;
+  const token =
+    "refusal" in target ? null : await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carriedIn(code));
 
   const row = await ctx.storage.grants.takeCode(hash);
   if (!row) return missing(ctx, code, hash, invalid);
@@ -138,8 +137,8 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
   if (!(await verifyPkceS256(form.get("code_verifier") ?? "", row.codeChallenge))) {
     return oauthError("invalid_grant", "The PKCE check failed.");
   }
-  if ("refusal" in target) return target.refusal;
-  return finish(ctx, row, token!, target.scopes, carriedIn(code));
+  if ("refusal" in target || !token) return "refusal" in target ? target.refusal : oauthError("invalid_grant", invalid);
+  return finish(ctx, row, token, target.scopes, carriedIn(code));
 }
 
 async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: string): Promise<Response> {

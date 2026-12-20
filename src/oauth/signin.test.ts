@@ -505,6 +505,14 @@ describe("signing out everywhere", () => {
     await refusal(await refresh(t, next), 400, "invalid_grant");
   });
 
+  it("fails loudly when told to sign out nobody", async () => {
+    const t = start();
+    const missing = undefined as unknown as string;
+    await expect(t.valet.signOut({})).rejects.toThrow(/needs the ID/);
+    await expect(t.valet.signOut({ person: missing })).rejects.toThrow(/needs the ID/);
+    await expect(t.valet.signOut({ person: "" })).rejects.toThrow(/needs the ID/);
+  });
+
   it("stops a code approved before the sign-out from being redeemed after it", async () => {
     const t = start();
     const code = await approve(t, ["api.read"]);

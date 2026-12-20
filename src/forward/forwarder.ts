@@ -1,5 +1,5 @@
 import type { Context, CredentialRequest } from "../config.js";
-import { sha256Hex } from "../encoding.js";
+import { replayExpiry, sha256Hex } from "../encoding.js";
 import { json } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
@@ -149,7 +149,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
       });
       // One JWT, one request. A second use, with a new body or query, is someone replaying it.
       const seen = `poppy-jti:${await sha256Hex(session.clientId)}:${await sha256Hex(session.jti)}`;
-      if ((await ctx.storage.counters.increment(seen, new Date(session.acceptedUntil * 1000))) > 1) {
+      if ((await ctx.storage.counters.increment(seen, replayExpiry(session.acceptedUntil))) > 1) {
         return sessionRefused("invalid_session", "This Poppy-Session header was already used. Sign a new one for each request.");
       }
       hasSession = true;

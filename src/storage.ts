@@ -157,6 +157,7 @@ export interface ProviderStore {
 
 export interface AgentStore {
   find(platformId: string, subject: string): Promise<Agent | null>;
+  /** For an owner's own screens. Valet does not call it: `admit` does the counting that matters. */
   count(platformId: string): Promise<number>;
   /** Note that an agent was seen, adding it if it is new. A new one is added only while the
    *  platform has fewer than `max`, and that check and the adding must be one atomic step. */

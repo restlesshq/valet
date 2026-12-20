@@ -1,5 +1,5 @@
 import type { Context } from "../config.js";
-import { sha256Hex } from "../encoding.js";
+import { replayExpiry, sha256Hex } from "../encoding.js";
 import { BadRequest, json, keysUnavailable, readJson } from "../http.js";
 import { AssertionError, peek, verifyTrustedAssertion } from "../jwt/assertion.js";
 import { overLimit } from "../limit.js";
@@ -138,7 +138,7 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
 
   // Single use, and scoped to the provider: two providers may reuse a jti.
   const replayKey = `idjag-jti:${await sha256Hex(provider.issuer)}:${await sha256Hex(claims.jti)}`;
-  const replayUntil = new Date((claims.exp + skew) * 1000);
+  const replayUntil = replayExpiry(claims.exp + skew);
   if ((await ctx.storage.counters.increment(replayKey, replayUntil)) > 1) {
     return profileError(400, "invalid_request", "The ID-JAG has already been used. Mint a new one.");
   }
