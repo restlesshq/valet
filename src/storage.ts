@@ -149,10 +149,14 @@ export interface CredentialStore {
 export interface PlatformStore {
   /** Every registration for this issuer. More than one when they share it. */
   findByIssuer(issuer: string): Promise<Platform[]>;
+  /** Optional. Every platform, so Valet can check them against the scopes the API defines. */
+  list?(): Promise<Platform[]>;
 }
 
 export interface ProviderStore {
   findByIssuer(issuer: string): Promise<Provider | null>;
+  /** Optional. Every provider, so Valet can tell when they are listed and nobody can sign in. */
+  list?(): Promise<Provider[]>;
 }
 
 export interface AgentStore {

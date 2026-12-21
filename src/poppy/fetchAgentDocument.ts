@@ -1,6 +1,7 @@
 import { guardedFetch, isGuardedFetchError, readBodyAsText } from "guarded-fetch";
 
 import { isLoopbackHost } from "../trust.js";
+import { fail, flag, settingsOf } from "../validate.js";
 import type { FetchAgentJson } from "./agentIdentity.js";
 
 const MAX_BYTES = 64 * 1024;
@@ -74,7 +75,12 @@ async function fetchUncached(rawUrl: string, allowLoopback: boolean): Promise<un
 /** Builds the fetcher for a Personal Agent's documents. The agent chose the URL, so: https only,
  *  no redirects, public addresses (checked again at connect), a size cap and one deadline. */
 export function createAgentFetcher(options: AgentFetcherOptions = {}): FetchAgentJson {
+  settingsOf("createAgentFetcher options", options, ["allowLoopback", "refetchIntervalMs"]);
+  flag("createAgentFetcher options.allowLoopback", options.allowLoopback);
   const { allowLoopback = false, refetchIntervalMs = REFETCH_INTERVAL_MS } = options;
+  if (typeof refetchIntervalMs !== "number" || !Number.isFinite(refetchIntervalMs) || refetchIntervalMs < 0) {
+    fail("createAgentFetcher options.refetchIntervalMs must be 0 or a positive number.");
+  }
   const cache = new Map<string, Entry>();
 
   return async (rawUrl, asked = {}) => {

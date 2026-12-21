@@ -1,0 +1,67 @@
+import type { CredentialSource, OpenApiDocument } from "./config.js";
+import type { Identity, Person } from "./identity.js";
+import { describe, fail, isRecord } from "./validate.js";
+import { checkOpenApiDocument } from "./validateConfig.js";
+
+// What the owner's own functions hand back is checked where it comes in. A wrong shape is
+// refused at once, with a message naming the function, and never used.
+
+function person(where: string, value: unknown, required: boolean): Person | null {
+  if (value === null || value === undefined) {
+    if (required) fail(`${where} must return a person. It returned ${describe(value)}.`);
+    return null;
+  }
+  // Everything a person owns is stored under this ID. If it were missing, every person would
+  // share one record, and with it one API key.
+  if (!isRecord(value) || typeof value.id !== "string" || value.id === "") {
+    fail(`${where} must return ${required ? "a person" : "null or a person"}: an object with an \`id\` that is text and not empty.`);
+  }
+  if (value.email !== undefined && typeof value.email !== "string") fail(`${where} returned a person whose email is not text.`);
+  if (value.emailVerified !== undefined && typeof value.emailVerified !== "boolean") {
+    fail(`${where} returned a person whose emailVerified is not true or false.`);
+  }
+  return value as unknown as Person;
+}
+
+/** The identity plug-in, with what it returns checked. */
+export function checkedIdentity(identity: Identity, issuer: string): Identity {
+  const checked: Identity = {
+    current: async (request) => person("identity.current", await identity.current(request), false),
+    signInUrl(returnTo) {
+      const url = identity.signInUrl(returnTo);
+      // A path on the same host is allowed, for a Valet mounted inside the app that signs people in.
+      if (typeof url !== "string" || !URL.canParse(url, issuer)) fail(`identity.signInUrl must return a URL. It returned ${describe(url)}.`);
+      const resolved = new URL(url, issuer);
+      if (resolved.protocol !== "https:" && resolved.protocol !== "http:") fail("identity.signInUrl must return an http or https URL.");
+      return resolved.toString();
+    },
+  };
+  if (identity.findByEmail && identity.create) {
+    const { findByEmail, create } = identity;
+    checked.findByEmail = async (email) => person("identity.findByEmail", await findByEmail.call(identity, email), false);
+    checked.create = async (newPerson) => person("identity.create", await create.call(identity, newPerson), true)!;
+  }
+  return checked;
+}
+
+/** The credential function, with what it returns checked. The value itself is never put in a message. */
+export function checkedCredential(credential: CredentialSource): CredentialSource {
+  return async (request) => {
+    const value: unknown = await credential(request);
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "string" || value === "") {
+      fail(`credential must return the credential as text, or null when there is none. It returned ${value === "" ? "empty text" : describe(value)}.`);
+    }
+    return value;
+  };
+}
+
+/** The OpenAPI document, checked each time it is read, since a function may build it afresh. */
+export function checkedOpenApi(openapi: OpenApiDocument | (() => Promise<OpenApiDocument>)): () => Promise<OpenApiDocument> {
+  if (typeof openapi !== "function") return async () => openapi;
+  return async () => {
+    const document: unknown = await openapi();
+    checkOpenApiDocument("openapi()", document);
+    return document as OpenApiDocument;
+  };
+}

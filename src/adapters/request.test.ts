@@ -14,6 +14,9 @@ function echo(respond?: (request: Request) => Response): Valet & { seen: Request
   const seen: Request[] = [];
   const addresses: (string | undefined)[] = [];
   return {
+    issuer: ISSUER,
+    check: async () => {},
+    report: () => {},
     seen,
     addresses,
     async handle(request) {
@@ -50,7 +53,7 @@ describe("nodeListener", () => {
     const acme = await makeSigner("https://acme.agents.platform.example");
     const issuer = "https://example.com/valet";
     const t = setup({ issuer, platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }] });
-    const listener = nodeListener(t.valet, { origin: issuer });
+    const listener = nodeListener(t.valet);
     // What `app.use("/valet", listener)` does: `url` loses the prefix, `originalUrl` keeps it.
     server = createServer((req, res) => {
       Object.assign(req, { originalUrl: req.url, url: req.url!.replace(/^\/valet/, "") || "/" });

@@ -11,6 +11,7 @@ import { calculateJwkThumbprint, type JWK } from "jose";
 
 import { base64url, fromBase64url, sha256Hex } from "../encoding.js";
 import type { Keys } from "../keys.js";
+import { fail, methods, settingsOf, text, textList } from "../validate.js";
 
 export interface KmsKeysOptions {
   client: KMSClient;
@@ -30,8 +31,22 @@ const CACHE_MAX = 500;
 
 /** Keys held in AWS KMS. Signing and unlocking are KMS calls, so the key material is never in this process. */
 export function kmsKeys(options: KmsKeysOptions): Keys {
+  settingsOf("kmsKeys", options, ["client", "signingKeyId", "retiredSigningKeyIds", "encryptionKeyId", "cacheSeconds"]);
+  methods("kmsKeys.client", options.client, ["send"]);
+  text("kmsKeys.signingKeyId", options.signingKeyId);
+  text("kmsKeys.encryptionKeyId", options.encryptionKeyId);
+  if (options.retiredSigningKeyIds !== undefined) {
+    const retired = textList("kmsKeys.retiredSigningKeyIds", options.retiredSigningKeyIds);
+    if (retired.includes(options.signingKeyId)) fail("kmsKeys.retiredSigningKeyIds includes the signing key itself. List only keys that are no longer signed with.");
+  }
+  // One key cannot do both jobs: KMS makes a key either for signing or for encrypting.
+  if (options.signingKeyId === options.encryptionKeyId) fail("kmsKeys.signingKeyId and kmsKeys.encryptionKeyId are the same key. They must be two.");
+  const cacheSeconds = options.cacheSeconds ?? 300;
+  if (typeof cacheSeconds !== "number" || !Number.isFinite(cacheSeconds) || cacheSeconds < 0) {
+    fail("kmsKeys.cacheSeconds must be 0 or a positive number.");
+  }
   const { client } = options;
-  const cacheMs = (options.cacheSeconds ?? 300) * 1000;
+  const cacheMs = cacheSeconds * 1000;
   const opened = new Map<string, { value: string; until: number }>();
   const published = new Map<string, Promise<JWK>>();
 

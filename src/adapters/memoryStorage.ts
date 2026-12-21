@@ -10,6 +10,7 @@ import {
   type StoredCredential,
 } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
+import { optionalFunc, settingsOf } from "../validate.js";
 
 export interface MemoryStorageOptions {
   platforms?: Platform[];
@@ -19,10 +20,12 @@ export interface MemoryStorageOptions {
 
 /** Storage that lives in this process: for tests, demos and one small server. */
 export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
+  settingsOf("memoryStorage", options, ["platforms", "providers", "now"]);
+  optionalFunc("memoryStorage.now", options.now);
+  checkPlatforms(options.platforms ?? []);
+  checkProviders(options.providers ?? []);
   const platforms = structuredClone(options.platforms ?? []);
   const providers = structuredClone(options.providers ?? []);
-  checkPlatforms(platforms);
-  checkProviders(providers);
 
   const now = options.now ?? (() => new Date());
   const agents = new Map<string, Agent>();
@@ -53,10 +56,16 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
       async findByIssuer(issuer) {
         return structuredClone(platforms.filter((platform) => platform.issuer === issuer));
       },
+      async list() {
+        return structuredClone(platforms);
+      },
     },
     providers: {
       async findByIssuer(issuer) {
         return structuredClone(providers.find((provider) => provider.issuer === issuer) ?? null);
+      },
+      async list() {
+        return structuredClone(providers);
       },
     },
     agents: {

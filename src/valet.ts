@@ -1,5 +1,6 @@
 import { claimPage, completeClaim, startClaim } from "./authmd/claim.js";
 import { registerAgent } from "./authmd/register.js";
+import { selfCheck } from "./check.js";
 import { createContext, type Context, type ValetConfig } from "./config.js";
 import { json } from "./http.js";
 import { forward } from "./forward/forwarder.js";
@@ -14,16 +15,25 @@ import { tokenEndpoint } from "./token/endpoint.js";
 import { revokeEndpoint } from "./token/poppy.js";
 
 export interface Valet {
+  /** Where this Valet is served: the issuer it was configured with. */
+  readonly issuer: string;
   /** Answer one request. Paths are matched under the issuer's path. */
   handle(request: Request): Promise<Response>;
   /** The authorization server metadata, for a host that serves it elsewhere. */
   metadata(): Record<string, unknown>;
   /** Check a pass this Valet issued. Null when it does not verify, or what it stood for has ended. */
   verifyAccessToken(token: string): Promise<AccessTokenClaims | null>;
+  /** Hand an error to the owner's `onError`. For an adapter with something to report. */
+  report(error: unknown): void;
+  /** Try everything a request will need: keys, storage and documents. Rejects with what is wrong.
+   *  Call it at startup. Unless `selfCheck` is off, the first request runs it too. */
+  check(): Promise<void>;
   /** End every sign-in of a person (Poppy and auth.md), or of an agent (Poppy), by ID. For a
    *  disconnect button, a password reset, or an agent whose key leaked. Their passes stop working at once. */
   signOut(who: { person?: string; client?: string }): Promise<void>;
 }
+
+const RECHECK_MS = 5000;
 
 type Handler = (ctx: Context, request: Request) => Promise<Response>;
 
@@ -67,8 +77,32 @@ const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
 export function createValet(config: ValetConfig): Valet {
   const ctx = createContext(config);
 
+  // One check, shared by every request that arrives while it runs. A failure is forgotten after
+  // a few seconds, so that fixing the cause is enough and no restart is needed.
+  let checking: Promise<void> | null = null;
+  const check = (): Promise<void> => {
+    checking ??= selfCheck(ctx).catch((error) => {
+      setTimeout(() => (checking = null), RECHECK_MS).unref?.();
+      throw error;
+    });
+    return checking;
+  };
+
   return {
+    issuer: ctx.issuer,
+    report: (error) => ctx.onError(error),
+    check,
     async handle(request) {
+      if (!(request instanceof Request)) throw new TypeError("Valet: handle takes a Request. Wrap a Node or Lambda request with nodeListener or lambdaHandler.");
+      if (ctx.selfCheck) {
+        try {
+          await check();
+        } catch (error) {
+          // Serving anything in this state would fail in ways that are harder to read than this.
+          ctx.onError(error);
+          return json(503, { error: "server_error", error_description: "This server is not set up correctly. Its owner has been told why." });
+        }
+      }
       const { pathname } = new URL(request.url);
       if (!pathname.startsWith(`${ctx.basePath}/`)) return notFound();
       const local = pathname.slice(ctx.basePath.length);

@@ -203,7 +203,7 @@ describe("forwarding a call", () => {
   });
 
   it("does not exist until the owner names an API", async () => {
-    const t = start({ upstream: undefined });
+    const t = start({ upstream: undefined, credential: undefined, upstreamFetch: undefined });
     expect((await t.call("GET", "/projects", { token: await t.workloadToken() })).status).toBe(404);
   });
 });

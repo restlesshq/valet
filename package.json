@@ -38,7 +38,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build:aws": "esbuild deploy/aws/handler.ts --bundle --platform=node --target=node22 --format=esm --outfile=deploy/aws/dist/index.mjs \"--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\""
+    "build:aws": "esbuild deploy/aws/handler.ts --bundle --platform=node --target=node22 --format=esm --outfile=deploy/aws/dist/index.mjs \"--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" && node deploy/aws/check.mjs"
   },
   "dependencies": {
     "guarded-fetch": "^0.3.0",
