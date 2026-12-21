@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { storageContract } from "../testing/storageContract.js";
 import { sha256Base64url, sha256Hex } from "../encoding.js";
 import { startDynamo, startKms } from "../testing/fakeAws.js";
+import type { ValetConfig } from "../config.js";
 import { Clock, ISSUER, JWT_BEARER, body, makeSigner, setup } from "../testing/harness.js";
 import { makeTestAgent, serveAgents } from "../testing/testAgent.js";
 import type { LambdaHttpEvent } from "../lambda.js";
@@ -252,8 +253,8 @@ describe("awsHandler", () => {
   const read = (result: { body: string }) => JSON.parse(Buffer.from(result.body, "base64").toString());
   const env = () => ({ TABLE_NAME: dynamo.table, SIGNING_KEY_ID: kms.signingKeyId, ENCRYPTION_KEY_ID: kms.encryptionKeyId });
   const config = {
-    name: "Example API",
-    upstream: { url: "https://api.internal.example" },
+    name: "Acme API",
+    upstream: { url: "https://api.acme.test" },
     scopes: [{ name: "api.read", description: "View your projects" }],
   };
 
@@ -334,6 +335,102 @@ describe("awsHandler", () => {
   });
 
   it("says which setting is missing", () => {
-    expect(() => awsHandler(config, { env: { TABLE_NAME: "t" }, dynamo: dynamo.client, kms: kms.client })).toThrow(/SIGNING_KEY_ID/);
+    const partial = { VALET_ISSUER: "https://valet.example.com", TABLE_NAME: "t" };
+    expect(() => awsHandler(config, { env: partial, dynamo: dynamo.client, kms: kms.client })).toThrow(/SIGNING_KEY_ID/);
+  });
+});
+
+describe("an AWS deployment that is set up wrong", () => {
+  const env = () => ({
+    TABLE_NAME: dynamo.table,
+    SIGNING_KEY_ID: kms.signingKeyId,
+    ENCRYPTION_KEY_ID: kms.encryptionKeyId,
+    VALET_ISSUER: "https://valet.acme.test",
+  });
+  const file = (over: Record<string, unknown> = {}) => ({
+    name: "Acme API",
+    upstream: { url: "https://api.acme.test" },
+    scopes: [{ name: "api.read", description: "View your projects" }],
+    ...over,
+  });
+  const start = (config: unknown, environment: Record<string, string | undefined> = env(), extend?: (base: ValetConfig) => ValetConfig) =>
+    awsHandler(config as never, { env: environment, dynamo: dynamo.client, kms: kms.client, ...(extend ? { extend } : {}) });
+  const firstRequest = { rawPath: "/.well-known/jwks.json", headers: {}, requestContext: { http: { method: "GET" } } };
+
+  it("will not start with the example config file as it comes", () => {
+    // Deployed unedited, it would send people's API keys to an address that is not theirs.
+    for (const url of ["https://api.example.com/v1", "https://example.org", "https://api.internal.example"]) {
+      expect(() => start(file({ upstream: { url } }))).toThrow(/still has the example address/);
+    }
+  });
+
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ["a misspelled setting", { upstrem: { url: "https://api.acme.test" } }, /valet\.config\.json\.upstrem is not a setting. Did you mean upstream\?/],
+    ["no upstream", { upstream: undefined }, /has no upstream/],
+    ["write given as text", { scopes: [{ name: "a", description: "x", write: "true" }] }, /write must be true or false/],
+    ["a platform given a scope the API does not define", { platforms: [{ id: "acme", issuer: "https://agents.acme.test", keys: { discovery: "oauth" }, scopes: ["api.admin"] }] }, /which the API does not define/],
+    ["a platform at Valet's own address", { platforms: [{ id: "acme", issuer: "https://valet.acme.test", keys: { discovery: "oauth" }, scopes: ["api.read"] }] }, /Valet's own address/],
+    ["providers and nobody to confirm them", { providers: [{ issuer: "https://provider.acme.test", name: "Acme", keys: { discovery: "oidc" } }] }, /no identity was added in extend/],
+  ])("will not start with %s", (_name, over, message) => {
+    expect(() => start(file(over))).toThrow(message);
+  });
+
+  it("will not start with an address that is missing, not a URL, or carries a path", () => {
+    expect(() => start(file(), { ...env(), VALET_ISSUER: undefined })).toThrow(/VALET_ISSUER is not set/);
+    expect(() => start(file(), { ...env(), VALET_ISSUER: "valet.acme.test" })).toThrow(/VALET_ISSUER must be a full URL/);
+    expect(() => start(file(), { ...env(), VALET_ISSUER: "https://valet.acme.test/v1" })).toThrow(/only scheme, host and port/);
+    expect(() => start(file(), { ...env(), VALET_ISSUER: "http://valet.acme.test" })).toThrow(/issuer must be an https URL/);
+  });
+
+  it("will not start when extend forgets to return the configuration", () => {
+    expect(() => start(file(), env(), (() => undefined) as never)).toThrow(/extend must return the configuration/);
+  });
+
+  it("refuses the first request, and logs why, when the table does not exist", async () => {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (line: string) => void lines.push(line);
+    try {
+      const handler = start(file(), { ...env(), TABLE_NAME: "no-such-table" });
+      const result = await handler(firstRequest);
+      expect(result.statusCode).toBe(503);
+    } finally {
+      console.error = original;
+    }
+    expect(lines.join("\n")).toMatch(/self-check failed. storage does not behave as Valet needs/);
+  });
+
+  it("refuses the first request when a key ID is wrong", async () => {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (line: string) => void lines.push(line);
+    try {
+      const swapped = { ...env(), SIGNING_KEY_ID: kms.encryptionKeyId, ENCRYPTION_KEY_ID: kms.signingKeyId };
+      expect((await start(file(), swapped)(firstRequest)).statusCode).toBe(503);
+    } finally {
+      console.error = original;
+    }
+    expect(lines.join("\n")).toMatch(/self-check failed. keys cannot sign a pass/);
+  });
+
+  it("serves once everything checks out against the table and the keys", async () => {
+    const result = await start(file())(firstRequest);
+    expect(result.statusCode).toBe(200);
+    expect(kms.calls).toEqual(expect.arrayContaining(["Sign", "GetPublicKey", "Encrypt", "Decrypt"]));
+  });
+});
+
+describe("AWS adapters given the wrong options", () => {
+  it("refuse them when they are made", () => {
+    const table = dynamo.table;
+    expect(() => dynamoStorage({ client: dynamo.client } as never)).toThrow(/dynamoStorage\.table must be text/);
+    expect(() => dynamoStorage({ table } as never)).toThrow(/dynamoStorage\.client must be an object/);
+    expect(() => dynamoStorage({ client: dynamo.client, table, tableName: "x" } as never)).toThrow(/tableName is not a setting/);
+    const ids = { signingKeyId: kms.signingKeyId, encryptionKeyId: kms.encryptionKeyId };
+    expect(() => kmsKeys({ ...ids, client: undefined } as never)).toThrow(/kmsKeys\.client must be an object/);
+    expect(() => kmsKeys({ client: kms.client, encryptionKeyId: "k" } as never)).toThrow(/kmsKeys\.signingKeyId must be text/);
+    expect(() => kmsKeys({ client: kms.client, signingKeyId: "same", encryptionKeyId: "same" })).toThrow(/are the same key/);
+    expect(() => kmsKeys({ client: kms.client, ...ids, cacheSeconds: NaN })).toThrow(/cacheSeconds must be 0 or a positive number/);
+    expect(() => kmsKeys({ client: kms.client, ...ids, retiredSigningKeyIds: [kms.signingKeyId] })).toThrow(/includes the signing key itself/);
   });
 });

@@ -1,4 +1,6 @@
 import { setClientIp } from "./clientIp.js";
+import { adapterOrigin } from "./trust.js";
+import { settingsOf } from "./validate.js";
 import type { Valet } from "./valet.js";
 
 export { adapterClientIp } from "./clientIp.js";
@@ -23,8 +25,8 @@ export interface LambdaHttpResult {
 }
 
 export interface LambdaHandlerOptions {
-  /** The public origin, such as `https://valet.example.com`. The Host header is never trusted for it. */
-  origin: string;
+  /** Optional, and only as a check: Valet's address always comes from its own configuration. */
+  origin?: string;
 }
 
 // Lambda returns at most 6 MB, and base64 makes an answer a third larger. Anything bigger is
@@ -60,10 +62,18 @@ async function readCapped(response: Response): Promise<Buffer | null> {
 }
 
 /** Turns a Valet into a Lambda handler behind an API Gateway HTTP API or a function URL. */
-export function lambdaHandler(valet: Valet, options: LambdaHandlerOptions) {
-  const origin = new URL(options.origin).origin;
+export function lambdaHandler(valet: Valet, options: LambdaHandlerOptions = {}) {
+  settingsOf("lambdaHandler options", options, ["origin"]);
+  const origin = adapterOrigin("lambdaHandler", valet, options.origin);
 
   return async (event: LambdaHttpEvent): Promise<LambdaHttpResult> => {
+    if (typeof event?.requestContext?.http?.method !== "string" || typeof event.rawPath !== "string") {
+      // What a REST API, a load balancer or payload format 1.0 sends. Reading it would fail further down.
+      throw new Error(
+        "Valet: this event is not from an API Gateway HTTP API with payload format 2.0, or a function URL. " +
+          "Set PayloadFormatVersion to 2.0 on the integration.",
+      );
+    }
     const headers = new Headers();
     for (const [name, value] of Object.entries(event.headers ?? {})) {
       if (value === undefined) continue;

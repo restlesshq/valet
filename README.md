@@ -55,7 +55,7 @@ Not built yet: the container image, and token revocation for auth.md.
 Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs and encrypts with) and **identity** (who is approving).
 
 ```ts
-import { createValet, generateSigningKey, localKeys, memoryStorage } from "@restlessai/valet";
+import { createValet, localKeys, memoryStorage } from "@restlessai/valet";
 
 const valet = createValet({
   issuer: "https://valet.example.com",
@@ -68,7 +68,9 @@ const valet = createValet({
   upstream: { url: "https://api.example.com/v1" },
   storage: memoryStorage(),
   keys: localKeys({
-    signingKey: await generateSigningKey(),
+    // Made once with generateSigningKey() and kept secret. A new key on each start would end every sign-in.
+    signingKey: JSON.parse(process.env.VALET_SIGNING_KEY),
+    // 32 random bytes as base64url. Pasted API keys are locked with it.
     encryptionSecret: process.env.VALET_ENCRYPTION_SECRET,
   }),
 });
@@ -93,16 +95,27 @@ To put it on the network, wrap it for where it runs:
 import { createServer } from "node:http";
 import { nodeListener } from "@restlessai/valet/node";
 
-createServer(nodeListener(valet, { origin: "https://valet.example.com" })).listen(8080);
+createServer(nodeListener(valet)).listen(8080);
 ```
 
-Valet limits what one address can do. Behind a proxy it cannot see the caller's address, so those limits are off until you name the header your proxy sets: `nodeListener(valet, { origin, clientIpHeader: "x-forwarded-for" })`.
+Valet limits what one address can do. Behind a proxy it cannot see the caller's address, so those limits are off until you name the header your proxy sets: `nodeListener(valet, { clientIpHeader: "x-forwarded-for" })`.
 
 ```ts
 import { lambdaHandler } from "@restlessai/valet/lambda";
 
-export const handler = lambdaHandler(valet, { origin: "https://valet.example.com" });
+export const handler = lambdaHandler(valet);
 ```
+
+### When something is set up wrong
+
+Valet would sooner refuse to start than run in a way you did not mean.
+
+- **When it is created,** every setting is checked: its type, its spelling, and whether it makes sense beside the others. A misspelled setting is an error, not a setting quietly ignored. So is `"write": "false"` (text, which would have counted as true), an `http` upstream, or an OpenAPI document with nowhere to forward to. Each message names the setting and says what it should be.
+- **On the first request,** Valet tries what requests will need, with harmless values: signing a pass and checking it against the published keys, locking and opening a key, counting in storage, reading the OpenAPI document, and checking each trusted platform against the permissions you defined. If any of it fails, Valet answers 503 to everyone, hands `onError` the reason, and tries again a few seconds later.
+- **At startup, if you prefer,** `await valet.check()` runs the same check and throws.
+- **While running,** what your own functions return is checked. An `identity.current` that returns a person with no `id`, or a `credential` that returns something other than text, is an error and is never used.
+
+If you build a Valet for each request, pass `selfCheck: false` and call `check()` once yourself.
 
 To end someone's access, call `valet.signOut({ person })`. Every agent acting for that person, signed in through Poppy or auth.md, stops at once, passes already issued included. `valet.signOut({ client })` does the same for one Poppy agent across everyone it acts for. WAG agents act for nobody, so they are ended by taking their platform off the list.
 

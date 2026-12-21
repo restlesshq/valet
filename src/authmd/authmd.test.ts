@@ -587,12 +587,12 @@ describe("ID-JAG registration", () => {
       expect(created.map((person) => person.email)).toEqual(["alice@example.com"]);
     });
 
-    it("creates nothing unless the owner supplies both halves", async () => {
-      const { identity, created } = accounts();
+    it("will not start with only one of the two halves, which would do nothing", () => {
+      const { identity } = accounts();
       const { create: _create, ...lookupOnly } = identity;
-      const t = setup({ identity: lookupOnly, providers: trusted() });
-      await refused(await present(t, await idJag(t, { email: "new@example.com" })), 401, "interaction_required");
-      expect(created).toEqual([]);
+      const { findByEmail: _find, ...createOnly } = identity;
+      expect(() => setup({ identity: lookupOnly, providers: trusted() })).toThrow(/only work together/);
+      expect(() => setup({ identity: createOnly, providers: trusted() })).toThrow(/only work together/);
     });
 
     it("issues nothing when the owner's function fails", async () => {

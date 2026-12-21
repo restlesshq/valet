@@ -97,9 +97,9 @@ describe("memoryStorage", () => {
       expect(() => memoryStorage({ platforms: [{ ...p(), issuer: "https://platform.example?x=1" }] })).toThrow(/query/);
       expect(() => memoryStorage({ platforms: [{ ...p(), id: "a:b" }] })).toThrow(/id may only/);
       expect(() => memoryStorage({ platforms: [{ ...p(), keys: { jwksUri: "http://platform.example/keys" } }] })).toThrow(/https/);
-      expect(() => memoryStorage({ platforms: [{ ...p(), keys: { jwks: { keys: [{ kty: "EC", d: "secret" }] } } }] })).toThrow(/public keys only/);
+      expect(() => memoryStorage({ platforms: [{ ...p(), keys: { jwks: { keys: [{ kty: "EC", d: "secret" }] } } }] })).toThrow(/Only public keys/);
       function p(): Platform {
-        return { id: "p1", issuer: "https://platform.example", keys: { discovery: "oauth" }, scopes: [] };
+        return { id: "p1", issuer: "https://platform.example", keys: { discovery: "oauth" }, scopes: ["api.read"] };
       }
     });
   });

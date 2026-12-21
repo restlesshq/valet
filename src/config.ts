@@ -5,10 +5,12 @@ import { createKeyCache, guardedKeyFetch } from "./jwt/issuerKeys.js";
 import type { Keys } from "./keys.js";
 import type { FetchAgentJson } from "./poppy/agentIdentity.js";
 import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
+import { checkedCredential, checkedIdentity, checkedOpenApi } from "./plugins.js";
 import { scopedStorage } from "./scopedStorage.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import type { Principal } from "./token/accessToken.js";
-import { isIssuerIdentifier, isLoopbackHost } from "./trust.js";
+import { describe, fail, isRecord, settingsOf, wholeNumber } from "./validate.js";
+import { validateConfig } from "./validateConfig.js";
 
 /** One permission an agent can hold. */
 export interface Scope {
@@ -123,6 +125,9 @@ export interface ValetConfig {
   clientIp?: (request: Request) => string | undefined;
   onEvent?: (event: ValetEvent) => void;
   onError?: (error: unknown) => void;
+  /** Valet tests its keys and storage on the first request, and refuses to serve if they do not
+   *  work. Set to false when you build a Valet per request, and call `check()` yourself at startup. */
+  selfCheck?: boolean;
   /** Fetches the keys of trusted issuers. The default refuses private addresses and plain http. */
   fetch?: typeof fetch;
   /** Fetches a Personal Agent's metadata and keys. The default refuses private addresses. */
@@ -146,7 +151,13 @@ const DEFAULT_LIFETIMES: Lifetimes = {
   clockSkewSeconds: 60,
 };
 
-const MAX_ACCESS_TOKEN_SECONDS = 3600;
+// The longest each of these may be, and why going further is a mistake and not a preference.
+const CEILINGS: [keyof Lifetimes, number, string][] = [
+  ["accessTokenSeconds", 3600, "A pass cannot be taken back once issued, so its lifetime is the damage a stolen one can do."],
+  ["authCodeSeconds", 600, "A code is used within seconds. One that lives longer is only useful to someone who stole it."],
+  ["clockSkewSeconds", 300, "This much is added to every expiry. More than a few minutes means expired things are accepted."],
+  ["pollIntervalSeconds", 60, "An agent waits this long between polls, so a person would wait that long after approving."],
+];
 
 const DEFAULT_LIMITS: Limits = {
   openRegistrationsPerHour: 100,
@@ -187,6 +198,7 @@ export interface Context {
   agentFetch: FetchAgentJson;
   /** True when the issuer is http on this machine. A local test agent is then allowed too. */
   local: boolean;
+  selfCheck: boolean;
   now: () => Date;
   /** The current time in whole seconds. */
   nowSeconds: () => number;
@@ -195,91 +207,37 @@ export interface Context {
 /** The defaults with the owner's settings over them. Each must be a real, positive number. */
 function settings<T extends Lifetimes | Limits>(name: string, defaults: T, given: Partial<T> | undefined): T {
   const merged = { ...defaults };
+  if (given !== undefined && !isRecord(given)) fail(`${name} must be an object. It was ${describe(given)}.`);
   for (const [key, value] of Object.entries(given ?? {})) {
-    if (!(key in defaults)) throw new Error(`Valet: ${name}.${key} is not a setting.`);
+    if (!(key in defaults)) settingsOf(name, given, Object.keys(defaults));
     // An unset or mistyped value must never win. Compared against NaN, every check would pass:
     // codes would not expire, and the limits would not limit.
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-      throw new Error(`Valet: ${name}.${key} must be between 1 and whatever you need. It was ${String(value)}.`);
+      fail(`${name}.${key} must be a positive number. It was ${typeof value === "number" ? value : describe(value)}.`);
     }
     (merged as unknown as Record<string, number>)[key] = value;
   }
   return merged;
 }
 
-// RFC 6749 section 3.3: printable ASCII with no space, quote or backslash.
-const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
-
 export function createContext(config: ValetConfig): Context {
-  if (!isIssuerIdentifier(config.issuer) || config.issuer.endsWith("/")) {
-    throw new Error("Valet: issuer must be an https URL with no query, fragment or trailing slash.");
-  }
-  // The issuer is compared as one exact string everywhere, by us and by every agent. A form a
-  // URL parser would rewrite, such as an upper-case host, would never match what they compute.
+  validateConfig(config);
   const parsed = new URL(config.issuer);
-  if (`${parsed.origin}${parsed.pathname.replace(/\/$/, "")}` !== config.issuer) {
-    throw new Error(`Valet: issuer must be written the way a URL parser would write it: ${parsed.origin}${parsed.pathname.replace(/\/$/, "")}`);
-  }
-  if (config.resource !== undefined && !URL.canParse(config.resource)) {
-    throw new Error("Valet: resource must be an absolute URL.");
-  }
-  if (!config.name) throw new Error("Valet: name is required.");
-  if (config.scopes.length === 0) throw new Error("Valet: at least one scope is required.");
-
-  const scopeNames = new Set<string>();
-  for (const scope of config.scopes) {
-    if (!SCOPE_TOKEN.test(scope.name)) throw new Error(`Valet: "${scope.name}" is not a valid scope name.`);
-    if (scopeNames.has(scope.name)) throw new Error(`Valet: scope "${scope.name}" is listed twice.`);
-    scopeNames.add(scope.name);
-    for (const path of scope.paths ?? []) {
-      if (!/^\/[^?#]*$/.test(path) || (path.length > 1 && path.endsWith("/"))) {
-        throw new Error(`Valet: scope "${scope.name}" has the path "${path}". Paths start with "/" and do not end with one.`);
-      }
-    }
-  }
-  // Two scopes that each cover every path cannot be told apart when a call arrives, so the
-  // consent page would promise a narrower grant than is enforced.
-  for (const write of [false, true]) {
-    const everywhere = config.scopes.filter((scope) => !!scope.write === write && !scope.paths);
-    if (everywhere.length > 1) {
-      const names = everywhere.map((scope) => `"${scope.name}"`).join(" and ");
-      throw new Error(`Valet: scopes ${names} would each allow the same calls. Give each one \`paths\`, or keep one.`);
-    }
-  }
-
+  const scopeNames = new Set(config.scopes.map((scope) => scope.name));
   const anonymousScopes = config.anonymous?.scopes ?? null;
-  for (const name of anonymousScopes ?? []) {
-    const scope = config.scopes.find((candidate) => candidate.name === name);
-    if (!scope) throw new Error(`Valet: anonymous scope "${name}" is not in scopes.`);
-    if (scope.write) throw new Error(`Valet: anonymous scope "${name}" is a write scope. A person must grant those.`);
-  }
-  if (anonymousScopes?.length === 0) throw new Error("Valet: anonymous needs at least one scope.");
-
-  if (config.upstream) {
-    const upstream = new URL(config.upstream.url);
-    if (upstream.protocol !== "https:" && upstream.protocol !== "http:") {
-      throw new Error("Valet: upstream.url must be an http or https URL.");
-    }
-    if (upstream.search || upstream.hash) throw new Error("Valet: upstream.url must not have a query or fragment.");
-    if (upstream.username || upstream.password) throw new Error("Valet: upstream.url must not hold a user name or password.");
-    if (upstream.protocol === "http:" && !isLoopbackHost(upstream.hostname) && !config.upstream.allowInsecure) {
-      throw new Error(
-        "Valet: upstream.url is http, so the API's credential would cross the network unencrypted. " +
-          "Use https, or set upstream.allowInsecure if that link is private.",
-      );
-    }
-    const header = config.upstream.auth?.header;
-    if (header !== undefined && !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(header)) {
-      throw new Error("Valet: upstream.auth.header is not a valid header name.");
-    }
-  }
   const openapi = config.openapi;
   const keySignIn = !config.identity && !!config.upstream && !config.credential;
   const lifetimes = settings("lifetimes", DEFAULT_LIFETIMES, config.lifetimes);
   const limits = settings("limits", DEFAULT_LIMITS, config.limits);
-  // A pass cannot be taken back once issued, so its lifetime is the damage a stolen one can do.
-  if (lifetimes.accessTokenSeconds > MAX_ACCESS_TOKEN_SECONDS) {
-    throw new Error(`Valet: lifetimes.accessTokenSeconds must be between 1 and ${MAX_ACCESS_TOKEN_SECONDS}.`);
+  for (const [name, value] of Object.entries(limits)) wholeNumber(`limits.${name}`, value);
+  for (const [name, most, why] of CEILINGS) {
+    if (lifetimes[name] > most) fail(`lifetimes.${name} must be between 1 and ${most}. ${why}`);
+  }
+  if (lifetimes.userCodeSeconds > lifetimes.claimWindowSeconds) {
+    fail("lifetimes.userCodeSeconds is longer than lifetimes.claimWindowSeconds. A code cannot outlast the claim it belongs to.");
+  }
+  if (lifetimes.pollIntervalSeconds >= lifetimes.userCodeSeconds) {
+    fail("lifetimes.pollIntervalSeconds must be shorter than lifetimes.userCodeSeconds, or an agent could never poll in time.");
   }
   const local = parsed.protocol === "http:";
   const now = config.now ?? (() => new Date());
@@ -295,13 +253,13 @@ export function createContext(config: ValetConfig): Context {
     scopeNames,
     storage: scopedStorage(config.storage, config.issuer),
     keys: config.keys,
-    identity: config.identity ?? null,
+    identity: config.identity ? checkedIdentity(config.identity, config.issuer) : null,
     keySignIn,
     canSignIn: keySignIn || !!config.identity,
     anonymousScopes,
     upstream: config.upstream ?? null,
-    credential: config.credential ?? null,
-    openapi: typeof openapi === "function" ? (openapi as () => Promise<OpenApiDocument>) : openapi ? async () => openapi : null,
+    credential: config.credential ? checkedCredential(config.credential) : null,
+    openapi: openapi ? checkedOpenApi(openapi) : null,
     upstreamFetch: config.upstreamFetch ?? ((input, init) => fetch(input, init)),
     lifetimes,
     limits,
@@ -318,6 +276,7 @@ export function createContext(config: ValetConfig): Context {
     keyCache: config.keyCache ?? createKeyCache(config.fetch ?? guardedKeyFetch(local)),
     agentFetch: config.agentFetch ?? createAgentFetcher({ allowLoopback: local }),
     local,
+    selfCheck: config.selfCheck ?? true,
     now,
     nowSeconds: () => Math.floor(now().getTime() / 1000),
   };

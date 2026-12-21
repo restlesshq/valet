@@ -85,6 +85,8 @@ export function setup(options: SetupOptions = {}) {
     storage,
     keys,
     now: clock.now,
+    // Off by default here: tests break one thing at a time, often before the first request.
+    selfCheck: false,
     onEvent: (event) => events.push(event),
     onError: (error) => errors.push(error),
     ...config,

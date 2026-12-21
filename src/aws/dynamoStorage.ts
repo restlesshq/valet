@@ -11,6 +11,7 @@ import {
 import { sha256Hex } from "../encoding.js";
 import { StaleWrite, type Agent, type Platform, type Provider, type Registration, type Storage } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
+import { methods, optionalFunc, settingsOf, text } from "../validate.js";
 
 export interface DynamoStorageOptions {
   client: DynamoDBClient;
@@ -48,10 +49,14 @@ const expiry = (date: Date | undefined) =>
 
 /** Storage in one DynamoDB table. Every read is a consistent read, so a write is seen at once. */
 export function dynamoStorage(options: DynamoStorageOptions): Storage {
+  settingsOf("dynamoStorage", options, ["client", "table", "platforms", "providers", "now"]);
+  methods("dynamoStorage.client", options.client, ["send"]);
+  text("dynamoStorage.table", options.table);
+  optionalFunc("dynamoStorage.now", options.now);
+  checkPlatforms(options.platforms ?? []);
+  checkProviders(options.providers ?? []);
   const platforms = structuredClone(options.platforms ?? []);
   const providers = structuredClone(options.providers ?? []);
-  checkPlatforms(platforms);
-  checkProviders(providers);
 
   const now = options.now ?? (() => new Date());
   const TableName = options.table;
@@ -155,10 +160,16 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
       async findByIssuer(issuer) {
         return structuredClone(platforms.filter((platform) => platform.issuer === issuer));
       },
+      async list() {
+        return structuredClone(platforms);
+      },
     },
     providers: {
       async findByIssuer(issuer) {
         return structuredClone(providers.find((provider) => provider.issuer === issuer) ?? null);
+      },
+      async list() {
+        return structuredClone(providers);
       },
     },
     agents: {

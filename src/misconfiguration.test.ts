@@ -1,0 +1,406 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { generateSigningKey, localKeys } from "./adapters/localKeys.js";
+import { memoryStorage } from "./adapters/memoryStorage.js";
+import type { ValetConfig } from "./config.js";
+import { lambdaHandler } from "./lambda.js";
+import { nodeListener } from "./node.js";
+import type { Platform } from "./storage.js";
+import { ALICE, ISSUER, SCOPES, body, keys, setup, testIdentity } from "./testing/harness.js";
+import { createValet } from "./valet.js";
+
+const signingKey = await generateSigningKey();
+const UPSTREAM = { url: "https://api.acme.test" };
+
+const good = (): ValetConfig => ({ issuer: ISSUER, name: "Example API", scopes: SCOPES, storage: memoryStorage(), keys });
+/** A config with one thing wrong. Nothing here is typed, as in a JavaScript or JSON setup. */
+const broken = (wrong: Record<string, unknown>) => () => createValet({ ...good(), ...wrong } as never);
+
+describe("a config that is wrong is refused when Valet is created", () => {
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ["no issuer", { issuer: undefined }, /issuer must be text/],
+    ["a name that is not text", { name: 42 }, /name must be text.*It was a number/],
+    ["no scopes", { scopes: undefined }, /scopes must be a list. It was missing/],
+    ["scopes as an object", { scopes: { read: "View" } }, /scopes must be a list. It was an object/],
+    ["a scope with no name", { scopes: [{ description: "View" }] }, /scopes\[0\]\.name must be text/],
+    ["a scope with no description", { scopes: [{ name: "a" }] }, /scopes\[0\]\.description must be text/],
+    ["write given as the text false", { scopes: [{ name: "a", description: "x", write: "false" }] }, /scopes\[0\]\.write must be true or false/],
+    ["path instead of paths", { scopes: [{ name: "a", description: "x", path: ["/orders"] }] }, /scopes\[0\]\.path is not a setting. Did you mean paths\?/],
+    ["paths as text", { scopes: [{ name: "a", description: "x", paths: "/orders" }] }, /scopes\[0\]\.paths must be a list/],
+    ["paths left empty", { scopes: [{ name: "a", description: "x", paths: [] }] }, /would cover nothing/],
+    [
+      "two scopes of one kind over the same paths",
+      { scopes: [{ name: "a", description: "x", paths: ["/orders", "/items"] }, { name: "b", description: "y", paths: ["/items", "/orders"] }] },
+      /cover the same paths/,
+    ],
+    ["a made-up value for changes", { scopes: [{ name: "a", description: "x", changes: "maybe" }] }, /changes must be/],
+    ["no storage", { storage: undefined }, /storage must be a storage adapter/],
+    ["keys missing a function", { keys: { signJwt: async () => "", jwks: async () => ({ keys: [] }) } }, /keys\.seal must be a function/],
+    ["an identity that cannot send anyone to sign in", { identity: { current: async () => null } }, /identity\.signInUrl must be a function/],
+    ["anonymous scopes as text", { anonymous: { scopes: "api.read" } }, /anonymous\.scopes must be a list/],
+    ["upstream as text", { upstream: "https://api.acme.test" }, /upstream must be an object. It was a string/],
+    ["upstream with no address", { upstream: {} }, /upstream\.url must be text/],
+    ["upstream that is not a URL", { upstream: { url: "api.acme.test" } }, /upstream\.url must be a full URL/],
+    ["a timeout that is not a number", { upstream: { ...UPSTREAM, timeoutSeconds: NaN } }, /timeoutSeconds must be a positive number. It was NaN/],
+    ["header at the wrong level", { upstream: { ...UPSTREAM, header: "x-api-key" } }, /upstream\.header is not a setting/],
+    ["a prefix that is not text", { upstream: { ...UPSTREAM, auth: { header: "x", prefix: 5 } } }, /prefix must be text/],
+    ["upstream pointed at Valet itself", { upstream: { url: `${ISSUER}/api` } }, /Valet's own address/],
+    ["a credential that is not a function", { upstream: UPSTREAM, credential: "sk_live_123" }, /credential must be a function. It was a string/],
+    ["credentials instead of credential", { upstream: UPSTREAM, credentials: async () => "k" }, /config\.credentials is not a setting. Did you mean credential\?/],
+    ["a misspelled identity", { idenity: testIdentity }, /config\.idenity is not a setting. Did you mean identity\?/],
+    ["the OpenAPI document as unparsed text", { upstream: UPSTREAM, openapi: "openapi: 3.1.0" }, /openapi must be the document as an object/],
+    ["something that is not an OpenAPI document", { upstream: UPSTREAM, openapi: { paths: {} } }, /does not look like an OpenAPI document/],
+    ["an OpenAPI document with nowhere to forward", { openapi: { openapi: "3.1.0" } }, /openapi is set, but there is no upstream/],
+    ["a credential with nowhere to forward", { credential: async () => "k" }, /credential is set, but there is no upstream/],
+    ["anonymous agents with no way to get a key", { upstream: UPSTREAM, anonymous: { scopes: ["api.read"] } }, /neither credential nor identity/],
+    ["a clock that returns a number", { now: () => Date.now() }, /now must return a Date/],
+    ["onError that is not a function", { onError: "log" }, /onError must be a function/],
+    ["clientIp given as a header name", { clientIp: "x-forwarded-for" }, /clientIp must be a function/],
+    ["a code that lives for a day", { lifetimes: { authCodeSeconds: 86400 } }, /authCodeSeconds must be between 1 and 600/],
+    ["a day of clock skew", { lifetimes: { clockSkewSeconds: 86400 } }, /clockSkewSeconds must be between 1 and 300/],
+    ["a code that outlasts its claim", { lifetimes: { userCodeSeconds: 7200, claimWindowSeconds: 3600 } }, /cannot outlast the claim/],
+    ["a poll interval longer than the code", { lifetimes: { pollIntervalSeconds: 60, userCodeSeconds: 30 } }, /could never poll in time/],
+    ["half an attempt", { limits: { userCodeAttempts: 0.5 } }, /userCodeAttempts must be a whole number/],
+    ["limits as a number", { limits: 5 }, /limits must be an object/],
+    ["a misspelled limit", { limits: { userCodeAttempt: 5 } }, /limits\.userCodeAttempt is not a setting. Did you mean userCodeAttempts\?/],
+  ])("%s", (_name, wrong, message) => {
+    expect(broken(wrong)).toThrow(message);
+    expect(broken(wrong)).toThrow(/^Valet: /);
+  });
+
+  it("with no config at all", () => {
+    expect(() => createValet(undefined as never)).toThrow(/config must be an object. It was missing/);
+  });
+
+  it("names the function a storage adapter from an earlier version lacks", () => {
+    const old = memoryStorage() as unknown as Record<string, Record<string, unknown>>;
+    delete old.counters!.read;
+    expect(broken({ storage: old })).toThrow(/storage\.counters\.read must be a function.*earlier version/);
+    const older = memoryStorage() as unknown as Record<string, Record<string, unknown>>;
+    delete older.agents!.admit;
+    expect(broken({ storage: older })).toThrow(/storage\.agents\.admit/);
+  });
+
+  it("never repeats a value that may be a secret", () => {
+    expect(broken({ upstream: UPSTREAM, credential: "sk_live_123" })).not.toThrow(/sk_live/);
+  });
+
+  it("still takes every setting spelled right", () => {
+    expect(() =>
+      createValet({
+        ...good(),
+        resource: "https://api.acme.test/",
+        identity: testIdentity,
+        anonymous: { scopes: ["api.read"] },
+        upstream: { ...UPSTREAM, auth: { header: "X_Api-Key", prefix: "" }, timeoutSeconds: 10 },
+        openapi: { openapi: "3.1.0", paths: {} },
+        lifetimes: { accessTokenSeconds: 600 },
+        limits: { userCodeAttempts: 3 },
+        clientIp: () => undefined,
+        onEvent: () => {},
+        onError: () => {},
+        now: () => new Date(),
+        selfCheck: false,
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe("keys that are wrong are refused when they are made", () => {
+  const wrong = (options: unknown) => () => localKeys(options as never);
+
+  it.each<[string, unknown, RegExp]>([
+    ["no options", undefined, /localKeys must be an object/],
+    ["no signing key", {}, /signingKey must be a private key in JWK form/],
+    ["a misspelled option", { signingKey, encryptionKey: "x" }, /localKeys\.encryptionKey is not a setting/],
+    ["an algorithm Valet's own checks refuse", { signingKey: { ...signingKey, alg: "ES256K" } }, /ES256K, which Valet does not accept/],
+    ["an algorithm that does not go with the key", { signingKey: { ...signingKey, alg: "ES256" } }, /does not go with its key type/],
+    ["a 1024-bit RSA key", { signingKey: { ...signingKey, n: signingKey.n!.slice(0, 171) } }, /less than 2048 bits/],
+    ["an encryption secret that was never set", { signingKey, encryptionSecret: "" }, /encryptionSecret must be 32 or more random bytes.*It was empty/],
+    ["an encryption secret that is not base64url", { signingKey, encryptionSecret: `not base64! ${"x".repeat(40)}` }, /must be base64url text/],
+    ["an encryption secret that is too short", { signingKey, encryptionSecret: "c2hvcnQ" }, /at least 32 bytes. It was 5/],
+    ["retired keys that are not a list", { signingKey, retiredKeys: signingKey }, /retiredKeys must be a list/],
+    ["the signing key listed as retired too", { signingKey, retiredKeys: [signingKey] }, /is the signing key itself/],
+  ])("%s", (_name, options, message) => {
+    expect(wrong(options)).toThrow(message);
+  });
+
+  it("reports a key that will not load when it is first used, and not as a crash", async () => {
+    // The shape is right and the numbers are nonsense, which only shows when the key is imported.
+    const nonsense = { ...signingKey, d: "AAAA", p: "AAAA", q: "AAAA", dp: "AAAA", dq: "AAAA", qi: "AAAA" };
+    const unusable = localKeys({ signingKey: nonsense });
+    await expect(unusable.signJwt({ a: 1 }, { typ: "x" })).rejects.toThrow(/signingKey could not be loaded/);
+  });
+});
+
+describe("platforms and providers that are wrong are refused", () => {
+  const platform = (over: Record<string, unknown> = {}) => ({
+    id: "acme",
+    issuer: "https://agents.acme.test",
+    keys: { jwksUri: "https://agents.acme.test/keys.json" },
+    scopes: ["api.read"],
+    ...over,
+  });
+  const withPlatform = (over: Record<string, unknown>) => () => memoryStorage({ platforms: [platform(over) as unknown as Platform] });
+
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ["no scopes", { scopes: undefined }, /platform "acme": scopes must be a list/],
+    ["scopes left empty", { scopes: [] }, /could be granted nothing/],
+    ["scope instead of scopes", { scope: ["api.read"] }, /platforms\[0\]\.scope is not a setting. Did you mean scopes\?/],
+    ["a negative cap", { maxAgents: -1 }, /maxAgents must be a whole number of at least 1/],
+    ["a key with no type", { keys: { jwks: { keys: [{ kid: "a" }] } } }, /kty undefined/],
+    ["a weak RSA key", { keys: { jwks: { keys: [{ kty: "RSA", n: "abc", e: "AQAB" }] } } }, /less than 2048 bits/],
+    ["two ways to get keys", { keys: { jwksUri: "https://agents.acme.test/k", discovery: "oauth" } }, /exactly one of/],
+    ["a tenant with no value", { tenant: { claim: "org" } }, /tenant needs both/],
+  ])("a platform with %s", (_name, over, message) => {
+    expect(withPlatform(over)).toThrow(message);
+  });
+
+  it("when the lists are not lists, or an option is misspelled", () => {
+    expect(() => memoryStorage({ platforms: { acme: platform() } } as never)).toThrow(/platforms must be a list/);
+    expect(() => memoryStorage({ plaforms: [] } as never)).toThrow(/memoryStorage\.plaforms is not a setting/);
+    expect(() => memoryStorage({ providers: [{ issuer: "https://p.acme.test", keys: { discovery: "oidc" } }] } as never)).toThrow(/name must be text/);
+  });
+});
+
+describe("adapters given the wrong address are refused", () => {
+  it("takes the address from Valet itself, so none has to be given", () => {
+    const valet = createValet({ ...good(), issuer: "https://example.com/valet" });
+    expect(() => nodeListener(valet)).not.toThrow();
+    expect(() => lambdaHandler(valet)).not.toThrow();
+    expect(() => nodeListener(valet, { origin: "https://example.com" })).not.toThrow();
+  });
+
+  it("refuses one that disagrees with the issuer, or carries a path", () => {
+    const valet = createValet(good());
+    expect(() => nodeListener(valet, { origin: "https://other.example" })).toThrow(/this Valet's issuer is at https:\/\/valet\.example/);
+    expect(() => lambdaHandler(valet, { origin: "https://other.example" })).toThrow(/Leave origin out/);
+    expect(() => nodeListener(valet, { origin: `${ISSUER}/valet` })).toThrow(/only scheme, host and port/);
+    expect(() => nodeListener(valet, { clientIpHeader: 5 } as never)).toThrow(/clientIpHeader must be text/);
+    expect(() => nodeListener(valet, { orgin: ISSUER } as never)).toThrow(/Did you mean origin\?/);
+    expect(() => nodeListener({} as never)).toThrow(/needs the Valet that createValet returned/);
+  });
+
+  it("says once when the proxy header it was told to read never arrives", async () => {
+    const { createServer } = await import("node:http");
+    const errors: unknown[] = [];
+    const valet = createValet({ ...good(), selfCheck: false });
+    const server = createServer(nodeListener(valet, { clientIpHeader: "x-real-ip", onError: (error) => errors.push(error) }));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/.well-known/jwks.json`;
+    try {
+      await fetch(url);
+      await fetch(url);
+      await fetch(url, { headers: { "x-real-ip": "203.0.113.9" } });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toMatch(/a request arrived without it. Is the proxy setting that header\?/);
+  });
+
+  it("names an event that is not the kind the Lambda adapter reads", async () => {
+    const handler = lambdaHandler(createValet({ ...good(), selfCheck: false }));
+    // What an API Gateway REST API sends: payload format 1.0.
+    const restApiEvent = { httpMethod: "GET", path: "/x", headers: {}, requestContext: { stage: "prod" } };
+    await expect(handler(restApiEvent as never)).rejects.toThrow(/payload format 2\.0/);
+    await expect(handler(undefined as never)).rejects.toThrow(/payload format 2\.0/);
+  });
+
+  it("is told plainly when handed something that is not a Request", async () => {
+    await expect(createValet(good()).handle({ url: "/x" } as never)).rejects.toThrow(/handle takes a Request/);
+  });
+});
+
+describe("what the owner's own functions return is checked", () => {
+  const consent = (t: ReturnType<typeof setup>) =>
+    t.valet.handle(new Request(`${ISSUER}/oauth/authorize?response_type=code&client_id=https://agent.example/agent.json`));
+
+  it.each<[string, unknown, RegExp]>([
+    ["a person with no id", { email: "alice@example.com" }, /identity\.current must return null or a person/],
+    ["a person whose id is a number", { id: 7 }, /an `id` that is text/],
+    ["a person whose id is empty", { id: "" }, /an `id` that is text and not empty/],
+    ["a name instead of a person", "alice", /identity\.current must return null or a person/],
+    ["an email that is not text", { id: "u1", email: { address: "a@b.c" } }, /email is not text/],
+  ])("identity.current returning %s is an error, and nothing is stored under it", async (_name, returned, message) => {
+    // With no id, everything this person owned would be stored under "undefined", and shared.
+    const t = setup({
+      identity: { current: async () => returned as never, signInUrl: (to) => to },
+      upstream: UPSTREAM,
+      agentFetch: async () => ({
+        client_id: "https://agent.example/agent.json",
+        jwks_uri: "https://agent.example/jwks.json",
+        redirect_uris: ["https://agent.example/cb"],
+        token_endpoint_auth_method: "private_key_jwt",
+      }),
+    });
+    const query = "response_type=code&client_id=https://agent.example/agent.json&redirect_uri=https://agent.example/cb&code_challenge=" + "a".repeat(43) + "&code_challenge_method=S256&scope=api.read";
+    const response = await t.valet.handle(new Request(`${ISSUER}/oauth/authorize?${query}`));
+    expect(response.status).toBe(500);
+    expect(String(t.errors[0])).toMatch(message);
+    expect(await t.storage.credentials.find("undefined")).toBeNull();
+  });
+
+  it("takes undefined from identity.current to mean nobody is signed in", async () => {
+    const t = setup({ identity: { current: async () => undefined as never, signInUrl: (to) => `https://login.acme.test/?to=${encodeURIComponent(to)}` } });
+    const registered = await body(await t.postJson("/agent/identity", { type: "service_auth", login_hint: ALICE.email }));
+    expect((await t.claimPage(registered.claim)).status).toBe(303);
+  });
+
+  it("takes a path from signInUrl as being on Valet's own host, and refuses what is not a URL", async () => {
+    const withUrl = (signInUrl: () => unknown) => setup({ identity: { current: async () => null, signInUrl: signInUrl as never } });
+    const claim = async (t: ReturnType<typeof setup>) =>
+      t.claimPage((await body(await t.postJson("/agent/identity", { type: "service_auth", login_hint: ALICE.email }))).claim);
+
+    const relative = await claim(withUrl(() => "/login?next=x"));
+    expect(relative.headers.get("location")).toBe(`${ISSUER}/login?next=x`);
+
+    for (const returned of [undefined, 5, "javascript:alert(1)", { url: "https://login.acme.test" }]) {
+      const t = withUrl(() => returned);
+      expect((await claim(t)).status).toBe(500);
+      expect(String(t.errors[0])).toMatch(/identity\.signInUrl must return/);
+    }
+  });
+
+  it("refuses a credential that is not text, and sends nothing to the API", async () => {
+    for (const returned of [{ key: "sk_live_secret" }, 12345, "", ["sk_live_secret"]]) {
+      const sent: unknown[] = [];
+      const acme = await (await import("./testing/harness.js")).makeSigner("https://agents.acme.test");
+      const t = setup({
+        upstream: UPSTREAM,
+        upstreamFetch: (async (...args: unknown[]) => (sent.push(args), Response.json({}))) as never,
+        credential: (async () => returned) as never,
+        platforms: [{ id: "acme", issuer: acme.issuer, keys: { jwks: acme.jwks }, scopes: ["api.read"] }],
+      });
+      const now = t.clock.seconds();
+      const assertion = await acme.sign({ iss: acme.issuer, sub: "a1", aud: ISSUER, iat: now, exp: now + 300, jti: crypto.randomUUID() });
+      const { access_token } = await body(await t.token({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }));
+      const call = await t.valet.handle(new Request(`${ISSUER}/api/projects`, { headers: { authorization: `Bearer ${access_token}` } }));
+      expect(call.status).toBe(500);
+      expect(sent).toEqual([]);
+      expect(String(t.errors[0])).toMatch(/credential must return the credential as text/);
+      expect(String(t.errors[0])).not.toContain("sk_live_secret");
+    }
+  });
+
+  it("refuses an OpenAPI function that returns something else", async () => {
+    const t = setup({ identity: testIdentity, upstream: UPSTREAM, openapi: (async () => "openapi: 3.1.0") as never });
+    expect((await t.valet.handle(new Request(`${ISSUER}/openapi.json`))).status).toBe(500);
+    expect(String(t.errors[0])).toMatch(/openapi\(\) must be the document as an object/);
+  });
+
+  it("answers the consent page's caller, whoever that is, without the message", async () => {
+    const t = setup({ identity: { current: async () => ({}) as never, signInUrl: (to) => to } });
+    const response = await consent(t);
+    expect(await response.text()).not.toMatch(/identity|person/);
+  });
+});
+
+describe("the self-check", () => {
+  afterEach(() => vi.useRealTimers());
+  const jwksRequest = () => new Request(`${ISSUER}/.well-known/jwks.json`);
+  const make = (over: Partial<ValetConfig>, errors: unknown[] = []) =>
+    createValet({ ...good(), onError: (error) => errors.push(error), ...over });
+
+  it("passes for a setup that works, and then requests are served", async () => {
+    const valet = make({ upstream: UPSTREAM });
+    await expect(valet.check()).resolves.toBeUndefined();
+    expect((await valet.handle(jwksRequest())).status).toBe(200);
+  });
+
+  it("runs on the first request, and refuses to serve when keys cannot lock a pasted key", async () => {
+    // The readme's own mistake waiting to happen: an encryption secret read from an unset variable.
+    const errors: unknown[] = [];
+    const valet = make({ upstream: UPSTREAM, keys: localKeys({ signingKey }) }, errors);
+    const response = await valet.handle(jwksRequest());
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("encryptionSecret");
+    expect(String(errors[0])).toMatch(/self-check failed. keys cannot lock and open an API key.*encryptionSecret is not set/);
+    await expect(valet.check()).rejects.toThrow(/encryptionSecret is not set/);
+  });
+
+  it("does not ask for encryption from a setup that never locks anything", async () => {
+    const valet = make({ upstream: UPSTREAM, credential: async () => "k", keys: localKeys({ signingKey }) });
+    await expect(valet.check()).resolves.toBeUndefined();
+    await expect(make({ keys: localKeys({ signingKey }) }).check()).resolves.toBeUndefined();
+  });
+
+  it("catches keys that publish a different key from the one they sign with", async () => {
+    const other = localKeys({ signingKey: await generateSigningKey() });
+    const mismatched = { ...keys, jwks: () => other.jwks() };
+    await expect(make({ keys: mismatched }).check()).rejects.toThrow(/keys cannot sign a pass that keys\.jwks can verify/);
+  });
+
+  it("catches keys that would publish their private half", async () => {
+    const leaky = { ...keys, jwks: async () => ({ keys: [signingKey] }) };
+    await expect(make({ keys: leaky }).check()).rejects.toThrow(/returned a private key/);
+  });
+
+  it("catches keys that open a locked value for anyone", async () => {
+    const loose = { ...keys, seal: async (value: string) => `x${btoa(value)}`, open: async (sealed: string) => atob(sealed.slice(1)) };
+    await expect(make({ upstream: UPSTREAM, keys: loose }).check()).rejects.toThrow(/one person's key could be opened for another/);
+  });
+
+  it("catches storage that does not count, or answers undefined for what is not there", async () => {
+    const stuck = memoryStorage();
+    stuck.counters.increment = async () => 1;
+    await expect(make({ storage: stuck }).check()).rejects.toThrow(/counters\.increment returned 1 and then 1/);
+
+    const vague = memoryStorage();
+    vague.agents.find = (async () => undefined) as never;
+    await expect(make({ storage: vague }).check()).rejects.toThrow(/agents\.find must return null/);
+
+    const listless = memoryStorage();
+    listless.platforms.findByIssuer = (async () => null) as never;
+    await expect(make({ storage: listless }).check()).rejects.toThrow(/platforms\.findByIssuer must return a list/);
+
+    const down = memoryStorage();
+    down.counters.increment = async () => {
+      throw new Error("ResourceNotFoundException: table valet-prod not found");
+    };
+    await expect(make({ storage: down }).check()).rejects.toThrow(/storage does not behave as Valet needs: ResourceNotFoundException/);
+  });
+
+  it("catches a platform given a scope the API does not define, or Valet's own address", async () => {
+    const platform = { id: "acme", issuer: "https://agents.acme.test", keys: { discovery: "oauth" as const }, scopes: ["api.read", "api.admin"] };
+    await expect(make({ storage: memoryStorage({ platforms: [platform] }) }).check()).rejects.toThrow(/scopes names "api\.admin", which the API does not define/);
+    const self = { ...platform, issuer: ISSUER, scopes: ["api.read"] };
+    await expect(make({ storage: memoryStorage({ platforms: [self] }) }).check()).rejects.toThrow(/issuer is Valet's own address/);
+  });
+
+  it("catches providers listed when nobody can sign in to confirm one", async () => {
+    const providers = [{ issuer: "https://provider.acme.test", name: "Acme", keys: { discovery: "oidc" as const } }];
+    await expect(make({ storage: memoryStorage({ providers }) }).check()).rejects.toThrow(/there is no identity/);
+    await expect(make({ storage: memoryStorage({ providers }), identity: testIdentity }).check()).resolves.toBeUndefined();
+  });
+
+  it("catches an OpenAPI function that fails", async () => {
+    const openapi = async () => {
+      throw new Error("ENOENT: openapi.yaml");
+    };
+    await expect(make({ upstream: UPSTREAM, credential: async () => "k", openapi }).check()).rejects.toThrow(/OpenAPI document cannot be read: ENOENT/);
+  });
+
+  it("tries again a few seconds after a failure, so fixing the cause is enough", async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    const increment = storage.counters.increment;
+    storage.counters.increment = async () => {
+      throw new Error("table not ready");
+    };
+    const valet = make({ storage });
+    expect((await valet.handle(jwksRequest())).status).toBe(503);
+    storage.counters.increment = increment;
+    // Still within the pause: the failure is remembered, and storage is not hammered.
+    expect((await valet.handle(jwksRequest())).status).toBe(503);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect((await valet.handle(jwksRequest())).status).toBe(200);
+  });
+
+  it("can be turned off, for a Valet built for each request", async () => {
+    const errors: unknown[] = [];
+    const valet = make({ upstream: UPSTREAM, keys: localKeys({ signingKey }), selfCheck: false }, errors);
+    expect((await valet.handle(jwksRequest())).status).toBe(200);
+    expect(errors).toEqual([]);
+  });
+});

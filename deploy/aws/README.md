@@ -50,6 +50,8 @@ The two KMS keys are billed monthly whether or not Valet is used. Everything els
    npm run build:aws
    ```
 
+   The build ends by loading the function the way Lambda will. If `valet.config.json` has a mistake, such as a misspelled setting or the example address left in, it says so here and stops.
+
 3. Deploy it. With the [SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html):
 
    ```sh
@@ -71,6 +73,8 @@ The two KMS keys are billed monthly whether or not Valet is used. Everything els
    ```
 
 4. Read Valet's address from the stack's `Url` output. Agents call your API at that address followed by `/api`.
+
+5. Open `<Url>/.well-known/jwks.json`. On its first request Valet tests its keys and its table. If something is wrong, such as a permission the function lacks, every request gets a 503 and the reason is in the function's log, on a line that starts "Valet: the self-check failed".
 
 After changing `valet.config.json`, build and deploy again.
 

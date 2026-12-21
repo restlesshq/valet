@@ -3,14 +3,15 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import { setClientIp } from "./clientIp.js";
-import { isPrivateAddress } from "./trust.js";
+import { adapterOrigin, isPrivateAddress } from "./trust.js";
+import { optionalFunc, settingsOf, text } from "./validate.js";
 import type { Valet } from "./valet.js";
 
 export { adapterClientIp } from "./clientIp.js";
 
 export interface NodeListenerOptions {
-  /** The public origin, such as `https://valet.example.com`. The Host header is never trusted for it. */
-  origin: string;
+  /** Optional, and only as a check: Valet's address always comes from its own configuration. */
+  origin?: string;
   /** Told of a failure in the adapter itself. Failures inside Valet go to the config's `onError`. */
   onError?: (error: unknown) => void;
   /** Behind a proxy, the header that proxy sets with the caller's address, such as
@@ -31,8 +32,12 @@ function clientAddress(req: IncomingMessage, header: string | undefined): string
 }
 
 /** Turns a Valet into a listener for `http.createServer`, or a route in an existing Node app. */
-export function nodeListener(valet: Valet, options: NodeListenerOptions) {
-  const origin = new URL(options.origin).origin;
+export function nodeListener(valet: Valet, options: NodeListenerOptions = {}) {
+  settingsOf("nodeListener options", options, ["origin", "onError", "clientIpHeader"]);
+  optionalFunc("nodeListener options.onError", options.onError);
+  if (options.clientIpHeader !== undefined) text("nodeListener options.clientIpHeader", options.clientIpHeader);
+  const origin = adapterOrigin("nodeListener", valet, options.origin);
+  let warned = false;
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     let request: Request;
@@ -60,6 +65,13 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions) {
     try {
       const address = clientAddress(req, options.clientIpHeader);
       if (address) setClientIp(request, address);
+      else if (options.clientIpHeader && !warned) {
+        // Said once. Without the header every caller is nameless, and no per-address limit applies.
+        warned = true;
+        options.onError?.(
+          new Error(`Valet: nodeListener was told to read the caller's address from "${options.clientIpHeader}", and a request arrived without it. Is the proxy setting that header?`),
+        );
+      }
 
       const response = await valet.handle(request);
       res.statusCode = response.status;
