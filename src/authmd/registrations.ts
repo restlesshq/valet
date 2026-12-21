@@ -34,6 +34,12 @@ export async function providerRegistration(ctx: Context, issuer: string, subject
   return { id, existing };
 }
 
+/** True for a record made only to hold the time of a revocation. No agent has registered with
+ *  it, so it has no email, and nothing was ever issued on it. */
+export function isRevocationMarker(registration: Registration): boolean {
+  return registration.kind === "identity_assertion" && registration.claimEmail === undefined;
+}
+
 /** Lower-cased and trimmed, or null when it does not look like an email. */
 export function normalizeEmail(value: unknown): string | null {
   if (typeof value !== "string") return null;

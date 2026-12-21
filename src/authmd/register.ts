@@ -8,6 +8,7 @@ import {
   ID_JAG_TYPE,
   claimFor,
   grantableScopes,
+  isRevocationMarker,
   isSignedOut,
   mintIdentityAssertion,
   newRegistration,
@@ -134,6 +135,12 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     );
   }
 
+  // A sign-in cannot be later than the ID-JAG that reports it. Holding to that is what lets a
+  // revocation be forgotten in time: every ID-JAG from before it has a sign-in that goes stale.
+  if ((claims.auth_time as number) > claims.iat + skew) {
+    return profileError(400, "invalid_request", "The ID-JAG's auth_time is later than the ID-JAG itself. Mint a new one.");
+  }
+
   const { providerRegistrationsPerHourPerIp: perIp, providerRegistrationsPerHour: total } = ctx.limits;
   if (await overLimit(ctx, request, "provider", { windowSeconds: 3600, perIp, total })) return rateLimited();
 
@@ -171,8 +178,8 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
   const registration = existing ?? newRegistration(ctx, "identity_assertion", []);
   // Two first requests arriving together cannot each make one: the second create is refused.
   if (!existing) registration.id = id;
-  // A record that only held a revocation has no email yet. This is the first an agent made of it.
-  const isNew = registration.claimEmail === undefined;
+  // A record that only held a revocation counts as new: this is the first an agent has made of it.
+  const isNew = isRevocationMarker(registration);
   registration.provider = { issuer: provider.issuer, subject: claims.sub };
   registration.claimEmail = email;
 

@@ -4,7 +4,7 @@ import { BadRequest, json, readJwt } from "../http.js";
 import { AssertionError, peek, verifyTrustedEvent, type AssertionProblem } from "../jwt/assertion.js";
 import type { Provider } from "../storage.js";
 import { isRecord } from "../validate.js";
-import { ASSERTION_REVOKED_EVENT, newRegistration, providerRegistration } from "./registrations.js";
+import { ASSERTION_REVOKED_EVENT, isRevocationMarker, newRegistration, providerRegistration } from "./registrations.js";
 
 const EVENT_MEDIA_TYPE = "application/secevent+jwt";
 // An event carries no expiry. One older than this is refused, which bounds how long its ID is kept.
@@ -29,26 +29,34 @@ function refusalFor(problem: AssertionProblem, message: string): Response {
 /** End what was issued on a provider's word for one person: the assertion and every pass from it.
  *  The person's link stays, so a sign-in at the provider after `at` brings the agent back. */
 async function revokeIdentity(ctx: Context, provider: Provider, subject: string, at: number): Promise<void> {
-  const { id, existing: registration } = await providerRegistration(ctx, provider.issuer, subject);
+  const { id, existing } = await providerRegistration(ctx, provider.issuer, subject);
   const revokedAt = new Date(at * 1000);
-  if (!registration) {
-    // Nothing was issued for this person, but an ID-JAG minted before now may not have been
-    // presented yet. An empty registration holds the time, so that one is refused when it comes.
-    const marker = newRegistration(ctx, "identity_assertion", []);
-    await ctx.storage.registrations.create({ ...marker, id, provider: { issuer: provider.issuer, subject }, revokedAt });
-    return;
-  }
   // Already ended as of then, or later. A copy of an old event changes nothing.
-  if (registration.revokedAt && registration.revokedAt >= revokedAt) return;
+  if (existing?.revokedAt && existing.revokedAt >= revokedAt) return;
+
+  // With nothing issued for this person, an empty registration still holds the time, so that an
+  // ID-JAG minted before it and not yet presented is refused when it comes.
+  const registration = existing ?? { ...newRegistration(ctx, "identity_assertion", []), id, provider: { issuer: provider.issuer, subject } };
+  const issued = !isRevocationMarker(registration);
   registration.revokedAt = revokedAt;
-  // Passes and assertions name the epoch they were signed in, so raising it ends them all.
-  registration.epoch += 1;
-  // A claim token would hand out new ones, and a ceremony under way rests on the old sign-in.
-  delete registration.claimTokenHash;
-  delete registration.claimTokenExpiresAt;
-  delete registration.attempt;
-  await ctx.storage.registrations.save(registration);
-  ctx.emit({ type: "registration.revoked", registrationId: registration.id, issuer: provider.issuer });
+  if (!registration.claimedBy) {
+    // Storage may drop an unclaimed registration when it expires. This one has to outlast every
+    // ID-JAG from before the event, and the last of those dies when its sign-in is too old to count.
+    const { maxAuthAgeSeconds, maxAssertionSeconds, clockSkewSeconds } = ctx.lifetimes;
+    const keepUntil = new Date((at + Math.max(maxAuthAgeSeconds, maxAssertionSeconds) + 2 * clockSkewSeconds) * 1000);
+    if (!registration.expiresAt || registration.expiresAt < keepUntil) registration.expiresAt = keepUntil;
+  }
+  if (issued) {
+    // Passes and assertions name the epoch they were signed in, so raising it ends them all.
+    registration.epoch += 1;
+    // A claim token would hand out new ones, and a ceremony under way rests on the old sign-in.
+    delete registration.claimTokenHash;
+    delete registration.claimTokenExpiresAt;
+    delete registration.attempt;
+  }
+  await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));
+  // The owner is told only when something ended. A record that held nothing but a time is not news.
+  if (issued) ctx.emit({ type: "registration.revoked", registrationId: registration.id, issuer: provider.issuer });
 }
 
 /** POST /agent/event/notify (RFC 8935): a trusted provider reports what happened to a person there. */

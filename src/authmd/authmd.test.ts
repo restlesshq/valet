@@ -461,6 +461,16 @@ describe("ID-JAG registration", () => {
     }
   });
 
+  it("refuses an ID-JAG whose sign-in is later than the ID-JAG itself", async () => {
+    const t = start();
+    const now = t.clock.seconds();
+    const impossible = await idJag(t, { iat: now - 200, auth_time: now - 30 });
+    const json = await refused(await present(t, impossible), 400, "invalid_request");
+    expect(json.error_description).toMatch(/auth_time is later than the ID-JAG itself/);
+    // Within the allowance for two clocks that disagree, it is taken.
+    await refused(await present(t, await idJag(t, { iat: now - 60, auth_time: now - 30 })), 401, "interaction_required");
+  });
+
   it("checks freshness even for a pair it already trusts", async () => {
     const t = start();
     const stepUp = await body(await present(t, await idJag(t)));
@@ -930,6 +940,40 @@ describe("a provider's security events", () => {
     expect(t.events.filter((seen) => seen.type === "registration.created")).toHaveLength(1);
     expect((await t.approve(pending.claim, ALICE)).status).toBe(200);
     expect((await poll(t, pending.claim_token)).status).toBe(200);
+  });
+
+  it("keeps a revocation at least as long as an ID-JAG from before it could still be presented", async () => {
+    // A claim window far shorter than the hour an ID-JAG's sign-in may be old.
+    const t = setup({ identity: testIdentity, providers: trusted(), lifetimes: { claimWindowSeconds: 900, userCodeSeconds: 600 } });
+    const at = t.clock.seconds();
+    const outlasts = new Date((at + 3600) * 1000);
+
+    // For someone never met: the empty registration.
+    await notify(t, await event(t, { sub: "provider-user-9" }));
+    const marker = await t.storage.registrations.findByProvider(PROVIDER, "provider-user-9");
+    expect(marker!.expiresAt!.getTime()).toBeGreaterThan(outlasts.getTime());
+
+    // For a confirmation under way, whose own window closes in minutes.
+    const pending = await body(await present(t));
+    await notify(t, await event(t));
+    const stored = await t.storage.registrations.find(pending.registration_id);
+    expect(stored!.expiresAt!.getTime()).toBeGreaterThan(outlasts.getTime());
+
+    // Once claimed a registration is kept for good, so there is nothing to push back.
+    const { t: other, first } = await linked();
+    await notify(other, await event(other));
+    expect((await other.storage.registrations.find(first.registration_id))!.expiresAt).toBeUndefined();
+  });
+
+  it("tells the owner nothing about a record that only ever held a revocation", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    await notify(t, await event(t));
+    t.clock.advance(5);
+    const second = await event(t);
+    await notify(t, second);
+    expect(t.events).toEqual([]);
+    const marker = await t.storage.registrations.findByProvider(PROVIDER, "provider-user-1");
+    expect(marker).toMatchObject({ epoch: 0, revokedAt: new Date(t.clock.seconds() * 1000) });
   });
 
   it("will not let an ID-JAG from before a revocation create an account, where the owner allows that", async () => {
