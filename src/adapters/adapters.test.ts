@@ -59,7 +59,7 @@ describe("memoryStorage", () => {
 
   it("hands out copies, so a caller cannot change what is stored", async () => {
     const storage = memoryStorage();
-    await storage.registrations.create({ id: "reg_1", version: 0, kind: "anonymous", createdAt: new Date(), epoch: 0, scopes: ["a"] });
+    await storage.registrations.create({ id: "reg_1", issuer: "https://valet.example", version: 0, kind: "anonymous", createdAt: new Date(), epoch: 0, scopes: ["a"] });
     const copy = await storage.registrations.find("reg_1");
     copy!.scopes.push("b");
     expect((await storage.registrations.find("reg_1"))!.scopes).toEqual(["a"]);
@@ -68,8 +68,8 @@ describe("memoryStorage", () => {
   it("keeps agents apart by platform and subject together", async () => {
     const { agents } = memoryStorage();
     const at = new Date();
-    await agents.seen("one", "a:b", at);
-    await agents.seen("one:a", "b", at);
+    await agents.admit("one", "a:b", at);
+    await agents.admit("one:a", "b", at);
     expect(await agents.count("one")).toBe(1);
     expect(await agents.find("one", "b")).toBeNull();
   });

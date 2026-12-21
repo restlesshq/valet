@@ -1,5 +1,6 @@
 import type { Context } from "../config.js";
 import { base64url, randomBytes, randomCode, randomToken, sha256Hex } from "../encoding.js";
+import { personGeneration } from "../oauth/signins.js";
 import type { Registration, RegistrationKind } from "../storage.js";
 
 /** The `typ` header of an ID-JAG, and of the assertion Valet signs in return. */
@@ -24,8 +25,11 @@ export function endpoints(ctx: Pick<Context, "issuer">) {
 /** Lower-cased and trimmed, or null when it does not look like an email. */
 export function normalizeEmail(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const email = value.trim().toLowerCase();
+  // Only A to Z is folded. Folding all of Unicode would make two different mailboxes compare
+  // equal: the Kelvin sign, for one, lower-cases to a plain "k".
+  const email = value.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  if (/[\x00-\x1f\x7f]/.test(email)) return null;
   return email;
 }
 
@@ -35,10 +39,27 @@ export function isExpired(ctx: Pick<Context, "now">, registration: Registration)
   return !!registration.expiresAt && registration.expiresAt <= ctx.now();
 }
 
+/** True once the person who claimed this has been signed out of everything since. */
+export async function isSignedOut(ctx: Context, registration: Registration): Promise<boolean> {
+  if (!registration.claimedBy) return false;
+  return (await personGeneration(ctx, registration.claimedBy.id)) !== (registration.claimedGeneration ?? 0);
+}
+
+/** Mark a registration as claimed by this person, as of now. Older assertions and passes end. */
+export async function claimFor(ctx: Context, registration: Registration, person: { id: string; email: string }): Promise<void> {
+  registration.claimedBy = person;
+  registration.claimedAt = ctx.now();
+  registration.claimedGeneration = await personGeneration(ctx, person.id);
+  registration.epoch += 1;
+  delete registration.attempt;
+  delete registration.expiresAt;
+}
+
 export function newRegistration(ctx: Context, kind: RegistrationKind, scopes: string[]): Registration {
   const now = ctx.now();
   return {
     id: randomToken("reg", 16),
+    issuer: ctx.issuer,
     version: 0,
     kind,
     createdAt: now,
@@ -92,7 +113,8 @@ export async function mintIdentityAssertion(ctx: Context, registration: Registra
   const exp = now + ctx.lifetimes.identityAssertionSeconds;
   const claims: Record<string, unknown> = {
     iss: ctx.issuer,
-    aud: ctx.issuer,
+    // Addressed to the token endpoint, so a verifier that only checks `aud` never takes it for a pass.
+    aud: endpoints(ctx).token,
     sub: registration.id,
     jti: base64url(randomBytes(16)),
     iat: now,

@@ -68,16 +68,24 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
         for (const agent of agents.values()) if (agent.platformId === platformId) total++;
         return total;
       },
-      async seen(platformId, subject, at) {
+      async admit(platformId, subject, at, max) {
         const key = agentKey(platformId, subject);
         const existing = agents.get(key);
-        if (existing) existing.lastSeenAt = at;
-        else agents.set(key, { platformId, subject, firstSeenAt: at, lastSeenAt: at });
+        if (existing) {
+          existing.lastSeenAt = at;
+          return true;
+        }
+        // Nothing is awaited between the count and the insert, so the two are one step.
+        let total = 0;
+        for (const agent of agents.values()) if (agent.platformId === platformId) total++;
+        if (max !== undefined && total >= max) return false;
+        agents.set(key, { platformId, subject, firstSeenAt: at, lastSeenAt: at });
+        return true;
       },
     },
     registrations: {
       async create(registration) {
-        if (registrations.has(registration.id)) throw new Error("Registration already exists.");
+        if (registrations.has(registration.id)) throw new StaleWrite();
         registrations.set(registration.id, structuredClone(registration));
       },
       async find(id) {
@@ -139,7 +147,10 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
         for (const [name, counter] of counters) {
           if (counter.expiresAt <= current) counters.delete(name);
         }
-        const counter = counters.get(key) ?? { total: 0, expiresAt };
+        // A counter must outlive the moment it is made, or every caller would find it expired
+        // and start it again at one. So an expiry that has already passed is moved just ahead.
+        const soonest = new Date(current.getTime() + 1000);
+        const counter = counters.get(key) ?? { total: 0, expiresAt: expiresAt > soonest ? expiresAt : soonest };
         counter.total++;
         counters.set(key, counter);
         return counter.total;

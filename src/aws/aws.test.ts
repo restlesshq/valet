@@ -148,7 +148,6 @@ describe("a Valet on DynamoDB and KMS", () => {
     const code = new URL(decision.headers.get("location")!).searchParams.get("code")!;
     const exchange = { grant_type: "authorization_code", code, redirect_uri: agent.redirectUri, code_verifier: verifier };
     const tokens = await body(await t.token({ ...exchange, ...(await agent.assertion()) }));
-    expect((await body(await t.token({ ...exchange, ...(await agent.assertion()) }))).error).toBe("invalid_grant");
     const refreshed = await body(
       await t.token({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, ...(await agent.assertion()) }),
     );
@@ -162,12 +161,84 @@ describe("a Valet on DynamoDB and KMS", () => {
     expect(call.status).toBe(200);
     expect(seen).toEqual(["Bearer sk_pasted_key"]);
 
+    // The code is shown again: the table remembers it was used, and ends the sign-in it began.
+    expect((await body(await t.token({ ...exchange, ...(await agent.assertion()) }))).error).toBe("invalid_grant");
+    const after = await t.token({ grant_type: "refresh_token", refresh_token: refreshed.refresh_token, ...(await agent.assertion()) });
+    expect((await body(after)).error).toBe("invalid_grant");
+
     // Everything the table holds, and none of it is the key or anything that opens to it.
     const { ScanCommand } = await import("@aws-sdk/client-dynamodb");
     const items = JSON.stringify((await dynamo.client.send(new ScanCommand({ TableName: dynamo.table }))).Items);
     expect(items).not.toContain("sk_pasted");
     expect(items).not.toContain("kms1.");
     expect(items).not.toContain("credential#");
+  });
+});
+
+describe("the agent count on DynamoDB", () => {
+  it("starts from the agents already there, when they were added before the count was kept", async () => {
+    const { PutItemCommand } = await import("@aws-sdk/client-dynamodb");
+    const platform = `legacy-${crypto.randomUUID()}`;
+    // Two agent rows written the old way, with no count item beside them.
+    for (const subject of ["a", "b"]) {
+      await dynamo.client.send(
+        new PutItemCommand({ TableName: dynamo.table, Item: { pk: { S: `agents#${platform}` }, sk: { S: `old-${subject}` }, data: { S: "{}" } } }),
+      );
+    }
+    const storage = dynamoStorage({ client: dynamo.client, table: dynamo.table });
+    expect(await storage.agents.count(platform)).toBe(2);
+    // Already at a cap of two, so a new agent is refused instead of being let in as the first.
+    expect(await storage.agents.admit(platform, "new", new Date(), 2)).toBe(false);
+    expect(await storage.agents.admit(platform, "new", new Date(), 3)).toBe(true);
+    expect(await storage.agents.count(platform)).toBe(3);
+  });
+});
+
+describe("an ID-JAG registration on DynamoDB", () => {
+  it("is found again when the pointer to it has been removed before the row itself", async () => {
+    // DynamoDB removes expired items one by one, in no order. The row can outlive its pointer.
+    const { DeleteItemCommand, ScanCommand } = await import("@aws-sdk/client-dynamodb");
+    const provider = await makeSigner("https://provider.example");
+    let clock: Clock;
+    const t = setup({
+      storage: dynamoStorage({
+        client: dynamo.client,
+        table: dynamo.table,
+        providers: [{ issuer: provider.issuer, name: "Acme Assistant", keys: { jwks: provider.jwks } }],
+        now: () => clock.now(),
+      }),
+      identity: { current: async () => null, signInUrl: (returnTo) => returnTo },
+    });
+    clock = t.clock;
+    const present = async () =>
+      t.postJson("/agent/identity", {
+        type: "identity_assertion",
+        assertion_type: "urn:ietf:params:oauth:token-type:id-jag",
+        assertion: await provider.sign(
+          {
+            iss: provider.issuer,
+            sub: `person-${dynamo.table}`,
+            aud: ISSUER,
+            iat: t.clock.seconds(),
+            exp: t.clock.seconds() + 300,
+            jti: crypto.randomUUID(),
+            auth_time: t.clock.seconds() - 60,
+            email: "alice@example.com",
+            email_verified: true,
+          },
+          { typ: "oauth-id-jag+jwt" },
+        ),
+      });
+
+    const first = await body(await present());
+    const { Items = [] } = await dynamo.client.send(new ScanCommand({ TableName: dynamo.table }));
+    for (const item of Items.filter((entry) => entry.pk?.S?.startsWith("provider#"))) {
+      await dynamo.client.send(new DeleteItemCommand({ TableName: dynamo.table, Key: { pk: item.pk!, sk: item.sk! } }));
+    }
+    // Not a 503 that no retry could ever clear: the row is found by its ID and used again.
+    const second = await present();
+    expect(second.status).toBe(401);
+    expect((await body(second)).registration_id).toBe(first.registration_id);
   });
 });
 
@@ -186,22 +257,46 @@ describe("awsHandler", () => {
     scopes: [{ name: "api.read", description: "View your projects" }],
   };
 
-  it("uses the address API Gateway serves it on when none is configured", async () => {
-    const handler = awsHandler(config, { env: env(), dynamo: dynamo.client, kms: kms.client });
-    const metadata = read(await handler(event("/.well-known/oauth-authorization-server")));
-    expect(metadata.issuer).toBe("https://abc123.execute-api.us-east-1.amazonaws.com");
-    expect(metadata.authorization_endpoint).toBe("https://abc123.execute-api.us-east-1.amazonaws.com/oauth/authorize");
-    const jwks = read(await handler(event("/.well-known/jwks.json")));
-    expect(jwks.keys[0]).toMatchObject({ kty: "RSA", alg: "RS256" });
-  });
-
-  it("uses the configured address whatever domain the request arrived on", async () => {
+  it("takes its address from configuration, never from the event", async () => {
     const handler = awsHandler(config, {
       env: { ...env(), VALET_ISSUER: "https://valet.example.com" },
       dynamo: dynamo.client,
       kms: kms.client,
     });
-    expect(read(await handler(event("/.well-known/oauth-authorization-server"))).issuer).toBe("https://valet.example.com");
+    // A direct invoke can put any domain in an event. It must not become an issuer with our keys.
+    const forged = event("/.well-known/oauth-authorization-server");
+    forged.requestContext.domainName = "evil.example";
+    const metadata = read(await handler(forged));
+    expect(metadata.issuer).toBe("https://valet.example.com");
+    expect(metadata.authorization_endpoint).toBe("https://valet.example.com/oauth/authorize");
+    expect(read(await handler(event("/.well-known/jwks.json"))).keys[0]).toMatchObject({ kty: "RSA", alg: "RS256" });
+  });
+
+  it("will not start without an address", () => {
+    expect(() => awsHandler(config, { env: env(), dynamo: dynamo.client, kms: kms.client })).toThrow(/VALET_ISSUER/);
+  });
+
+  it("logs an error's name, message and stack, and nothing the error object carries", async () => {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (line: string) => void lines.push(line);
+    try {
+      const handler = awsHandler(config, {
+        env: { ...env(), VALET_ISSUER: "https://valet.example.com" },
+        dynamo: dynamo.client,
+        kms: kms.client,
+        extend: (base) => {
+          // An error like one an HTTP client throws, with the request that failed attached.
+          base.onError!(Object.assign(new Error("upstream said no"), { config: { headers: { Authorization: "Bearer sk_live_secret" } } }));
+          return base;
+        },
+      });
+      await handler(event("/.well-known/jwks.json"));
+    } finally {
+      console.error = original;
+    }
+    expect(lines.join("\n")).toContain("upstream said no");
+    expect(lines.join("\n")).not.toContain("sk_live_secret");
   });
 
   it("issues a WAG token to an agent of a platform named in the config file", async () => {
@@ -229,7 +324,7 @@ describe("awsHandler", () => {
 
   it("lets the owner add what a file cannot hold", async () => {
     const handler = awsHandler(config, {
-      env: env(),
+      env: { ...env(), VALET_ISSUER: "https://valet.example.com" },
       dynamo: dynamo.client,
       kms: kms.client,
       extend: (base) => ({ ...base, credential: async () => "sk_owner_key" }),

@@ -15,6 +15,8 @@ function parse(url: unknown): URL | null {
 }
 
 const isLoopbackHttp = (url: URL) => url.protocol === "http:" && isLoopbackHost(url.hostname);
+// For a redirect, only the address itself. The name "localhost" can be made to resolve elsewhere.
+const isLoopbackRedirect = (url: URL) => url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "[::1]");
 
 /** True for a URL `client_id`. `allowLoopback` takes http on this machine, for a local test agent. */
 export function isAgentClientId(clientId: string, allowLoopback = false): boolean {
@@ -34,7 +36,7 @@ export async function resolveAgentClient(clientId: string, fetchJson: FetchAgent
   const uris = Array.isArray(metadata.redirect_uris) ? metadata.redirect_uris : [];
   const allowed = (raw: unknown) => {
     const url = parse(raw);
-    return !!url && ((url.protocol === "https:" && url.hostname === host) || isLoopbackHttp(url));
+    return !!url && ((url.protocol === "https:" && url.hostname === host) || isLoopbackRedirect(url));
   };
   if (uris.length === 0 || !uris.every(allowed)) {
     throw new Error("redirect_uris must be https on the client_id's domain, or loopback http");
@@ -46,12 +48,12 @@ export async function resolveAgentClient(clientId: string, fetchJson: FetchAgent
 export function redirectUriAllowed(client: Pick<AgentClient, "redirectUris">, redirectUri: string): boolean {
   if (client.redirectUris.includes(redirectUri)) return true;
   const wanted = parse(redirectUri);
-  if (!wanted || !isLoopbackHttp(wanted)) return false;
+  if (!wanted || !isLoopbackRedirect(wanted)) return false;
   return client.redirectUris.some((raw) => {
     const entry = parse(raw);
     return (
       !!entry &&
-      isLoopbackHttp(entry) &&
+      isLoopbackRedirect(entry) &&
       entry.hostname === wanted.hostname &&
       entry.pathname === wanted.pathname &&
       entry.search === wanted.search

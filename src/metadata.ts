@@ -57,7 +57,8 @@ export function metadata(ctx: Context): Record<string, unknown> {
 /** The protected resource metadata (RFC 9728): how an agent that met a 401 finds the issuer. */
 export function resourceMetadata(ctx: Context): Record<string, unknown> {
   return {
-    resource: ctx.resource,
+    // This document describes the host it is served from, so the resource is the issuer (Poppy 3.2).
+    resource: ctx.issuer,
     resource_name: ctx.name,
     authorization_servers: [ctx.issuer],
     scopes_supported: ctx.scopes.map((scope) => scope.name),

@@ -1,7 +1,8 @@
+import { guardedFetch } from "guarded-fetch";
 import { createLocalJWKSet, createRemoteJWKSet, customFetch, type JWTVerifyGetKey } from "jose";
 
 import type { IssuerKeys } from "../storage.js";
-import { isSecureUrl } from "../trust.js";
+import { isLoopbackHost, isSecureUrl } from "../trust.js";
 
 /** Thrown when a trusted issuer's keys cannot be fetched right now. */
 export class KeysUnavailable extends Error {}
@@ -26,7 +27,23 @@ export function metadataUrl(issuer: string, kind: "oauth" | "oidc"): string {
   return `${url.origin}/.well-known/oauth-authorization-server${path}`;
 }
 
-export function createKeyCache(fetchImpl: typeof fetch = fetch): KeyCache {
+/** A fetch for issuer keys that refuses private addresses, plain http and redirects. A key URL
+ *  can come from an issuer's own metadata, so it is not assumed to point somewhere harmless. */
+export function guardedKeyFetch(allowLoopback = false): typeof fetch {
+  return (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    // A local test issuer is the one exception, and only when Valet itself is running locally.
+    if (allowLoopback && isLoopbackHost(url.hostname)) return fetch(url, init);
+    return guardedFetch(url, {
+      headers: init.headers as Record<string, string> | undefined,
+      httpsOnly: true,
+      redirect: "manual",
+      timeoutMs: FETCH_TIMEOUT_MS,
+    });
+  }) as typeof fetch;
+}
+
+export function createKeyCache(fetchImpl: typeof fetch = guardedKeyFetch()): KeyCache {
   const remote = new Map<string, JWTVerifyGetKey>();
   const discovered = new Map<string, Discovered>();
 
@@ -46,9 +63,10 @@ export function createKeyCache(fetchImpl: typeof fetch = fetch): KeyCache {
   const discover = async (issuer: string, kind: "oauth" | "oidc"): Promise<string> => {
     const response = await fetchImpl(metadataUrl(issuer, kind), {
       headers: { accept: "application/json" },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
+    // With redirects handed back and not followed, one arrives here as a status that is not 200.
     if (response.status !== 200) throw new KeysUnavailable("The issuer's metadata did not load.");
     const text = await response.text();
     if (text.length > METADATA_MAX_BYTES) throw new KeysUnavailable("The issuer's metadata is too large.");

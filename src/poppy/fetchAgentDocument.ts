@@ -10,15 +10,18 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 /** Failures are cached briefly, so a junk URL cannot make us hit its host on every request. */
 const FAILURE_TTL_MS = 30 * 1000;
 const CACHE_MAX = 200;
+const REFETCH_INTERVAL_MS = 30 * 1000;
 
 export class AgentDocumentError extends Error {}
 
 export interface AgentFetcherOptions {
   /** Let a local test agent serve its documents over http on this machine. Never in production. */
   allowLoopback?: boolean;
+  /** The shortest gap between two fetches of one URL, however often a fresh look is asked for. */
+  refetchIntervalMs?: number;
 }
 
-type Entry = { until: number; value?: unknown; error?: string };
+type Entry = { until: number; fetchedAt: number; value?: unknown; error?: string };
 
 /** What a refused or failed fetch is reported as. Any other code becomes "fetch failed". */
 const REASONS: Record<string, string> = {
@@ -71,23 +74,32 @@ async function fetchUncached(rawUrl: string, allowLoopback: boolean): Promise<un
 /** Builds the fetcher for a Personal Agent's documents. The agent chose the URL, so: https only,
  *  no redirects, public addresses (checked again at connect), a size cap and one deadline. */
 export function createAgentFetcher(options: AgentFetcherOptions = {}): FetchAgentJson {
+  const { allowLoopback = false, refetchIntervalMs = REFETCH_INTERVAL_MS } = options;
   const cache = new Map<string, Entry>();
 
-  return async (rawUrl, { fresh = false } = {}) => {
+  return async (rawUrl, asked = {}) => {
     const hit = cache.get(rawUrl);
+    // Anyone can ask for a fresh look with a made-up kid. It is granted at most once per interval,
+    // or Valet could be made to hammer an agent's host.
+    const fresh = !!asked.fresh && !asked.cachedOnly && !(hit && Date.now() - hit.fetchedAt < refetchIntervalMs);
     if (hit && Date.now() < hit.until && !(fresh && hit.error === undefined)) {
       if (hit.error !== undefined) throw new AgentDocumentError(hit.error);
       return hit.value;
     }
+    if (asked.cachedOnly) throw new AgentDocumentError("not fetched: this caller may not cause a fetch right now");
 
     let entry: Entry;
     try {
-      entry = { until: Date.now() + CACHE_TTL_MS, value: await fetchUncached(rawUrl, !!options.allowLoopback) };
+      const value = await fetchUncached(rawUrl, allowLoopback);
+      entry = { until: Date.now() + CACHE_TTL_MS, fetchedAt: Date.now(), value };
     } catch (error) {
       const message = error instanceof Error ? error.message : "fetch failed";
       // Anyone can force a fresh refetch with a made-up kid. Its failure must not evict keys that work.
-      if (fresh && hit && hit.error === undefined && Date.now() < hit.until) throw new AgentDocumentError(message);
-      entry = { until: Date.now() + FAILURE_TTL_MS, error: message };
+      if (fresh && hit && hit.error === undefined && Date.now() < hit.until) {
+        hit.fetchedAt = Date.now();
+        throw new AgentDocumentError(message);
+      }
+      entry = { until: Date.now() + FAILURE_TTL_MS, fetchedAt: Date.now(), error: message };
     }
     // Drop the oldest entry, never the whole cache: junk URLs must not evict every real agent.
     cache.delete(rawUrl);

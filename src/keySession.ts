@@ -14,6 +14,9 @@ function cookieName(ctx: Pick<Context, "local">): string {
   return ctx.local ? "valet_session" : "__Host-valet_session";
 }
 
+/** Addressed to the consent page alone, so the cookie is never taken for a pass anywhere else. */
+const sessionAudience = (ctx: Pick<Context, "issuer">) => `${ctx.issuer}/oauth/authorize`;
+
 /** Who is approving under key sign-in. `isNew` means this browser has not been seen before. */
 export interface KeyApprover {
   person: Person;
@@ -41,7 +44,7 @@ export async function keyApprover(ctx: Context, request: Request): Promise<KeyAp
         algorithms: ALGORITHMS,
         typ: SESSION_TYPE,
         issuer: ctx.issuer,
-        audience: ctx.issuer,
+        audience: sessionAudience(ctx),
         requiredClaims: ["sub", "exp"],
         currentDate: ctx.now(),
       });
@@ -62,7 +65,7 @@ export async function keySessionCookie(ctx: Context, personId: string, key: Carr
   const now = ctx.nowSeconds();
   const seconds = ctx.lifetimes.keySessionSeconds;
   const jwt = await ctx.keys.signJwt(
-    { iss: ctx.issuer, aud: ctx.issuer, sub: personId, iat: now, exp: now + seconds, key: key.sealed, hint: key.hint },
+    { iss: ctx.issuer, aud: sessionAudience(ctx), sub: personId, iat: now, exp: now + seconds, key: key.sealed, hint: key.hint },
     { typ: SESSION_TYPE },
   );
   // `__Host-` requires the whole host as the path, and no Domain.

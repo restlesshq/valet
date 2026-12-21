@@ -6,9 +6,11 @@ import { StaleWrite, type Registration, type Storage } from "../storage.js";
 export function storageContract(name: string, make: () => Promise<{ storage: Storage; advance(seconds: number): void }>) {
   const later = (seconds: number) => new Date(Date.parse("2026-12-19T12:00:00Z") + seconds * 1000);
   const unique = () => crypto.randomUUID();
+  const ISSUER = "https://valet.example";
 
   const registration = (over: Partial<Registration> = {}): Registration => ({
     id: `reg_${unique()}`,
+    issuer: ISSUER,
     version: 0,
     kind: "service_auth",
     createdAt: later(0),
@@ -44,6 +46,9 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       const codeHash = unique();
       const code = {
         codeHash,
+        issuer: ISSUER,
+        family: "f1",
+        generation: { person: 0, client: 0 },
         clientId: "https://agent.example/agent.json",
         person: { id: "p1", email: "alice@example.com" },
         scopes: ["api.read"],
@@ -60,7 +65,7 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
 
     it("keeps a refresh token until it is taken, dates and optional fields intact", async () => {
       const { storage } = await make();
-      const token = { tokenHash: unique(), clientId: "c", person: { id: "p1" }, scopes: ["a", "b"], resource: "https://r/", expiresAt: later(3600) };
+      const token = { tokenHash: unique(), issuer: ISSUER, family: "f1", generation: { person: 0, client: 0 }, clientId: "c", person: { id: "p1" }, scopes: ["a", "b"], resource: "https://r/", expiresAt: later(3600) };
       await storage.grants.createRefreshToken(token);
       const found = await storage.grants.findRefreshToken(token.tokenHash);
       expect(found).toEqual(token);
@@ -129,6 +134,17 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       expect((await storage.registrations.find(stored.id))!.version).toBe(3);
     });
 
+    it("keeps counting a counter made in the last moment before its expiry, or already past it", async () => {
+      // Otherwise something used once could be used again and again in its final second.
+      const { storage } = await make();
+      for (const expiry of [later(0.2), later(0), later(-5)]) {
+        const key = unique();
+        expect(await storage.counters.increment(key, expiry)).toBe(1);
+        expect(await storage.counters.increment(key, expiry)).toBe(2);
+        expect(await storage.counters.read(key)).toBe(2);
+      }
+    });
+
     it("starts a counter again once it has expired", async () => {
       const { storage, advance } = await make();
       const key = unique();
@@ -151,10 +167,10 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
     it("keeps agents by platform and subject together, and counts them per platform", async () => {
       const { storage } = await make();
       const [one, two] = [`p${unique()}`, `p${unique()}`];
-      await storage.agents.seen(one, "agent/1", later(0));
-      await storage.agents.seen(one, "agent/1", later(60));
-      await storage.agents.seen(one, "agent/2", later(0));
-      await storage.agents.seen(two, "agent/1", later(0));
+      await storage.agents.admit(one, "agent/1", later(0));
+      await storage.agents.admit(one, "agent/1", later(60));
+      await storage.agents.admit(one, "agent/2", later(0));
+      await storage.agents.admit(two, "agent/1", later(0));
       expect(await storage.agents.count(one)).toBe(2);
       expect(await storage.agents.count(two)).toBe(1);
       expect(await storage.agents.find(one, "agent/1")).toEqual({
@@ -166,12 +182,48 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       expect(await storage.agents.find(two, "agent/2")).toBeNull();
     });
 
+    it("holds a platform to its cap when many new agents arrive together", async () => {
+      const { storage } = await make();
+      const platform = `p${unique()}`;
+      const admitted = await Promise.all(
+        Array.from({ length: 12 }, (_, i) => storage.agents.admit(platform, `agent-${i}`, later(0), 2)),
+      );
+      expect(admitted.filter(Boolean)).toHaveLength(2);
+      expect(await storage.agents.count(platform)).toBe(2);
+    });
+
+    it("counts one agent once however many of its requests arrive together, and knows it afterwards", async () => {
+      const { storage } = await make();
+      const platform = `p${unique()}`;
+      const same = await Promise.all(Array.from({ length: 6 }, () => storage.agents.admit(platform, "agent-1", later(0), 1)));
+      expect(same.every(Boolean)).toBe(true);
+      expect(await storage.agents.count(platform)).toBe(1);
+      // Full for anyone new, and still open to the agent it knows.
+      expect(await storage.agents.admit(platform, "agent-2", later(0), 1)).toBe(false);
+      expect(await storage.agents.admit(platform, "agent-1", later(60), 1)).toBe(true);
+      expect((await storage.agents.find(platform, "agent-1"))?.lastSeenAt).toEqual(later(60));
+    });
+
+    it("lets new agents in again when the cap is raised, however many were refused before", async () => {
+      const { storage } = await make();
+      const platform = `p${unique()}`;
+      expect(await storage.agents.admit(platform, "agent-1", later(0), 1)).toBe(true);
+      for (let i = 0; i < 20; i++) expect(await storage.agents.admit(platform, `refused-${i}`, later(0), 1)).toBe(false);
+      expect(await storage.agents.admit(platform, "agent-2", later(0), 3)).toBe(true);
+      expect(await storage.agents.admit(platform, "agent-3", later(0), 3)).toBe(true);
+      expect(await storage.agents.admit(platform, "agent-4", later(0), 3)).toBe(false);
+      expect(await storage.agents.count(platform)).toBe(3);
+      // With no cap, everyone is let in and still counted.
+      expect(await storage.agents.admit(platform, "agent-5", later(0))).toBe(true);
+      expect(await storage.agents.count(platform)).toBe(4);
+    });
+
     it("keeps one stored credential per owner, until it is deleted", async () => {
       const { storage } = await make();
       const owner = `user ${unique()}`;
-      await storage.credentials.save({ owner, sealed: "s1", hint: "1234", updatedAt: later(0) });
-      await storage.credentials.save({ owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
-      expect(await storage.credentials.find(owner)).toEqual({ owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
+      await storage.credentials.save({ issuer: ISSUER, owner, sealed: "s1", hint: "1234", updatedAt: later(0) });
+      await storage.credentials.save({ issuer: ISSUER, owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
+      expect(await storage.credentials.find(owner)).toEqual({ issuer: ISSUER, owner, sealed: "s2", hint: "5678", updatedAt: later(60) });
       await storage.credentials.delete(owner);
       expect(await storage.credentials.find(owner)).toBeNull();
     });

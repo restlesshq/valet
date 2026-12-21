@@ -129,6 +129,31 @@ describe("configuration", () => {
     expect(() => createValet({ ...base, issuer: "http://localhost:4000" })).not.toThrow();
   });
 
+  it("caps how long a pass can live, since one cannot be taken back", () => {
+    const make = (accessTokenSeconds: number) => createValet({ ...base, issuer: ISSUER, lifetimes: { accessTokenSeconds } });
+    expect(() => make(3600)).not.toThrow();
+    expect(() => make(3601)).toThrow(/accessTokenSeconds/);
+    expect(() => make(0)).toThrow(/accessTokenSeconds/);
+  });
+
+  it("refuses a setting that is not a real, positive number", () => {
+    // Left as NaN or undefined, each of these would quietly turn a check off.
+    const withLifetime = (value: unknown) => createValet({ ...base, issuer: ISSUER, lifetimes: { authCodeSeconds: value as number } });
+    for (const value of [undefined, NaN, Infinity, 0, -1, "60", null]) expect(() => withLifetime(value)).toThrow(/authCodeSeconds/);
+    expect(() => withLifetime(120)).not.toThrow();
+    const withLimit = (value: unknown) => createValet({ ...base, issuer: ISSUER, limits: { userCodeAttempts: value as number } });
+    for (const value of [undefined, NaN, 0]) expect(() => withLimit(value)).toThrow(/userCodeAttempts/);
+    expect(() => createValet({ ...base, issuer: ISSUER, lifetimes: { acessTokenSeconds: 60 } as never })).toThrow(/not a setting/);
+  });
+
+  it("wants the issuer written the way everyone will compare it, and a resource that is a URL", () => {
+    expect(() => createValet({ ...base, issuer: "HTTP://localhost:8080" })).toThrow(/http:\/\/localhost:8080/);
+    expect(() => createValet({ ...base, issuer: "https://Valet.Example" })).toThrow(/https:\/\/valet\.example/);
+    expect(() => createValet({ ...base, issuer: "https://valet.example:443" })).toThrow(/URL parser/);
+    expect(() => createValet({ ...base, issuer: ISSUER, resource: "" })).toThrow(/resource/);
+    expect(() => createValet({ ...base, issuer: ISSUER, resource: "the api" })).toThrow(/resource/);
+  });
+
   it("wants scopes it can put in a token", () => {
     expect(() => createValet({ ...base, issuer: ISSUER, scopes: [] })).toThrow(/scope/);
     expect(() => createValet({ ...base, issuer: ISSUER, scopes: [{ name: "has space", description: "x" }] })).toThrow(/scope/);

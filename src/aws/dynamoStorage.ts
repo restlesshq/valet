@@ -23,6 +23,8 @@ export interface DynamoStorageOptions {
 }
 
 const SK = "-";
+/** Sorts apart from every agent, whose sort key is a hex digest. */
+const COUNT_SK = "#count";
 // DynamoDB removes expired items late, sometimes by days. This only bounds what is kept, and
 // every expiry that matters is checked again by the code that reads the record.
 const KEEP_AFTER_EXPIRY_SECONDS = 3600;
@@ -99,7 +101,7 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         }),
       );
     } catch (error) {
-      if (expected !== null && error instanceof ConditionalCheckFailedException) throw new StaleWrite();
+      if (error instanceof ConditionalCheckFailedException) throw new StaleWrite();
       throw error;
     }
     const pointerExpires = expires ?? registration.claimTokenExpiresAt;
@@ -112,6 +114,40 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
     const pointer = await get<{ id: string }>(pk);
     const registration = pointer ? await get<Registration>(`reg#${pointer.id}`) : null;
     return registration && matches(registration) ? registration : null;
+  }
+
+  /** The number of agents a platform has, kept as one item beside them. */
+  async function readCount(platformId: string): Promise<number> {
+    const pk = `agents#${platformId}`;
+    const { Item } = await db.send(new GetCommand({ TableName, Key: { pk, sk: COUNT_SK }, ConsistentRead: true }));
+    if (Item) return Number(Item.total ?? 0);
+    // No count yet. Agents may be there from before it was kept, so it starts from the rows.
+    let total = 0;
+    let start: Record<string, unknown> | undefined;
+    do {
+      const page = await db.send(
+        new QueryCommand({
+          TableName,
+          KeyConditionExpression: "pk = :pk",
+          ExpressionAttributeValues: { ":pk": pk },
+          Select: "COUNT",
+          ConsistentRead: true,
+          ExclusiveStartKey: start,
+        }),
+      );
+      total += page.Count ?? 0;
+      start = page.LastEvaluatedKey;
+    } while (start);
+    try {
+      await db.send(
+        new PutCommand({ TableName, Item: { pk, sk: COUNT_SK, total }, ConditionExpression: "attribute_not_exists(pk)" }),
+      );
+    } catch (error) {
+      // Another request wrote it first. Theirs stands.
+      if (!(error instanceof ConditionalCheckFailedException)) throw error;
+      return readCount(platformId);
+    }
+    return total;
   }
 
   return {
@@ -130,29 +166,55 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         return get<Agent>(`agents#${platformId}`, await sha256Hex(subject));
       },
       async count(platformId) {
-        let total = 0;
-        let start: Record<string, unknown> | undefined;
-        do {
-          const page = await db.send(
-            new QueryCommand({
-              TableName,
-              KeyConditionExpression: "pk = :pk",
-              ExpressionAttributeValues: { ":pk": `agents#${platformId}` },
-              Select: "COUNT",
-              ConsistentRead: true,
-              ExclusiveStartKey: start,
-            }),
-          );
-          total += page.Count ?? 0;
-          start = page.LastEvaluatedKey;
-        } while (start);
-        return total;
+        return readCount(platformId);
       },
-      async seen(platformId, subject, at) {
+      async admit(platformId, subject, at, max) {
         const key = { pk: `agents#${platformId}`, sk: await sha256Hex(subject) };
         const existing = await get<Agent>(key.pk, key.sk);
-        const agent: Agent = { platformId, subject, firstSeenAt: existing?.firstSeenAt ?? at, lastSeenAt: at };
-        await db.send(new PutCommand({ TableName, Item: { ...key, data: encode(agent) } }));
+        if (existing) {
+          const seen: Agent = { ...existing, lastSeenAt: at };
+          await db.send(new PutCommand({ TableName, Item: { ...key, data: encode(seen) } }));
+          return true;
+        }
+        // A new agent takes a place in the count first, and the count refuses to pass the cap.
+        // That one conditional write is what holds the cap when many arrive together.
+        await readCount(platformId);
+        const countKey = { pk: key.pk, sk: COUNT_SK };
+        try {
+          await db.send(
+            new UpdateCommand({
+              TableName,
+              Key: countKey,
+              UpdateExpression: "ADD #total :one",
+              ...(max === undefined ? {} : { ConditionExpression: "attribute_not_exists(#total) OR #total < :max" }),
+              ExpressionAttributeNames: { "#total": "total" },
+              ExpressionAttributeValues: { ":one": 1, ...(max === undefined ? {} : { ":max": max }) },
+            }),
+          );
+        } catch (error) {
+          if (!(error instanceof ConditionalCheckFailedException)) throw error;
+          // Full. Unless this same agent got in a moment ago, on another request.
+          return (await get<Agent>(key.pk, key.sk)) !== null;
+        }
+        try {
+          const agent: Agent = { platformId, subject, firstSeenAt: at, lastSeenAt: at };
+          await db.send(
+            new PutCommand({ TableName, Item: { ...key, data: encode(agent) }, ConditionExpression: "attribute_not_exists(pk)" }),
+          );
+        } catch (error) {
+          if (!(error instanceof ConditionalCheckFailedException)) throw error;
+          // Another request added this agent first. The place taken for it here is given back.
+          await db.send(
+            new UpdateCommand({
+              TableName,
+              Key: countKey,
+              UpdateExpression: "ADD #total :minus",
+              ExpressionAttributeNames: { "#total": "total" },
+              ExpressionAttributeValues: { ":minus": -1 },
+            }),
+          );
+        }
+        return true;
       },
     },
     registrations: {
@@ -220,8 +282,10 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
       async increment(key, expiresAt) {
         const Key = { pk: `counter#${key}`, sk: SK };
         const names = { "#total": "total", "#expires": "expires" };
-        const expires = Math.floor(expiresAt.getTime() / 1000);
+        // Whole seconds, rounded so that a counter always outlives the second it is made in.
+        // One that looked expired at once would be started again by every caller and never count.
         const current = Math.floor(now().getTime() / 1000);
+        const expires = Math.max(Math.ceil(expiresAt.getTime() / 1000), current + 1);
         // DynamoDB removes an expired counter late, so one found expired is started again here.
         // Each step is a single conditional request, and a lost race simply goes round again.
         for (let attempt = 0; attempt < 5; attempt++) {
@@ -263,7 +327,7 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         const { Item } = await db.send(
           new GetCommand({ TableName, Key: { pk: `counter#${key}`, sk: SK }, ConsistentRead: true }),
         );
-        if (!Item || Number(Item.expires) * 1000 <= now().getTime()) return 0;
+        if (!Item || Number(Item.expires) <= Math.floor(now().getTime() / 1000)) return 0;
         return Number(Item.total ?? 0);
       },
     },

@@ -50,7 +50,8 @@ export interface ClaimAttempt {
   expiresAt: Date;
 }
 
-/** Thrown by `save` when the stored record changed after this copy of it was read. */
+/** Thrown by `save` when the stored record changed after this copy was read, and by `create`
+ *  when the record already exists. Either way another request got there first. */
 export class StaleWrite extends Error {
   constructor() {
     super("The record changed since it was read.");
@@ -60,6 +61,8 @@ export class StaleWrite extends Error {
 /** An auth.md registration: one agent, and the person it acts for once claimed. */
 export interface Registration {
   id: string;
+  /** The Valet issuer this belongs to. It is never honored at another. */
+  issuer: string;
   /** Raised by storage on every save. A save of a copy with an older number is refused. */
   version: number;
   kind: RegistrationKind;
@@ -79,16 +82,24 @@ export interface Registration {
   provider?: { issuer: string; subject: string };
   claimedBy?: { id: string; email: string };
   claimedAt?: Date;
+  /** How many times the person had been signed out of everything when they claimed this. */
+  claimedGeneration?: number;
 }
 
 /** What a person approved for one agent when it signed in (Poppy). */
 export interface Grant {
+  /** The Valet issuer that made this grant. It is never honored at another. */
+  issuer: string;
   /** The agent's `client_id`: the URL of its metadata. */
   clientId: string;
   person: { id: string; email?: string };
   scopes: string[];
   /** The one resource the sign-in named. Absent when it covers every resource. */
   resource?: string;
+  /** Shared by the code, every refresh token and every pass that came from one approval. */
+  family: string;
+  /** Sign-out-everywhere counts for the person and the agent when this was approved. */
+  generation: { person: number; client: number };
   expiresAt: Date;
 }
 
@@ -117,6 +128,8 @@ export interface GrantStore {
 
 /** A person's API key for the API, encrypted before it gets here. */
 export interface StoredCredential {
+  /** The Valet issuer this key was stored under. */
+  issuer: string;
   /** The person's ID from the identity plug-in. */
   owner: string;
   sealed: string;
@@ -144,12 +157,15 @@ export interface ProviderStore {
 
 export interface AgentStore {
   find(platformId: string, subject: string): Promise<Agent | null>;
+  /** For an owner's own screens. Valet does not call it: `admit` does the counting that matters. */
   count(platformId: string): Promise<number>;
-  /** Create the record, or move `lastSeenAt` on the one that exists. */
-  seen(platformId: string, subject: string, at: Date): Promise<void>;
+  /** Note that an agent was seen, adding it if it is new. A new one is added only while the
+   *  platform has fewer than `max`, and that check and the adding must be one atomic step. */
+  admit(platformId: string, subject: string, at: Date, max?: number): Promise<boolean>;
 }
 
 export interface RegistrationStore {
+  /** Throws `StaleWrite` if a registration with this ID exists. */
   create(registration: Registration): Promise<void>;
   find(id: string): Promise<Registration | null>;
   findByClaimToken(hash: string): Promise<Registration | null>;

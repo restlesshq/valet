@@ -1,11 +1,12 @@
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_FORM_PARAMETERS = 100;
 
 const NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
 
 export function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json", ...NO_STORE, ...headers },
+    headers: { "content-type": "application/json", "x-content-type-options": "nosniff", ...NO_STORE, ...headers },
   });
 }
 
@@ -59,10 +60,16 @@ export async function readForm(request: Request, repeatable: string[] = []): Pro
     throw new BadRequest("The body must be application/x-www-form-urlencoded.");
   }
   const form = new URLSearchParams(await readText(request));
-  for (const name of new Set(form.keys())) {
-    if (!repeatable.includes(name) && form.getAll(name).length > 1) {
-      throw new BadRequest(`The parameter "${name}" was sent more than once.`);
+  // One pass. Asking the form about each name in turn is slow enough, with thousands of
+  // names in one small body, to stall every other request.
+  const seen = new Set<string>();
+  let count = 0;
+  for (const name of form.keys()) {
+    if (++count > MAX_FORM_PARAMETERS) throw new BadRequest("The request has too many parameters.");
+    if (seen.has(name) && !repeatable.includes(name)) {
+      throw new BadRequest("A parameter was sent more than once.");
     }
+    seen.add(name);
   }
   return form;
 }

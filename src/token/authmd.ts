@@ -1,6 +1,6 @@
 import { createLocalJWKSet } from "jose";
 
-import { ID_JAG_TYPE, endpoints, isExpired, mintIdentityAssertion } from "../authmd/registrations.js";
+import { ID_JAG_TYPE, endpoints, isExpired, isSignedOut, mintIdentityAssertion } from "../authmd/registrations.js";
 import type { Context } from "../config.js";
 import { sha256Hex } from "../encoding.js";
 import { oauthError, splitScope } from "../http.js";
@@ -19,7 +19,7 @@ export async function identityAssertionGrant(ctx: Context, form: URLSearchParams
   try {
     claims = await verifyWithKeys(ctx, form.get("assertion")!, createLocalJWKSet(await ctx.keys.jwks()), {
       issuer: ctx.issuer,
-      audiences: [ctx.issuer],
+      audiences: [endpoints(ctx).token],
       singleAudience: true,
       types: [ID_JAG_TYPE],
       maxSeconds: ctx.lifetimes.identityAssertionSeconds,
@@ -36,6 +36,9 @@ export async function identityAssertionGrant(ctx: Context, form: URLSearchParams
   // A claim raises the epoch, so an assertion from before it cannot pick up the new scopes.
   if (claims.epoch !== registration.epoch) {
     return oauthError("invalid_grant", `A newer identity assertion has replaced this one. ${again}`);
+  }
+  if (await isSignedOut(ctx, registration)) {
+    return oauthError("invalid_grant", `The person has ended this agent's access. ${again}`);
   }
   if (registration.kind !== "anonymous" && !registration.claimedBy) {
     return oauthError("invalid_grant", `This registration has not been claimed. ${again}`);
@@ -64,6 +67,9 @@ export async function claimGrant(ctx: Context, form: URLSearchParams): Promise<R
     return oauthError("expired_token", `The claim_token is unknown or has expired. Register again at ${endpoints(ctx).identity}.`);
   }
 
+  if (registration.claimedBy && (await isSignedOut(ctx, registration))) {
+    return oauthError("expired_token", `The person has ended this agent's access. Register again at ${endpoints(ctx).identity}.`);
+  }
   if (registration.claimedBy) {
     const token = await issueAccessToken(ctx, principal(registration), registration.scopes);
     return tokenResponse(token, await mintIdentityAssertion(ctx, registration));

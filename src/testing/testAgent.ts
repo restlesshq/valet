@@ -85,9 +85,17 @@ export type TestAgent = Awaited<ReturnType<typeof makeTestAgent>>;
 /** Serves the documents of the given agents, as their hosts would. */
 export function serveAgents(...agents: Pick<TestAgent, "documents">[]): FetchAgentJson & { calls: string[] } {
   const calls: string[] = [];
-  const fetchJson = async (url: string) => {
-    calls.push(url);
-    for (const agent of agents) if (url in agent.documents) return agent.documents[url];
+  const held = new Set<string>();
+  const fetchJson: FetchAgentJson = async (url, options) => {
+    // Like the real fetcher: asked for what it already holds, it makes no request.
+    if (options?.cachedOnly && !held.has(url)) throw new Error("not fetched");
+    if (!options?.cachedOnly) calls.push(url);
+    for (const agent of agents) {
+      if (url in agent.documents) {
+        held.add(url);
+        return agent.documents[url];
+      }
+    }
     throw new Error("status 404");
   };
   return Object.assign(fetchJson, { calls });

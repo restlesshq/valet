@@ -10,6 +10,11 @@ export function isSendable(key: string): boolean {
   return key.length <= 4096 && /^[\x20-\x7E]+$/.test(key);
 }
 
+/** What a key is locked to. A key locked for one person at one issuer opens for nobody else. */
+function lockedTo(ctx: Pick<Context, "issuer">, owner: string): string {
+  return `${ctx.issuer}\n${owner}`;
+}
+
 /** A key that travels with the agent's own tokens, locked so that only Valet can open it. */
 export interface CarriedKey {
   sealed: string;
@@ -20,13 +25,13 @@ export interface CarriedKey {
 /** Lock a pasted key for the agent to carry. Nothing is kept on this side. */
 export async function carryKey(ctx: Context, owner: string, key: string): Promise<CarriedKey> {
   const value = clean(key);
-  return { sealed: await ctx.keys.seal(value, owner), hint: value.slice(-4) };
+  return { sealed: await ctx.keys.seal(value, lockedTo(ctx, owner)), hint: value.slice(-4) };
 }
 
 /** Open a key an agent carried in. Null when it does not open for this person. */
 export async function openCarriedKey(ctx: Context, owner: string, sealed: string): Promise<string | null> {
   try {
-    return await ctx.keys.open(sealed, owner);
+    return await ctx.keys.open(sealed, lockedTo(ctx, owner));
   } catch (error) {
     // The caller only learns that no credential is connected. The owner needs the real reason,
     // which may be an outage or a missing permission and not a tampered value.
@@ -44,8 +49,9 @@ export function usesPastedKeys(ctx: Pick<Context, "upstream" | "credential">): b
 export async function storeKey(ctx: Context, owner: string, key: string): Promise<void> {
   const value = clean(key);
   await ctx.storage.credentials.save({
+    issuer: ctx.issuer,
     owner,
-    sealed: await ctx.keys.seal(value, owner),
+    sealed: await ctx.keys.seal(value, lockedTo(ctx, owner)),
     hint: value.slice(-4),
     updatedAt: ctx.now(),
   });
@@ -56,7 +62,7 @@ export async function loadKey(ctx: Context, owner: string): Promise<string | nul
   const stored = await ctx.storage.credentials.find(owner);
   if (!stored) return null;
   try {
-    return await ctx.keys.open(stored.sealed, owner);
+    return await ctx.keys.open(stored.sealed, lockedTo(ctx, owner));
   } catch (error) {
     // A row that will not open is treated as no key. The caller never sees why.
     ctx.onError(error);

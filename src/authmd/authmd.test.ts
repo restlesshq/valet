@@ -425,6 +425,18 @@ describe("ID-JAG registration", () => {
     expect((await t.approve(second.claim, ALICE)).status).toBe(200);
   });
 
+  it("makes one registration when two first requests for one person arrive together", async () => {
+    const t = start();
+    const [first, second] = await Promise.all([present(t, await idJag(t)), present(t, await idJag(t))]);
+    const bodies = [await body(first), await body(second)];
+    const made = bodies.filter((answer) => answer.registration_id);
+    // Either both saw the one registration, or the loser was told to send again.
+    expect(new Set(made.map((answer) => answer.registration_id)).size).toBe(1);
+    for (const response of [first, second]) expect([401, 503]).toContain(response.status);
+    const again = await body(await present(t, await idJag(t)));
+    expect(again.registration_id).toBe(made[0]!.registration_id);
+  });
+
   it("keeps the same provider subject apart from another provider's", async () => {
     const elsewhere = await makeSigner("https://other-provider.example");
     const t = setup({
@@ -621,6 +633,82 @@ describe("ID-JAG registration", () => {
       });
       await refused(await present(t, wag), 400, "invalid_request");
     });
+  });
+});
+
+describe("signing a person out of everything", () => {
+  const claimed = async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const registered = await body(await register(t, { type: "service_auth", login_hint: "alice@example.com" }));
+    await t.approve(registered.claim, ALICE, { scopes: ["api.write"] });
+    const tokens = await body(await poll(t, registered.claim_token));
+    return { t, registered, tokens };
+  };
+
+  it("ends an agent they claimed: its assertion, its claim token and the pass it holds", async () => {
+    const { t, registered, tokens } = await claimed();
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+
+    await t.valet.signOut({ person: "user_alice" });
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+    await refused(await exchange(t, tokens.identity_assertion), 400, "invalid_grant");
+    await refused(await poll(t, registered.claim_token), 400, "expired_token");
+  });
+
+  it("leaves other people's agents alone, and lets the person approve an agent again", async () => {
+    const { t, tokens } = await claimed();
+    await t.valet.signOut({ person: "user_mallory" });
+    expect((await exchange(t, tokens.identity_assertion)).status).toBe(200);
+
+    await t.valet.signOut({ person: "user_alice" });
+    const again = await body(await register(t, { type: "service_auth", login_hint: "alice@example.com" }));
+    await t.approve(again.claim, ALICE);
+    expect((await poll(t, again.claim_token)).status).toBe(200);
+  });
+
+  it("makes a provider's link count for nothing until the person confirms it again", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const idJag = (jti: string) =>
+      provider.sign(
+        {
+          iss: PROVIDER,
+          sub: "provider-user-1",
+          aud: RESOURCE,
+          iat: t.clock.seconds(),
+          exp: t.clock.seconds() + 300,
+          jti,
+          auth_time: t.clock.seconds() - 60,
+          email: "alice@example.com",
+          email_verified: true,
+        },
+        { typ: "oauth-id-jag+jwt" },
+      );
+    const present = async (jti: string) => register(t, { type: "identity_assertion", assertion_type: ID_JAG, assertion: await idJag(jti) });
+
+    const first = await body(await present("j1"));
+    await t.approve(first.claim, ALICE);
+    expect((await present("j2")).status).toBe(200);
+
+    const linked = await body(await present("j2b"));
+    const pass = (await body(await exchange(t, linked.identity_assertion))).access_token;
+    expect(await t.valet.verifyAccessToken(pass)).not.toBeNull();
+
+    await t.valet.signOut({ person: "user_alice" });
+    expect(await t.valet.verifyAccessToken(pass)).toBeNull();
+    const after = await present("j3");
+    await refused(after, 401, "interaction_required");
+    // Asking again must not bring back what the sign-out ended: neither the pass nor the assertion.
+    expect(await t.valet.verifyAccessToken(pass)).toBeNull();
+    await refused(await exchange(t, linked.identity_assertion), 400, "invalid_grant");
+  });
+
+  it("refuses a pass for a registration that needs a person and has none", async () => {
+    const { t, registered, tokens } = await claimed();
+    // The record loses its person some other way, a bad write for one, with the epoch unchanged.
+    const row = (await t.storage.registrations.find(registered.registration_id))!;
+    const { claimedBy: _gone, claimedGeneration: _generation, ...unclaimed } = row;
+    await t.storage.registrations.save(unclaimed);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
   });
 });
 

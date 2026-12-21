@@ -1,5 +1,5 @@
 import type { Context } from "../config.js";
-import { sha256Hex } from "../encoding.js";
+import { replayExpiry, sha256Hex } from "../encoding.js";
 import { keysUnavailable, oauthError, splitScope } from "../http.js";
 import { AssertionError, peek, verifyTrustedAssertion, type Peeked } from "../jwt/assertion.js";
 import type { Platform } from "../storage.js";
@@ -71,21 +71,18 @@ export async function wagGrant(ctx: Context, form: URLSearchParams, peeked: Peek
     return oauthError("invalid_scope", `The agent holds no permission for this request. ${ADMIN}`);
   }
 
-  const known = await ctx.storage.agents.find(platform.id, claims.sub);
-  if (!known && platform.maxAgents !== undefined) {
-    if ((await ctx.storage.agents.count(platform.id)) >= platform.maxAgents) {
-      return oauthError("invalid_grant", `This platform has reached its limit of agents. ${ADMIN}`);
-    }
+  // Before the assertion is spent, so a platform at its limit can try again once the limit is raised.
+  if (!(await ctx.storage.agents.admit(platform.id, claims.sub, ctx.now(), platform.maxAgents))) {
+    return oauthError("invalid_grant", `This platform has reached its limit of agents. ${ADMIN}`);
   }
 
   // Single use. Recorded last, so a request refused above does not spend the assertion.
   const key = `wag-jti:${platform.id}:${await sha256Hex(claims.jti)}`;
-  const expiresAt = new Date((claims.exp + ctx.lifetimes.clockSkewSeconds) * 1000);
+  const expiresAt = replayExpiry(claims.exp + ctx.lifetimes.clockSkewSeconds);
   if ((await ctx.storage.counters.increment(key, expiresAt)) > 1) {
     return oauthError("invalid_grant", `The assertion has already been used. ${PLATFORM}`);
   }
 
-  await ctx.storage.agents.seen(platform.id, claims.sub, ctx.now());
   const token = await issueAccessToken(
     ctx,
     { standard: "wag", platform: platform.id, agent: claims.sub },

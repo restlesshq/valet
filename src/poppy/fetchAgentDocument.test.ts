@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createAgentFetcher } from "./fetchAgentDocument.js";
 
 /** Loopback over http is what lets these tests reach the local host below. */
-const fetchAgentJson = createAgentFetcher({ allowLoopback: true });
+const fetchAgentJson = createAgentFetcher({ allowLoopback: true, refetchIntervalMs: 0 });
 const strictFetch = createAgentFetcher();
 
 /** A local agent host. */
@@ -49,6 +49,17 @@ describe("fetchAgentJson cache", () => {
     const before = hits;
     await fetchAgentJson(url, { fresh: true });
     expect(hits).toBe(before + 1);
+  });
+
+  it("grants a fresh look at most once per interval, however often it is asked for", async () => {
+    // Anyone can ask, by sending a signature with a made-up key ID.
+    const paced = createAgentFetcher({ allowLoopback: true });
+    const url = `${base}/paced.json`;
+    status = 200;
+    await paced(url);
+    const before = hits;
+    for (let i = 0; i < 25; i++) await paced(url, { fresh: true });
+    expect(hits).toBe(before);
   });
 
   it("caches a first failure, so a junk URL is not fetched on every request", async () => {

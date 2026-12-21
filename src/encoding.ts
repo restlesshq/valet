@@ -48,3 +48,9 @@ export function safeEqual(a: string, b: string): boolean {
 export async function sha256Base64url(text: string): Promise<string> {
   return base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text))));
 }
+
+/** When to forget that something single-use was used: a minute after it stops being accepted.
+ *  With no margin the record would lapse in the very second the thing could still be shown again. */
+export function replayExpiry(acceptedUntilSeconds: number): Date {
+  return new Date((acceptedUntilSeconds + 60) * 1000);
+}

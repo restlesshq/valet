@@ -9,7 +9,7 @@ import { ALGORITHMS } from "../jwt/assertion.js";
 export type Principal =
   | { standard: "wag"; platform: string; agent: string }
   | { standard: "auth.md"; registration: string; epoch: number }
-  | { standard: "poppy"; client: string; person: string };
+  | { standard: "poppy"; client: string; person: string; signin: string; generation: { person: number; client: number } };
 
 export interface AccessTokenClaims {
   iss: string;
@@ -45,7 +45,8 @@ export interface TokenResponse {
   scope: string;
 }
 
-export async function issueAccessToken(
+/** Sign a pass. Nothing is recorded or announced, so a caller may still decide not to hand it over. */
+export async function signAccessToken(
   ctx: Context,
   principal: Principal,
   scopes: string[],
@@ -68,13 +69,29 @@ export async function issueAccessToken(
     ...(carriedKey ? { valet_key: carriedKey } : {}),
   };
   const token = await ctx.keys.signJwt({ ...claims }, { typ: "at+jwt" });
-  ctx.emit({ type: "token.issued", standard: principal.standard, subject, scopes });
   return {
     access_token: token,
     token_type: "Bearer",
     expires_in: ctx.lifetimes.accessTokenSeconds,
     scope: claims.scope,
   };
+}
+
+export function announceToken(ctx: Context, principal: Principal, scopes: string[]): void {
+  ctx.emit({ type: "token.issued", standard: principal.standard, subject: subjectOf(principal), scopes });
+}
+
+/** Sign a pass and announce it, for a grant with nothing left that could fail. */
+export async function issueAccessToken(
+  ctx: Context,
+  principal: Principal,
+  scopes: string[],
+  audience = ctx.resource,
+  carriedKey?: string,
+): Promise<TokenResponse> {
+  const token = await signAccessToken(ctx, principal, scopes, audience, carriedKey);
+  announceToken(ctx, principal, scopes);
+  return token;
 }
 
 /** `extra` carries auth.md's additions to the standard token response. */
