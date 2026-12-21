@@ -34,8 +34,8 @@ Viewing and making changes are separate permissions. Making changes is off unles
 Valet is a small web service. It needs somewhere to run, a small database and a place to keep its keys.
 
 - **AWS**, from [a deploy template](deploy/aws): a Lambda function, a DynamoDB table and two KMS keys
-- **Inside an existing Node app**, mounted as a route
-- **A container**, for everywhere else (not built yet)
+- **Inside an existing Node app**, mounted as a route. `sqliteStorage`, from `@restlessai/valet/sqlite`, keeps its records in one file with nothing else to install
+- **A container**, for everywhere else, from [an image you build](deploy/container). It keeps its records in a SQLite file on a disk you mount
 
 It will run with no outside service. [Restless](https://restless.ai) will run the same code as a hosted option for teams that would rather not deploy it.
 
@@ -49,8 +49,6 @@ All three standards, behind one token endpoint, and the forwarder:
 - **The forwarder:** a call to `/api/...` is checked, the pass is swapped for a credential your API already accepts, and the call is sent on. Reading needs a viewing permission. Anything else needs a permission that makes changes, which a person has to tick. A permission can cover the whole API or only some paths. The key is removed from anything your API sends back, in case it echoes its request.
 
 Passes are signed JWTs (RS256 by default), and the keys to check them are published, so an API or a gateway can verify one without sharing a secret.
-
-Not built yet: the container image, and token revocation for auth.md.
 
 Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs and encrypts with) and **identity** (who is approving).
 

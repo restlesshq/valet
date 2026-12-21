@@ -11,6 +11,7 @@ import {
 import { sha256Hex } from "../encoding.js";
 import { StaleWrite, type Agent, type Platform, type Provider, type Registration, type Storage } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
+import { decode, encode } from "../adapters/records.js";
 import { methods, optionalFunc, settingsOf, text } from "../validate.js";
 
 export interface DynamoStorageOptions {
@@ -29,20 +30,6 @@ const COUNT_SK = "#count";
 // DynamoDB removes expired items late, sometimes by days. This only bounds what is kept, and
 // every expiry that matters is checked again by the code that reads the record.
 const KEEP_AFTER_EXPIRY_SECONDS = 3600;
-
-/** Records are stored as JSON. Dates are tagged, so they come back as dates. */
-function encode(record: unknown): string {
-  return JSON.stringify(record, function (this: Record<string, unknown>, key, value) {
-    const raw = this[key];
-    return raw instanceof Date ? { $date: raw.toISOString() } : value;
-  });
-}
-
-function decode<T>(data: string): T {
-  return JSON.parse(data, (_key, value) =>
-    value && typeof value === "object" && typeof value.$date === "string" ? new Date(value.$date) : value,
-  ) as T;
-}
 
 const expiry = (date: Date | undefined) =>
   date ? { expires: Math.floor(date.getTime() / 1000) + KEEP_AFTER_EXPIRY_SECONDS } : {};

@@ -1,0 +1,8 @@
+.git
+.context
+.env*
+*.env
+node_modules
+dist
+deploy/aws
+deploy/container/dist

@@ -3,4 +3,7 @@ dist
 *.tsbuildinfo
 .env*
 deploy/aws/dist
+deploy/container/dist
 deploy/aws/packaged.yaml
+# Where the container docs have you keep the signing key and encryption secret.
+valet.env
