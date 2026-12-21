@@ -116,6 +116,10 @@ describe("sqliteStorage", () => {
     db.exec("PRAGMA user_version = 99");
     db.close();
     expect(() => sqliteStorage({ file: newer })).toThrow(/made by a newer version of Valet/);
+    // The refusal let go of the file: nothing is left holding a lock on it.
+    const again = new DatabaseSync(newer);
+    again.exec("BEGIN IMMEDIATE; COMMIT;");
+    again.close();
 
     expect(() => sqliteStorage({ file: join(folder, "missing", "valet.db") })).toThrow(/sqliteStorage.file could not be opened/);
     expect(() => sqliteStorage({ file: "" })).toThrow(/sqliteStorage.file/);

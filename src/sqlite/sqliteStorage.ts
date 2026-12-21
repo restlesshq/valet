@@ -57,13 +57,30 @@ const SCHEMA = `
 type Row = Record<string, unknown> | undefined;
 const body = <T>(row: Row): T | null => (row ? decode<T>(row.body as string) : null);
 
+/** Switch the file to write-ahead logging, which stays with it. SQLite does not wait its turn
+ *  for this one change, so when two servers start together the loser tries again. */
+function useWal(db: DatabaseSync): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (error) {
+      if (attempt >= 100 || !(error instanceof Error) || !/locked|busy/i.test(error.message)) throw error;
+      Atomics.wait(pause, 0, 0, 50);
+    }
+  }
+}
+
 function open(file: string): DatabaseSync {
   try {
     // Made before SQLite sees it, so the file and those beside it are readable by its owner only.
     if (file !== ":memory:") closeSync(openSync(file, "a", 0o600));
     const db = new DatabaseSync(file);
     // Two processes may share the file. One waits for the other instead of failing.
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    db.exec("PRAGMA busy_timeout = 5000");
+    useWal(db);
+    db.exec("PRAGMA synchronous = NORMAL");
     return db;
   } catch (error) {
     fail(`sqliteStorage.file could not be opened: ${error instanceof Error ? error.message : "the file is not usable"}`);
@@ -83,17 +100,28 @@ export function sqliteStorage(options: SqliteStorageOptions): SqliteStorage {
   const now = () => (options.now ?? (() => new Date()))().getTime();
 
   const db = open(file);
-  const found = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-  if (found > SCHEMA_VERSION) {
+  try {
+    // The version is read under the lock the tables are made under. Two servers that start
+    // together on a new file would otherwise both find it empty and both try to make them.
+    db.exec("BEGIN IMMEDIATE");
+    const found = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    if (found > SCHEMA_VERSION) {
+      fail("sqliteStorage.file was made by a newer version of Valet than this one. Upgrade Valet, or point it at another file.");
+    }
+    if (found === 0) db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
+    db.exec("COMMIT");
+  } catch (error) {
+    // Closing gives up the lock and whatever was half made.
     db.close();
-    fail("sqliteStorage.file was made by a newer version of Valet than this one. Upgrade Valet, or point it at another file.");
+    throw error;
   }
-  if (found === 0) db.exec(`BEGIN IMMEDIATE; ${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`);
+  // Kept here, not asked of the database: Node only learned to answer that in 22.15.
+  let closed = false;
 
   // Each statement is compiled once and kept, since the same few run on every request.
   const statements = new Map<string, StatementSync>();
   function sql(text: string): StatementSync {
-    if (!db.isOpen) throw new Error("Valet: sqliteStorage was closed, so nothing can be read or written.");
+    if (closed) throw new Error("Valet: sqliteStorage was closed, so nothing can be read or written.");
     let statement = statements.get(text);
     if (!statement) statements.set(text, (statement = db.prepare(text)));
     return statement;
@@ -155,7 +183,8 @@ export function sqliteStorage(options: SqliteStorageOptions): SqliteStorage {
 
   return {
     close() {
-      if (db.isOpen) db.close();
+      if (!closed) db.close();
+      closed = true;
     },
     platforms: {
       findByIssuer: async (issuer) => structuredClone(platforms.filter((platform) => platform.issuer === issuer)),

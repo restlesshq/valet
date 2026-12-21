@@ -4,7 +4,8 @@
 FROM node:26-alpine AS build
 WORKDIR /build
 COPY package.json package-lock.json ./
-RUN npm ci
+# No install scripts: the bundler needs none, and a test-only package would otherwise compile here.
+RUN npm ci --ignore-scripts
 COPY tsconfig.json ./
 COPY src ./src
 COPY deploy/container/server.ts ./deploy/container/server.ts
