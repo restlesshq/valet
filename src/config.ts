@@ -9,7 +9,7 @@ import { checkedCredential, checkedIdentity, checkedOpenApi } from "./plugins.js
 import { scopedStorage } from "./scopedStorage.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import type { Principal } from "./token/accessToken.js";
-import { describe, fail, isRecord, settingsOf, wholeNumber } from "./validate.js";
+import { describe, fail, settingsOf, wholeNumber } from "./validate.js";
 import { validateConfig } from "./validateConfig.js";
 
 /** One permission an agent can hold. */
@@ -207,9 +207,8 @@ export interface Context {
 /** The defaults with the owner's settings over them. Each must be a real, positive number. */
 function settings<T extends Lifetimes | Limits>(name: string, defaults: T, given: Partial<T> | undefined): T {
   const merged = { ...defaults };
-  if (given !== undefined && !isRecord(given)) fail(`${name} must be an object. It was ${describe(given)}.`);
-  for (const [key, value] of Object.entries(given ?? {})) {
-    if (!(key in defaults)) settingsOf(name, given, Object.keys(defaults));
+  if (given === undefined) return merged;
+  for (const [key, value] of Object.entries(settingsOf(name, given, Object.keys(defaults)))) {
     // An unset or mistyped value must never win. Compared against NaN, every check would pass:
     // codes would not expire, and the limits would not limit.
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
@@ -242,7 +241,9 @@ export function createContext(config: ValetConfig): Context {
   const local = parsed.protocol === "http:";
   const now = config.now ?? (() => new Date());
   const onEvent = config.onEvent;
-  const onError = config.onError ?? (() => {});
+  // With nothing configured, an error still has to reach someone. Only its text is printed,
+  // since an error object can carry the request that caused it.
+  const onError = config.onError ?? ((error: unknown) => console.error(error instanceof Error ? (error.stack ?? error.message) : String(error)));
 
   return {
     issuer: config.issuer,

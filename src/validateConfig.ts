@@ -131,10 +131,11 @@ function checkUpstream(given: unknown, issuer: URL): void {
         "Use https, or set upstream.allowInsecure if that link is private.",
     );
   }
-  // Forwarding into Valet's own address would send each call, and the API's key, back to Valet.
-  const self = issuer.href.replace(/\/$/, "");
+  // Forwarding into Valet's own forwarder would send each call, and the API's key, round again.
+  // An API elsewhere on the same host is fine: an app may serve both.
+  const forwarder = `${issuer.href.replace(/\/$/, "")}/api`;
   const target = url.href.replace(/\/$/, "");
-  if (target === self || target.startsWith(`${self}/`)) fail("upstream.url is Valet's own address. It must be your API's.");
+  if (target === forwarder || target.startsWith(`${forwarder}/`)) fail("upstream.url is Valet's own address. It must be your API's.");
 
   if (upstream.auth !== undefined) {
     const auth = settingsOf("upstream.auth", upstream.auth, ["header", "prefix"]);

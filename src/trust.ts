@@ -1,5 +1,5 @@
 import type { Platform } from "./storage.js";
-import { describe, fail, isRecord, list, settingsOf, text, textList, wholeNumber } from "./validate.js";
+import { describe, fail, isRecord, list, optionalText, settingsOf, text, textList, wholeNumber } from "./validate.js";
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
@@ -117,8 +117,8 @@ export function checkPlatforms(given: unknown, against: PlatformContext = {}): v
     }
     // An assertion in Valet's own name is read as one Valet signed, so this platform could never match.
     if (raw.issuer === against.issuer) fail(`${label}: issuer is Valet's own address. It must be the platform's.`);
-    if (raw.name !== undefined) text(`${label}: name`, raw.name);
-    if (raw.assertionType !== undefined) text(`${label}: assertionType`, raw.assertionType);
+    optionalText(`${label}: name`, raw.name);
+    optionalText(`${label}: assertionType`, raw.assertionType);
     if (raw.maxAgents !== undefined) wholeNumber(`${label}: maxAgents`, raw.maxAgents);
     if (raw.tenant !== undefined) {
       const tenant = settingsOf(`${label}: tenant`, raw.tenant, ["claim", "value"]);

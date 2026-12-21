@@ -74,7 +74,7 @@ The two KMS keys are billed monthly whether or not Valet is used. Everything els
 
 4. Read Valet's address from the stack's `Url` output. Agents call your API at that address followed by `/api`.
 
-5. Open `<Url>/.well-known/jwks.json`. On its first request Valet tests its keys and its table. If something is wrong, such as a permission the function lacks, every request gets a 503 and the reason is in the function's log, on a line that starts "Valet: the self-check failed".
+5. Open `<Url>/.well-known/jwks.json`. On its first request Valet tests its keys and its table. If something is wrong, such as a permission the function lacks, every request gets a 503 and the reason is in the function's log. Search it for "the self-check failed".
 
 After changing `valet.config.json`, build and deploy again.
 

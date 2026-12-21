@@ -44,7 +44,8 @@ describe("a config that is wrong is refused when Valet is created", () => {
     ["a timeout that is not a number", { upstream: { ...UPSTREAM, timeoutSeconds: NaN } }, /timeoutSeconds must be a positive number. It was NaN/],
     ["header at the wrong level", { upstream: { ...UPSTREAM, header: "x-api-key" } }, /upstream\.header is not a setting/],
     ["a prefix that is not text", { upstream: { ...UPSTREAM, auth: { header: "x", prefix: 5 } } }, /prefix must be text/],
-    ["upstream pointed at Valet itself", { upstream: { url: `${ISSUER}/api` } }, /Valet's own address/],
+    ["upstream pointed at Valet's own forwarder", { upstream: { url: `${ISSUER}/api` } }, /Valet's own address/],
+    ["upstream pointed below Valet's own forwarder", { upstream: { url: `${ISSUER}/api/v1` } }, /Valet's own address/],
     ["a credential that is not a function", { upstream: UPSTREAM, credential: "sk_live_123" }, /credential must be a function. It was a string/],
     ["credentials instead of credential", { upstream: UPSTREAM, credentials: async () => "k" }, /config\.credentials is not a setting. Did you mean credential\?/],
     ["a misspelled identity", { idenity: testIdentity }, /config\.idenity is not a setting. Did you mean identity\?/],
@@ -79,6 +80,28 @@ describe("a config that is wrong is refused when Valet is created", () => {
     const older = memoryStorage() as unknown as Record<string, Record<string, unknown>>;
     delete older.agents!.admit;
     expect(broken({ storage: older })).toThrow(/storage\.agents\.admit/);
+  });
+
+  it("takes an API on the same host as Valet, which is a loop only under Valet's own forwarder", () => {
+    // An app that serves its API at /v1 and mounts Valet beside it.
+    expect(broken({ upstream: { url: `${ISSUER}/v1` }, credential: async () => "k" })).not.toThrow();
+    expect(broken({ upstream: { url: ISSUER }, credential: async () => "k" })).not.toThrow();
+    const mounted = { issuer: "https://example.com/valet" };
+    expect(broken({ ...mounted, upstream: { url: "https://example.com/v1" }, credential: async () => "k" })).not.toThrow();
+    expect(broken({ ...mounted, upstream: { url: "https://example.com/valet/api" }, credential: async () => "k" })).toThrow(/Valet's own address/);
+  });
+
+  it("prints an error when no onError was given, instead of dropping it", async () => {
+    const printed: unknown[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => void printed.push(...args);
+    try {
+      const valet = createValet({ ...good(), upstream: UPSTREAM, keys: localKeys({ signingKey }) });
+      expect((await valet.handle(new Request(`${ISSUER}/.well-known/jwks.json`))).status).toBe(503);
+    } finally {
+      console.error = original;
+    }
+    expect(String(printed[0])).toMatch(/the self-check failed/);
   });
 
   it("never repeats a value that may be a secret", () => {
@@ -117,12 +140,20 @@ describe("keys that are wrong are refused when they are made", () => {
     ["an algorithm that does not go with the key", { signingKey: { ...signingKey, alg: "ES256" } }, /does not go with its key type/],
     ["a 1024-bit RSA key", { signingKey: { ...signingKey, n: signingKey.n!.slice(0, 171) } }, /less than 2048 bits/],
     ["an encryption secret that was never set", { signingKey, encryptionSecret: "" }, /encryptionSecret must be 32 or more random bytes.*It was empty/],
-    ["an encryption secret that is not base64url", { signingKey, encryptionSecret: `not base64! ${"x".repeat(40)}` }, /must be base64url text/],
+    ["an encryption secret that is not base64", { signingKey, encryptionSecret: `not base64! ${"x".repeat(40)}` }, /must be base64 or base64url text/],
+    ["an encryption secret cut one character short", { signingKey, encryptionSecret: "A".repeat(45) }, /cut short or has a character too many/],
     ["an encryption secret that is too short", { signingKey, encryptionSecret: "c2hvcnQ" }, /at least 32 bytes. It was 5/],
     ["retired keys that are not a list", { signingKey, retiredKeys: signingKey }, /retiredKeys must be a list/],
     ["the signing key listed as retired too", { signingKey, retiredKeys: [signingKey] }, /is the signing key itself/],
   ])("%s", (_name, options, message) => {
     expect(wrong(options)).toThrow(message);
+  });
+
+  it("takes an encryption secret in either base64 alphabet", () => {
+    // 32 bytes, as `openssl rand -base64 32` prints them and as base64url.
+    const standard = "q+7/q+7/q+7/q+7/q+7/q+7/q+7/q+7/q+7/q+7/q+4=";
+    expect(() => localKeys({ signingKey, encryptionSecret: standard })).not.toThrow();
+    expect(() => localKeys({ signingKey, encryptionSecret: standard.replace(/\+/g, "-").replace(/\//g, "_").replace("=", "") })).not.toThrow();
   });
 
   it("reports a key that will not load when it is first used, and not as a crash", async () => {
@@ -184,8 +215,9 @@ describe("adapters given the wrong address are refused", () => {
   it("says once when the proxy header it was told to read never arrives", async () => {
     const { createServer } = await import("node:http");
     const errors: unknown[] = [];
-    const valet = createValet({ ...good(), selfCheck: false });
-    const server = createServer(nodeListener(valet, { clientIpHeader: "x-real-ip", onError: (error) => errors.push(error) }));
+    // No onError on the adapter, as in the readme: the warning goes to the one the Valet was given.
+    const valet = createValet({ ...good(), selfCheck: false, onError: (error) => errors.push(error) });
+    const server = createServer(nodeListener(valet, { clientIpHeader: "x-real-ip" }));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/.well-known/jwks.json`;
     try {

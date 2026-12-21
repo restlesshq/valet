@@ -16,6 +16,7 @@ function echo(respond?: (request: Request) => Response): Valet & { seen: Request
   return {
     issuer: ISSUER,
     check: async () => {},
+    report: () => {},
     seen,
     addresses,
     async handle(request) {

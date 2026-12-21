@@ -78,9 +78,16 @@ function checkSecret(given: unknown): Uint8Array<ArrayBuffer> | null {
   if (typeof given !== "string" || given === "") {
     fail(`localKeys.encryptionSecret must be 32 or more random bytes, as base64url text. It was ${given === "" ? "empty" : describe(given)}.`);
   }
+  // Either alphabet is taken, since `openssl rand -base64 32` is how many people make one.
   const body = given.replace(/=+$/, "");
-  if (!/^[A-Za-z0-9_-]+$/.test(body)) fail("localKeys.encryptionSecret must be base64url text: letters, digits, \"-\" and \"_\".");
-  const secret = fromBase64url(body);
+  const wrong = "localKeys.encryptionSecret must be base64 or base64url text, as `openssl rand -base64 32` makes.";
+  if (!/^[A-Za-z0-9_+/-]+$/.test(body)) fail(wrong);
+  let secret: Uint8Array<ArrayBuffer>;
+  try {
+    secret = fromBase64url(body);
+  } catch {
+    fail(`${wrong} This one is cut short or has a character too many.`);
+  }
   if (secret.length < 32) fail(`localKeys.encryptionSecret must be at least 32 bytes. It was ${secret.length}.`);
   return secret;
 }

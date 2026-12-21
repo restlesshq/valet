@@ -12,7 +12,7 @@ export { adapterClientIp } from "./clientIp.js";
 export interface NodeListenerOptions {
   /** Optional, and only as a check: Valet's address always comes from its own configuration. */
   origin?: string;
-  /** Told of a failure in the adapter itself. Failures inside Valet go to the config's `onError`. */
+  /** Told of a failure in the adapter itself. Defaults to the `onError` the Valet was given. */
   onError?: (error: unknown) => void;
   /** Behind a proxy, the header that proxy sets with the caller's address, such as
    *  "x-forwarded-for". Its last entry is used: the one the proxy nearest to Valet wrote. */
@@ -37,6 +37,7 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions = {}) {
   optionalFunc("nodeListener options.onError", options.onError);
   if (options.clientIpHeader !== undefined) text("nodeListener options.clientIpHeader", options.clientIpHeader);
   const origin = adapterOrigin("nodeListener", valet, options.origin);
+  const report = options.onError ?? ((error: unknown) => valet.report(error));
   let warned = false;
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -68,7 +69,7 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions = {}) {
       else if (options.clientIpHeader && !warned) {
         // Said once. Without the header every caller is nameless, and no per-address limit applies.
         warned = true;
-        options.onError?.(
+        report(
           new Error(`Valet: nodeListener was told to read the caller's address from "${options.clientIpHeader}", and a request arrived without it. Is the proxy setting that header?`),
         );
       }
@@ -94,7 +95,7 @@ export function nodeListener(valet: Valet, options: NodeListenerOptions = {}) {
       await pipeline(Readable.fromWeb(response.body as never), res);
     } catch (error) {
       // A caller that hangs up early is not a failure worth reporting.
-      if ((error as { code?: string } | null)?.code !== "ERR_STREAM_PREMATURE_CLOSE") options.onError?.(error);
+      if ((error as { code?: string } | null)?.code !== "ERR_STREAM_PREMATURE_CLOSE") report(error);
       if (!res.headersSent) res.statusCode = 500;
       res.end();
     }

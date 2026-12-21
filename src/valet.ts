@@ -23,6 +23,8 @@ export interface Valet {
   metadata(): Record<string, unknown>;
   /** Check a pass this Valet issued. Null when it does not verify, or what it stood for has ended. */
   verifyAccessToken(token: string): Promise<AccessTokenClaims | null>;
+  /** Hand an error to the owner's `onError`. For an adapter with something to report. */
+  report(error: unknown): void;
   /** Try everything a request will need: keys, storage and documents. Rejects with what is wrong.
    *  Call it at startup. Unless `selfCheck` is off, the first request runs it too. */
   check(): Promise<void>;
@@ -88,6 +90,7 @@ export function createValet(config: ValetConfig): Valet {
 
   return {
     issuer: ctx.issuer,
+    report: (error) => ctx.onError(error),
     check,
     async handle(request) {
       if (!(request instanceof Request)) throw new TypeError("Valet: handle takes a Request. Wrap a Node or Lambda request with nodeListener or lambdaHandler.");
