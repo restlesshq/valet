@@ -210,7 +210,10 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
 
   // An account exists (or the owner creates none this way): a provider's word alone never
   // binds one. The person signs in and confirms.
-  registration.expiresAt = new Date(ctx.now().getTime() + ctx.lifetimes.claimWindowSeconds * 1000);
+  const window = new Date(ctx.now().getTime() + ctx.lifetimes.claimWindowSeconds * 1000);
+  // Never sooner than it already was: a record that holds a revocation has to outlast the
+  // ID-JAGs from before it, however short the claim window is.
+  if (!registration.expiresAt || registration.expiresAt < window) registration.expiresAt = window;
   const claimToken = await setClaimToken(ctx, registration);
   const claim = await startAttempt(ctx, registration);
   await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));

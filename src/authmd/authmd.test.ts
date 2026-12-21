@@ -959,6 +959,15 @@ describe("a provider's security events", () => {
     const stored = await t.storage.registrations.find(pending.registration_id);
     expect(stored!.expiresAt!.getTime()).toBeGreaterThan(outlasts.getTime());
 
+    // A new ID-JAG starts the confirmation again. Its short window must not bring the end forward.
+    t.clock.advance(5);
+    const again = await body(await present(t));
+    expect(again.error).toBe("interaction_required");
+    const restarted = await t.storage.registrations.find(pending.registration_id);
+    expect(restarted!.expiresAt!.getTime()).toBeGreaterThan(outlasts.getTime());
+    // The claim itself still ends when the short window does.
+    expect(Date.parse(again.claim_token_expires)).toBe((t.clock.seconds() + 900) * 1000);
+
     // Once claimed a registration is kept for good, so there is nothing to push back.
     const { t: other, first } = await linked();
     await notify(other, await event(other));
