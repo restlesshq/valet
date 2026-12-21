@@ -84,6 +84,9 @@ export interface Registration {
   claimedAt?: Date;
   /** How many times the person had been signed out of everything when they claimed this. */
   claimedGeneration?: number;
+  /** When the provider last revoked this, by the provider's clock. An ID-JAG minted at or
+   *  before it is refused, so one made just ahead of the revocation cannot undo it. */
+  revokedAt?: Date;
 }
 
 /** What a person approved for one agent when it signed in (Poppy). */

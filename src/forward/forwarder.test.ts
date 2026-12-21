@@ -145,6 +145,15 @@ describe("forwarding a call", () => {
     expect(t.calls[0]).toMatchObject({ method: "POST", url: `${UPSTREAM}/projects/9/rename` });
   });
 
+  it("turns away a pass its agent has revoked", async () => {
+    const t = start();
+    const token = await t.workloadToken();
+    expect((await t.call("GET", "/projects", { token })).status).toBe(200);
+    await t.valet.handle(new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token }) }));
+    await refused(await t.call("GET", "/projects", { token }), 401, "invalid_token");
+    expect(t.calls).toHaveLength(1);
+  });
+
   it("puts the credential where the owner says", async () => {
     const t = start({ upstream: { url: UPSTREAM, auth: { header: "x-api-key" } } });
     await t.call("GET", "/projects", { token: await t.workloadToken(), headers: { "x-api-key": "from-the-agent" } });

@@ -1,7 +1,7 @@
 import { createLocalJWKSet, jwtVerify } from "jose";
 
 import type { Context } from "../config.js";
-import { base64url, randomBytes } from "../encoding.js";
+import { base64url, randomBytes, replayExpiry } from "../encoding.js";
 import { json, splitScope } from "../http.js";
 import { ALGORITHMS } from "../jwt/assertion.js";
 
@@ -114,6 +114,18 @@ export async function verifyAccessToken(ctx: Context, token: string): Promise<Ac
   } catch {
     return null;
   }
+}
+
+const revokedKey = (claims: Pick<AccessTokenClaims, "jti">) => `pass-revoked:${claims.jti}`;
+
+/** End one pass early. It is remembered only until the pass would have expired anyway. */
+export async function revokePass(ctx: Context, claims: AccessTokenClaims): Promise<void> {
+  await ctx.storage.counters.increment(revokedKey(claims), replayExpiry(claims.exp));
+  ctx.emit({ type: "token.revoked", standard: claims.valet.standard, subject: claims.sub });
+}
+
+export async function isRevoked(ctx: Context, claims: Pick<AccessTokenClaims, "jti">): Promise<boolean> {
+  return (await ctx.storage.counters.read(revokedKey(claims))) > 0;
 }
 
 /** True when a token's scope string holds `wanted`. */

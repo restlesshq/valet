@@ -44,13 +44,11 @@ It will run with no outside service. [Restless](https://restless.ai) will run th
 All three standards, behind one token endpoint, and the forwarder:
 
 - **WAG:** a platform an admin registered signs a grant naming one agent, and the agent trades it for a pass.
-- **auth.md:** an agent registers with no person, with an email, or with a provider's signed statement (an ID-JAG). A person approves by signing in and typing a six-digit code.
+- **auth.md:** an agent registers with no person, with an email, or with a provider's signed statement (an ID-JAG). A person approves by signing in and typing a six-digit code. An agent can end a pass it holds, and a provider can report that a person's sign-in there has ended.
 - **Poppy:** a person's assistant sends them to a consent page that names the assistant and the domain its identity came from. Every call the assistant then makes is signed with its own key, so a copied pass is useless.
 - **The forwarder:** a call to `/api/...` is checked, the pass is swapped for a credential your API already accepts, and the call is sent on. Reading needs a viewing permission. Anything else needs a permission that makes changes, which a person has to tick. A permission can cover the whole API or only some paths. The key is removed from anything your API sends back, in case it echoes its request.
 
 Passes are signed JWTs (RS256 by default), and the keys to check them are published, so an API or a gateway can verify one without sharing a secret.
-
-Not built yet: the container image, and token revocation for auth.md.
 
 Valet is a plain request handler. It takes a `Request` and returns a `Response`, and three things plug in: **storage** (what it remembers), **keys** (what it signs and encrypts with) and **identity** (who is approving).
 
@@ -118,6 +116,13 @@ Valet would sooner refuse to start than run in a way you did not mean.
 If you build a Valet for each request, pass `selfCheck: false` and call `check()` once yourself.
 
 To end someone's access, call `valet.signOut({ person })`. Every agent acting for that person, signed in through Poppy or auth.md, stops at once, passes already issued included. `valet.signOut({ client })` does the same for one Poppy agent across everyone it acts for. WAG agents act for nobody, so they are ended by taking their platform off the list.
+
+Two more things end access without you doing anything:
+
+- **An agent ends its own pass** by posting it to `/oauth/revoke` (RFC 7009). Only that pass stops. The agent can ask for another the way it got the first.
+- **A provider you trust reports that a person's sign-in there has ended,** by posting a signed event to `/agent/event/notify` (RFC 8935). Everything Valet issued on that provider's word for that person stops. The agent is let back in, with nobody asked again, once the provider vouches for the person afresh.
+
+All of this takes effect at once for calls that go through Valet. A gateway that checks passes by their signature alone sees none of it, so there a pass lasts until it expires: five minutes unless you changed it.
 
 `memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
 

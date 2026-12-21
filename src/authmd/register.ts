@@ -12,6 +12,7 @@ import {
   mintIdentityAssertion,
   newRegistration,
   normalizeEmail,
+  providerRegistration,
   setClaimToken,
   startAttempt,
 } from "./registrations.js";
@@ -143,11 +144,11 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     return profileError(400, "invalid_request", "The ID-JAG has already been used. Mint a new one.");
   }
 
-  // One registration per person at a provider, under an ID derived from the pair. Looked up by
-  // that ID as well, in case storage has dropped the pointer to an old row before the row itself.
-  const id = `reg_${(await sha256Hex(`${ctx.issuer}\n${provider.issuer}\n${claims.sub}`)).slice(0, 32)}`;
-  const existing =
-    (await ctx.storage.registrations.findByProvider(provider.issuer, claims.sub)) ?? (await ctx.storage.registrations.find(id));
+  const { id, existing } = await providerRegistration(ctx, provider.issuer, claims.sub);
+  // The provider has revoked this person since. Only an ID-JAG it minted afterwards counts.
+  if (existing?.revokedAt && claims.iat * 1000 <= existing.revokedAt.getTime()) {
+    return profileError(400, "invalid_request", "The ID-JAG is from before the provider revoked this identity. Mint a new one.");
+  }
   // A link the person has since signed out of counts for nothing: they are asked again.
   if (existing?.claimedBy && (await isSignedOut(ctx, existing))) {
     delete existing.claimedBy;

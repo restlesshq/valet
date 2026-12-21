@@ -85,6 +85,8 @@ export interface Limits {
 
 export type ValetEvent =
   | { type: "token.issued"; standard: "wag" | "auth.md" | "poppy"; subject: string; scopes: string[] }
+  /** One pass was ended early, by whoever held it. */
+  | { type: "token.revoked"; standard: "wag" | "auth.md" | "poppy"; subject: string }
   | { type: "signin.approved"; clientId: string; personId: string; scopes: string[] }
   | { type: "call.forwarded"; subject: string; method: string; path: string; status: number }
   /** An agent's documents or signature did not check out. `detail` is for the owner only. */
@@ -92,6 +94,8 @@ export type ValetEvent =
   | { type: "registration.created"; registrationId: string; kind: RegistrationKind }
   | { type: "claim.requested"; registrationId: string }
   | { type: "claim.confirmed"; registrationId: string; personId: string }
+  /** A provider said a person's sign-in there had ended. Everything issued on it stopped working. */
+  | { type: "registration.revoked"; registrationId: string; issuer: string }
   /** An account was created on a trusted provider's word, with no person confirming. */
   | { type: "account.created"; registrationId: string; personId: string };
 
@@ -153,7 +157,7 @@ const DEFAULT_LIFETIMES: Lifetimes = {
 
 // The longest each of these may be, and why going further is a mistake and not a preference.
 const CEILINGS: [keyof Lifetimes, number, string][] = [
-  ["accessTokenSeconds", 3600, "A pass cannot be taken back once issued, so its lifetime is the damage a stolen one can do."],
+  ["accessTokenSeconds", 3600, "A gateway that checks a pass by its signature cannot see it revoked, so its lifetime is the damage a stolen one can do."],
   ["authCodeSeconds", 600, "A code is used within seconds. One that lives longer is only useful to someone who stole it."],
   ["clockSkewSeconds", 300, "This much is added to every expiry. More than a few minutes means expired things are accepted."],
   ["pollIntervalSeconds", 60, "An agent waits this long between polls, so a person would wait that long after approving."],

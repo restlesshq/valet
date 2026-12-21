@@ -73,6 +73,8 @@ describe("metadata", () => {
     expect(document).toMatchObject({
       issuer: ISSUER,
       token_endpoint: `${ISSUER}/oauth/token`,
+      // Any agent may end a pass it holds, so this is there with no sign-in at all.
+      revocation_endpoint: `${ISSUER}/oauth/revoke`,
       jwks_uri: `${ISSUER}/.well-known/jwks.json`,
       grant_types_supported: ["urn:ietf:params:oauth:grant-type:jwt-bearer"],
       scopes_supported: ["api.read", "api.write"],
@@ -114,6 +116,8 @@ describe("metadata", () => {
         claim_endpoint: `${ISSUER}/agent/identity/claim`,
         identity_types_supported: ["anonymous", "identity_assertion", "service_auth"],
         identity_assertion: { assertion_types_supported: ["urn:ietf:params:oauth:token-type:id-jag"] },
+        events_endpoint: `${ISSUER}/agent/event/notify`,
+        events_supported: ["https://schemas.workos.com/events/agent/auth/identity/assertion/revoked"],
       },
     });
   });
@@ -129,7 +133,7 @@ describe("configuration", () => {
     expect(() => createValet({ ...base, issuer: "http://localhost:4000" })).not.toThrow();
   });
 
-  it("caps how long a pass can live, since one cannot be taken back", () => {
+  it("caps how long a pass can live, since a gateway cannot see one revoked", () => {
     const make = (accessTokenSeconds: number) => createValet({ ...base, issuer: ISSUER, lifetimes: { accessTokenSeconds } });
     expect(() => make(3600)).not.toThrow();
     expect(() => make(3601)).toThrow(/accessTokenSeconds/);

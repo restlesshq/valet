@@ -423,3 +423,21 @@ describe("the token endpoint", () => {
     await refusal(await t.token({ grant_type: JWT_BEARER, assertion: "a".repeat(70_000) }), "invalid_request");
   });
 });
+
+describe("revoking a pass", () => {
+  it("lets an agent end the pass it holds, and get another with a new grant", async () => {
+    const t = setup({ platforms: [platform()] });
+    const { access_token: pass } = await body(await grant(t, await acme.sign(claims(t))));
+    expect(await t.valet.verifyAccessToken(pass)).not.toBeNull();
+
+    const response = await t.valet.handle(
+      new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams({ token: pass, token_type_hint: "access_token" }) }),
+    );
+    expect(response.status).toBe(200);
+    expect(await t.valet.verifyAccessToken(pass)).toBeNull();
+    expect(t.events).toContainEqual({ type: "token.revoked", standard: "wag", subject: "agent:acme:agent/7f3d9as3" });
+
+    const next = await body(await grant(t, await acme.sign(claims(t))));
+    expect(await t.valet.verifyAccessToken(next.access_token)).not.toBeNull();
+  });
+});
