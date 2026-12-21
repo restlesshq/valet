@@ -913,6 +913,47 @@ describe("a provider's security events", () => {
     expect(t.events.filter((seen) => seen.type === "registration.revoked")).toHaveLength(1);
   });
 
+  it("remembers a revocation for someone it has never met, so an ID-JAG from before it is refused", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const early = await idJag(t);
+    t.clock.advance(5);
+    expect((await notify(t, await event(t))).status).toBe(202);
+    expect(t.events).toEqual([]);
+
+    const json = await refused(await present(t, early), 400, "invalid_request");
+    expect(json.error_description).toMatch(/before the provider revoked/);
+
+    // One the provider mints afterwards starts the usual confirmation, and counts as a new registration.
+    t.clock.advance(5);
+    const pending = await body(await present(t));
+    expect(pending.error).toBe("interaction_required");
+    expect(t.events.filter((seen) => seen.type === "registration.created")).toHaveLength(1);
+    expect((await t.approve(pending.claim, ALICE)).status).toBe(200);
+    expect((await poll(t, pending.claim_token)).status).toBe(200);
+  });
+
+  it("will not let an ID-JAG from before a revocation create an account, where the owner allows that", async () => {
+    const people: string[] = [];
+    const identity: Identity = {
+      ...testIdentity,
+      findByEmail: async (email) => (people.includes(email) ? { id: `user_${email}`, email, emailVerified: true } : null),
+      create: async ({ email }) => {
+        people.push(email);
+        return { id: `user_${email}`, email, emailVerified: true };
+      },
+    };
+    const t = setup({ identity, providers: trusted() });
+    const early = await idJag(t, { email: "new@example.com" });
+    t.clock.advance(5);
+    await notify(t, await event(t));
+
+    await refused(await present(t, early), 400, "invalid_request");
+    expect(people).toEqual([]);
+    t.clock.advance(5);
+    expect((await present(t, await idJag(t, { email: "new@example.com" }))).status).toBe(200);
+    expect(people).toEqual(["new@example.com"]);
+  });
+
   it("does not let an event sent again reach a registration made since", async () => {
     const t = setup({ identity: testIdentity, providers: trusted() });
     const sent = await event(t);

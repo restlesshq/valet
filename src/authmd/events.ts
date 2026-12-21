@@ -4,7 +4,7 @@ import { BadRequest, json, readJwt } from "../http.js";
 import { AssertionError, peek, verifyTrustedEvent, type AssertionProblem } from "../jwt/assertion.js";
 import type { Provider } from "../storage.js";
 import { isRecord } from "../validate.js";
-import { ASSERTION_REVOKED_EVENT, providerRegistration } from "./registrations.js";
+import { ASSERTION_REVOKED_EVENT, newRegistration, providerRegistration } from "./registrations.js";
 
 const EVENT_MEDIA_TYPE = "application/secevent+jwt";
 // An event carries no expiry. One older than this is refused, which bounds how long its ID is kept.
@@ -29,10 +29,17 @@ function refusalFor(problem: AssertionProblem, message: string): Response {
 /** End what was issued on a provider's word for one person: the assertion and every pass from it.
  *  The person's link stays, so a sign-in at the provider after `at` brings the agent back. */
 async function revokeIdentity(ctx: Context, provider: Provider, subject: string, at: number): Promise<void> {
-  const { existing: registration } = await providerRegistration(ctx, provider.issuer, subject);
+  const { id, existing: registration } = await providerRegistration(ctx, provider.issuer, subject);
   const revokedAt = new Date(at * 1000);
+  if (!registration) {
+    // Nothing was issued for this person, but an ID-JAG minted before now may not have been
+    // presented yet. An empty registration holds the time, so that one is refused when it comes.
+    const marker = newRegistration(ctx, "identity_assertion", []);
+    await ctx.storage.registrations.create({ ...marker, id, provider: { issuer: provider.issuer, subject }, revokedAt });
+    return;
+  }
   // Already ended as of then, or later. A copy of an old event changes nothing.
-  if (!registration || (registration.revokedAt && registration.revokedAt >= revokedAt)) return;
+  if (registration.revokedAt && registration.revokedAt >= revokedAt) return;
   registration.revokedAt = revokedAt;
   // Passes and assertions name the epoch they were signed in, so raising it ends them all.
   registration.epoch += 1;

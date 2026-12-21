@@ -171,6 +171,8 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
   const registration = existing ?? newRegistration(ctx, "identity_assertion", []);
   // Two first requests arriving together cannot each make one: the second create is refused.
   if (!existing) registration.id = id;
+  // A record that only held a revocation has no email yet. This is the first an agent made of it.
+  const isNew = registration.claimEmail === undefined;
   registration.provider = { issuer: provider.issuer, subject: claims.sub };
   registration.claimEmail = email;
 
@@ -189,7 +191,7 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     delete registration.claimTokenHash;
     delete registration.claimTokenExpiresAt;
     await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));
-    if (!existing) ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
+    if (isNew) ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
     ctx.emit({ type: "account.created", registrationId: registration.id, personId: person.id });
     return json(200, {
       registration_id: registration.id,
@@ -204,12 +206,8 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
   registration.expiresAt = new Date(ctx.now().getTime() + ctx.lifetimes.claimWindowSeconds * 1000);
   const claimToken = await setClaimToken(ctx, registration);
   const claim = await startAttempt(ctx, registration);
-  if (existing) {
-    await ctx.storage.registrations.save(registration);
-  } else {
-    await ctx.storage.registrations.create(registration);
-    ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
-  }
+  await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));
+  if (isNew) ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
   ctx.emit({ type: "claim.requested", registrationId: registration.id });
 
   return challenge("interaction_required", "The person must sign in and confirm linking this provider to their account.", {
