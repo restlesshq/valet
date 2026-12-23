@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 
+import type { ApiKeys, KeyApproval } from "../config.js";
 import { sha256Base64url } from "../encoding.js";
 import { ALICE, ISSUER, RESOURCE, body, keys, setup, testIdentity, type Harness } from "../testing/harness.js";
 import { makeTestAgent, serveAgents, type TestAgent } from "../testing/testAgent.js";
@@ -245,6 +246,107 @@ describe("the person's decision", () => {
     const response = await post(t, [["action", "allow"], ["grant_scope", "api.read"]], undefined, { "x-test-person": "" });
     expect(response.status).toBe(401);
     expect(response.headers.get("location")).toBeNull();
+  });
+});
+
+describe("an API key the owner keeps", () => {
+  const KEY = "sk_live_abcd1234";
+  /** Settings that record what they were given. */
+  function keeper(over: Partial<ApiKeys> = {}) {
+    const given: KeyApproval[] = [];
+    const apiKeys: ApiKeys = { scopes: ["api.write"], connect: async (approval) => void given.push(approval), ...over };
+    return { given, apiKeys };
+  }
+  const allow = (t: Started, scopes: string[], key?: string) =>
+    post(t, [["action", "allow"], ...scopes.map((name): [string, string] => ["grant_scope", name]), ...(key === undefined ? [] : [["api_key", key] as [string, string]])]);
+
+  it("is asked for only when the agent wants a permission that uses it", async () => {
+    const t = start({ apiKeys: keeper().apiKeys });
+    const asked = await (await get(t)).text();
+    expect(asked).toContain('name="api_key"');
+    expect(asked).not.toMatch(/name="api_key"[^>]*required/);
+    expect(asked).toContain("You can leave this blank");
+    expect(await (await get(t, { scope: "api.read" })).text()).not.toContain("api_key");
+  });
+
+  it("is handed over with the person and their request, before the agent gets a code", async () => {
+    const { given, apiKeys } = keeper();
+    const t = start({ apiKeys });
+    const response = await allow(t, ["api.write"], ` Bearer ${KEY} `);
+    expect(location(response).searchParams.get("code")).toBeTruthy();
+    expect(given).toHaveLength(1);
+    expect(given[0]).toMatchObject({ person: ALICE, key: KEY });
+    expect(given[0]!.request.headers.get("x-test-person")).toBe(signedIn["x-test-person"]);
+    // Valet keeps no copy.
+    expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
+  });
+
+  it("is not handed over when the permission that uses it was left unticked, or the person denied", async () => {
+    const { given, apiKeys } = keeper();
+    const t = start({ apiKeys });
+    expect(location(await allow(t, ["api.read"], KEY)).searchParams.get("code")).toBeTruthy();
+    const denied = await post(t, [["action", "deny"], ["grant_scope", "api.write"], ["api_key", KEY]]);
+    expect(location(denied).searchParams.get("error")).toBe("access_denied");
+    expect(given).toEqual([]);
+  });
+
+  it("may be left blank", async () => {
+    const { given, apiKeys } = keeper();
+    expect(location(await allow(start({ apiKeys }), ["api.write"], "")).searchParams.get("code")).toBeTruthy();
+    expect(given).toEqual([]);
+  });
+
+  it("is asked for again when it cannot be a key", async () => {
+    const { given, apiKeys } = keeper();
+    const response = await allow(start({ apiKeys }), ["api.write"], "sk_live…1234");
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("does not look like an API key");
+    expect(given).toEqual([]);
+  });
+
+  it("stops the approval when it cannot be connected, and keeps the reason and the key off the page", async () => {
+    const { apiKeys } = keeper({ connect: async () => Promise.reject(new Error("vault is down")) });
+    const t = start({ apiKeys });
+    const response = await allow(t, ["api.write"], KEY);
+    expect(response.status).toBe(500);
+    expect(response.headers.get("location")).toBeNull();
+    const html = await response.text();
+    expect(html).toContain("nothing was approved");
+    expect(html).not.toMatch(/vault is down|sk_live/);
+    expect(String(t.errors[0])).toContain("vault is down");
+    expect(t.events.filter((event) => event.type === "signin.approved")).toEqual([]);
+  });
+
+  it("shows the end of the one already connected", async () => {
+    const t = start({ apiKeys: keeper({ hint: async (person) => (person.id === ALICE.id ? "1234" : null) }).apiKeys });
+    expect(await (await get(t)).text()).toContain("A key ending in <strong>1234</strong> is connected");
+  });
+
+  it.each([
+    ["the whole key", async () => KEY],
+    ["an error", async () => Promise.reject(new Error("vault is down"))],
+  ])("shows the page, without a hint, when looking for one gives %s", async (_name, hint) => {
+    const t = start({ apiKeys: keeper({ hint }).apiKeys });
+    const response = await get(t);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('name="api_key"');
+    expect(html).not.toMatch(/sk_live|is connected|vault is down/);
+    expect(t.errors).toHaveLength(1);
+    expect(String(t.errors[0])).not.toContain(KEY);
+  });
+
+  it("can be connected without the person, who is told so", async () => {
+    const { given, apiKeys } = keeper({ automatic: "A key named <Agent> is made for you." });
+    const t = start({ apiKeys });
+    const html = await (await get(t)).text();
+    expect(html).toContain("A key named &lt;Agent&gt; is made for you.");
+    expect(html).not.toContain("api_key");
+    // A key posted anyway is not the one that was promised.
+    await allow(t, ["api.write"], KEY);
+    expect(given.map(({ key }) => key)).toEqual([null]);
+    await allow(t, ["api.read"]);
+    expect(given).toHaveLength(1);
   });
 });
 

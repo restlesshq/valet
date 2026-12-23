@@ -171,6 +171,43 @@ describe("claiming an anonymous registration", () => {
     await refused(await poll(t, registration.claim_token), 400, "authorization_pending");
   });
 
+  it("connects a key the owner keeps, only when a permission that uses it is ticked and the code is right", async () => {
+    const given: (string | null)[] = [];
+    let down = false;
+    const connect = async ({ key }: { key: string | null }) => {
+      if (down) throw new Error("vault is down");
+      given.push(key);
+    };
+    const t = setup({ identity: testIdentity, apiKeys: { scopes: ["api.write"], connect } });
+    const claim = async () => (await body(await register(t, { type: "service_auth", login_hint: ALICE.email }))).claim as ClaimBlock;
+    const submit = (block: ClaimBlock, fields: Record<string, string>) =>
+      t.valet.handle(
+        new Request(`${ISSUER}/agent/identity/claim/complete`, {
+          method: "POST",
+          headers: { origin: ISSUER, "x-test-person": JSON.stringify(ALICE) },
+          body: new URLSearchParams({
+            claim_attempt_token: new URL(block.verification_uri).searchParams.get("claim_attempt_token")!,
+            user_code: block.user_code,
+            api_key: "sk_live_1234",
+            ...fields,
+          }),
+        }),
+      );
+    const first = await claim();
+    expect(await (await t.claimPage(first, ALICE)).text()).toContain('name="api_key"');
+    expect((await submit(first, { scope: "api.write", user_code: "wrong" })).status).toBe(400);
+    expect((await submit(first, { scope: "api.write", api_key: "sk…1234" })).status).toBe(400);
+    expect((await submit(first, {})).status).toBe(200);
+    expect(given).toEqual([]);
+
+    const second = await claim();
+    down = true;
+    expect((await submit(second, { scope: "api.write" })).status).toBe(500);
+    down = false;
+    expect((await submit(second, { scope: "api.write" })).status).toBe(200);
+    expect(given).toEqual(["sk_live_1234"]);
+  });
+
   it("moves the agent to the scopes the person granted", async () => {
     const { t, registration, block } = await start();
     const before = await body(await exchange(t, registration.identity_assertion));

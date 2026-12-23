@@ -1,7 +1,9 @@
 export { createValet, type Valet } from "./valet.js";
 export type {
+  ApiKeys,
   CredentialRequest,
   CredentialSource,
+  KeyApproval,
   Lifetimes,
   Limits,
   OpenApiDocument,

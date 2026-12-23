@@ -9,12 +9,12 @@ import { resources } from "../token/accessToken.js";
 import {
   KEY_INVALID,
   KEY_MISSING,
+  KEY_NOT_CONNECTED,
   KEY_NOT_STORED,
   carryKey,
   connectKey,
   isSendable,
-  keyHint,
-  usesPastedKeys,
+  keySection,
   type CarriedKey,
 } from "../vault.js";
 import { isAgentClientId, redirectUriAllowed, resolveAgentClient, type AgentClient } from "./agentClient.js";
@@ -110,9 +110,8 @@ async function consentPage(
   error?: string,
 ): Promise<Response> {
   const { person } = who;
-  // Under key sign-in the browser's cookie remembers the key. Otherwise it is looked up in storage.
-  const hint = ctx.keySignIn ? (who.key?.hint ?? null) : await keyHint(ctx, person.id);
-  const key = usesPastedKeys(ctx) ? keyField(ctx.name, hint, !ctx.keySignIn) : "";
+  // Under key sign-in the browser's cookie remembers the key. Otherwise it is looked up.
+  const key = ctx.keySignIn ? keyField(ctx.name, who.key?.hint ?? null, "carried") : await keySection(ctx, person, scopes);
   const domain = new URL(agent.clientId).hostname;
   const name = agent.clientName || domain;
   const hidden = Object.entries(params)
@@ -221,10 +220,10 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
     if (!carried) return again(KEY_MISSING);
   } else {
     // The key is stored before the code exists, so no grant ever implies a key we failed to keep.
-    const connected = await connectKey(ctx, person.id, pasted);
+    const connected = await connectKey(ctx, { person, pasted, scopes, request });
     if (connected === "missing") return again(KEY_MISSING);
     if (connected === "invalid") return again(KEY_INVALID);
-    if (connected === "failed") return notice(500, "Nothing was approved", KEY_NOT_STORED);
+    if (connected === "failed") return notice(500, "Nothing was approved", ctx.apiKeys ? KEY_NOT_CONNECTED : KEY_NOT_STORED);
   }
 
   // A carried key rides on the code itself. Only the hash of the whole value is kept.

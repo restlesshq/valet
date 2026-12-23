@@ -3,8 +3,8 @@ import { safeEqual, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, readJson } from "../http.js";
 import type { Person } from "../identity.js";
 import { StaleWrite, type ClaimAttempt, type Registration } from "../storage.js";
-import { escapeHtml, keyField, notice, page, redirect, signedOut } from "../page.js";
-import { KEY_INVALID, KEY_MISSING, KEY_NOT_STORED, connectKey, isSendable, keyHint, usesPastedKeys } from "../vault.js";
+import { escapeHtml, notice, page, redirect, signedOut } from "../page.js";
+import { KEY_INVALID, KEY_MISSING, KEY_NOT_CONNECTED, KEY_NOT_STORED, connectKey, isSendable, keyHint, keySection, usesPastedKeys } from "../vault.js";
 import { profileError } from "./register.js";
 import { claimFor, codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
 
@@ -89,7 +89,7 @@ async function claimForm(ctx: Context, open: Open, person: Person, token: string
     ? await ctx.storage.providers.findByIssuer(open.registration.provider.issuer)
     : null;
   const api = escapeHtml(ctx.name);
-  const key = usesPastedKeys(ctx) ? keyField(ctx.name, await keyHint(ctx, person.id), true) : "";
+  const key = await keySection(ctx, person, ctx.scopes.map((scope) => scope.name));
   const reads = ctx.scopes.filter((scope) => !scope.write);
   const writes = ctx.scopes.filter((scope) => scope.write);
 
@@ -169,7 +169,9 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   const pastedKey = (form.get("api_key") ?? "").trim();
   if (usesPastedKeys(ctx)) {
     if (!pastedKey && !(await keyHint(ctx, person.id))) return claimForm(ctx, open, person, token!, KEY_MISSING);
-    if (pastedKey && !isSendable(pastedKey)) return claimForm(ctx, open, person, token!, KEY_INVALID);
+  }
+  if (pastedKey && (usesPastedKeys(ctx) || ctx.apiKeys) && !isSendable(pastedKey)) {
+    return claimForm(ctx, open, person, token!, KEY_INVALID);
   }
 
   // Every submission counts, right or wrong: six digits are only safe behind a lockout.
@@ -182,10 +184,12 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
     return claimForm(ctx, open, person, token!, "That code is not right. Check the code your agent gave you.");
   }
 
-  if ((await connectKey(ctx, person.id, pastedKey)) !== "ok") return notice(500, "Nothing was approved", KEY_NOT_STORED);
-
   const ticked = new Set(form.getAll("scope"));
-  registration.scopes = ctx.scopes.filter((scope) => !scope.write || ticked.has(scope.name)).map((scope) => scope.name);
+  const scopes = ctx.scopes.filter((scope) => !scope.write || ticked.has(scope.name)).map((scope) => scope.name);
+  if ((await connectKey(ctx, { person, pasted: pastedKey, scopes, request })) !== "ok") {
+    return notice(500, "Nothing was approved", ctx.apiKeys ? KEY_NOT_CONNECTED : KEY_NOT_STORED);
+  }
+  registration.scopes = scopes;
   await claimFor(ctx, registration, { id: person.id, email: normalizeEmail(person.email)! });
   try {
     await ctx.storage.registrations.save(registration);
