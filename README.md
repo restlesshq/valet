@@ -121,6 +121,24 @@ To end someone's access, call `valet.signOut({ person })`. Every agent acting fo
 
 `memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
 
+### Keeping records in MongoDB
+
+`mongoStorage` keeps everything in one collection of a database you already have, over your own connection. It needs the `mongodb` driver, version 6 or 7.
+
+```ts
+import { createMongoIndexes, mongoStorage } from "@restlessai/valet/mongo";
+
+// Once, when you deploy.
+await createMongoIndexes({ db, collection: "valet" });
+
+const storage = mongoStorage({ db, collection: "valet", scope: customer.id });
+```
+
+- **`scope`** is for running a Valet for each of your customers over one collection. A record made under one scope does not exist in any other. Use an ID that is never given to anyone else: a name or an address can change hands, and its sign-ins would go with it. Leave it out if you run one Valet.
+- **To delete a customer,** delete the documents with their `scope`. Passes already given out are checked by signature and stay good until they expire, so stop serving that Valet first.
+- **Expired records** are removed by MongoDB about an hour after they end, which is what one of the indexes is for.
+- Reads go to the primary and writes wait for a majority, whatever your connection is set to. A sign-out or a used code must not be missed or undone.
+
 ## Development
 
 ```sh

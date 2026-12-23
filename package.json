@@ -24,6 +24,10 @@
       "types": "./dist/lambda.d.ts",
       "default": "./dist/lambda.js"
     },
+    "./mongo": {
+      "types": "./dist/mongo/index.d.ts",
+      "default": "./dist/mongo/index.js"
+    },
     "./aws": {
       "types": "./dist/aws/index.d.ts",
       "default": "./dist/aws/index.js"
@@ -51,13 +55,16 @@
     "@types/node": "^22.20.8",
     "dynalite": "^4.0.0",
     "esbuild": "^0.28.2",
+    "mongodb": "^7.10.1",
+    "mongodb-memory-server-core": "^12.1.0",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "peerDependencies": {
     "@aws-sdk/client-dynamodb": "^3",
     "@aws-sdk/client-kms": "^3",
-    "@aws-sdk/lib-dynamodb": "^3"
+    "@aws-sdk/lib-dynamodb": "^3",
+    "mongodb": "^6 || ^7"
   },
   "peerDependenciesMeta": {
     "@aws-sdk/client-dynamodb": {
@@ -67,6 +74,9 @@
       "optional": true
     },
     "@aws-sdk/lib-dynamodb": {
+      "optional": true
+    },
+    "mongodb": {
       "optional": true
     }
   }
