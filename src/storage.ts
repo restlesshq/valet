@@ -127,6 +127,9 @@ export interface GrantStore {
   findRefreshToken(hash: string): Promise<RefreshToken | null>;
   /** Find and delete in one step, so two uses of one token cannot both succeed. */
   takeRefreshToken(hash: string): Promise<RefreshToken | null>;
+  /** Every refresh token on file for a person, by the person's ID. One that was taken is not among
+   *  them. Expired ones may be: whoever asks checks the dates. */
+  listRefreshTokens(personId: string): Promise<RefreshToken[]>;
 }
 
 /** A person's API key for the API, encrypted before it gets here. */

@@ -32,6 +32,9 @@ export function scopedStorage(storage: Storage, issuer: string): Storage {
       findRefreshToken: async (hash) => mine(await grants.findRefreshToken(hash)),
       takeRefreshToken: async (hash) =>
         mine(await grants.findRefreshToken(hash)) ? mine(await grants.takeRefreshToken(hash)) : null,
+      // The same person ID at another issuer is someone else's account.
+      listRefreshTokens: async (personId) =>
+        (await grants.listRefreshTokens(personId)).filter((token) => token.issuer === issuer),
     },
     credentials: {
       find: async (owner) => mine(await credentials.find(owner)),

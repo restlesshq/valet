@@ -1,4 +1,5 @@
 export { createValet, type Valet } from "./valet.js";
+export type { SignIn } from "./oauth/signins.js";
 export type {
   ApiKeys,
   ApprovedAgent,

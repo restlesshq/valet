@@ -75,6 +75,56 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
       expect(await storage.grants.findRefreshToken(unique())).toBeNull();
     });
 
+    it("lists a person's refresh tokens: each one once, none that was taken, and nobody else's", async () => {
+      const { storage } = await make();
+      // Odd characters, since a person's ID is whatever the owner's sign-in system uses.
+      const [alice, bob] = [`alice ${unique()}`, `bob|${unique()}#"'$.person`];
+      const token = (person: string, family: string, over: Record<string, unknown> = {}) => ({
+        tokenHash: unique(),
+        issuer: ISSUER,
+        family,
+        generation: { person: 0, client: 0 },
+        clientId: "https://agent.example/agent.json",
+        person: { id: person, email: "alice@example.com" },
+        scopes: ["api.read"],
+        expiresAt: later(3600),
+        ...over,
+      });
+      const byHash = (tokens: { tokenHash: string }[]) => [...tokens].sort((a, b) => (a.tokenHash < b.tokenHash ? -1 : 1));
+      expect(await storage.grants.listRefreshTokens(alice)).toEqual([]);
+
+      const [first, second, bobs] = [token(alice, "f1"), token(alice, "f2", { resource: "https://r/" }), token(bob, "f3")];
+      for (const each of [first, second, bobs]) await storage.grants.createRefreshToken(each);
+      const listed = await storage.grants.listRefreshTokens(alice);
+      expect(byHash(listed)).toEqual(byHash([first, second]));
+      expect(listed[0]!.expiresAt).toBeInstanceOf(Date);
+      expect(await storage.grants.listRefreshTokens(bob)).toEqual([bobs]);
+
+      // Used, as the token endpoint does it: the old one is taken and a new one stored in its place.
+      const rotated = token(alice, "f1", { expiresAt: later(7200) });
+      await storage.grants.takeRefreshToken(first.tokenHash);
+      await storage.grants.createRefreshToken(rotated);
+      expect(byHash(await storage.grants.listRefreshTokens(alice))).toEqual(byHash([rotated, second]));
+
+      await storage.grants.takeRefreshToken(second.tokenHash);
+      await storage.grants.takeRefreshToken(rotated.tokenHash);
+      expect(await storage.grants.listRefreshTokens(alice)).toEqual([]);
+      expect(await storage.grants.listRefreshTokens(bob)).toEqual([bobs]);
+    });
+
+    it("does not list a person's tokens under an ID that only resembles theirs", async () => {
+      const { storage } = await make();
+      const person = `user_${unique()}`;
+      const stored = { tokenHash: unique(), issuer: ISSUER, family: "f1", generation: { person: 0, client: 0 }, clientId: "c", person: { id: person }, scopes: ["a"], expiresAt: later(3600) };
+      await storage.grants.createRefreshToken(stored);
+      // A code for the same person is not a refresh token, and is not listed as one.
+      await storage.grants.createCode({ ...stored, codeHash: unique(), redirectUri: "https://agent.example/cb", codeChallenge: "c".repeat(43) } as never);
+      for (const near of [person.toUpperCase(), `${person} `, person.slice(0, -1), `${person}%`, "", "%", "*"]) {
+        expect(await storage.grants.listRefreshTokens(near)).toEqual([]);
+      }
+      expect(await storage.grants.listRefreshTokens(person)).toEqual([stored]);
+    });
+
     it("finds a registration by its ID and by each of its secrets", async () => {
       const { storage } = await make();
       const stored = registration({

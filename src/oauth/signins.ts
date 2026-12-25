@@ -1,6 +1,6 @@
 import type { Context } from "../config.js";
 import { base64url, randomBytes, sha256Hex } from "../encoding.js";
-import type { Grant } from "../storage.js";
+import type { Grant, RefreshToken } from "../storage.js";
 
 // A sign-in is one approval on the consent page, and everything descended from it: the code,
 // each refresh token in turn, and the passes. They share a family ID, so all can be ended at once.
@@ -88,4 +88,64 @@ export async function signOutEverywhere(ctx: Context, who: { person?: string; cl
   const until = later(ctx, TEN_YEARS_SECONDS);
   if (who.person !== undefined) await ctx.storage.counters.increment(await personKey(who.person), until);
   if (who.client !== undefined) await ctx.storage.counters.increment(await clientKey(who.client), until);
+}
+
+/** One agent a person has connected: an approval that still stands. */
+export interface SignIn {
+  /** Names this sign-in for as long as it lasts. Pass it to `endSignIn`. */
+  id: string;
+  /** The agent's `client_id`: the URL of its metadata. */
+  clientId: string;
+  scopes: string[];
+  /** The one resource the sign-in named. Absent when it covers every resource. */
+  resource?: string;
+  /** When it ends if the agent does not use it before then. Each use moves this on. */
+  expiresAt: Date;
+}
+
+/** The person's refresh tokens that would still be honored, the newest of each sign-in. */
+async function liveTokens(ctx: Context, personId: string): Promise<RefreshToken[]> {
+  const latest = new Map<string, RefreshToken>();
+  for (const token of await ctx.storage.grants.listRefreshTokens(personId)) {
+    // Checked again here, whatever storage answered: this decides whose sign-in can be ended.
+    if (token.person.id !== personId || token.expiresAt <= ctx.now()) continue;
+    const seen = latest.get(token.family);
+    if (!seen || seen.expiresAt < token.expiresAt) latest.set(token.family, token);
+  }
+  const live = await Promise.all(
+    [...latest.values()].map(async (token) => (!(await isEnded(ctx, token.family)) && (await isCurrent(ctx, token)) ? token : null)),
+  );
+  return live.filter((token) => token !== null);
+}
+
+const personOnly = (personId: unknown, what: string): void => {
+  // An ID that turned out to be undefined must not read as a person with nothing connected.
+  if (typeof personId !== "string" || personId === "") throw new Error(`Valet: ${what} needs the ID of a person.`);
+};
+
+/** The sign-ins a person has approved (Poppy) that still work, in a steady order. */
+export async function listSignIns(ctx: Context, personId: string): Promise<SignIn[]> {
+  personOnly(personId, "signIns");
+  const signIns = (await liveTokens(ctx, personId)).map((token) => ({
+    id: token.family,
+    clientId: token.clientId,
+    scopes: token.scopes,
+    ...(token.resource ? { resource: token.resource } : {}),
+    expiresAt: token.expiresAt,
+  }));
+  return signIns.sort((a, b) => (a.clientId === b.clientId ? (a.id < b.id ? -1 : 1) : a.clientId < b.clientId ? -1 : 1));
+}
+
+/** End one of a person's sign-ins. False, and nothing ends, when it is not a live sign-in of theirs. */
+export async function endSignInOf(ctx: Context, personId: string, signIn: string): Promise<boolean> {
+  personOnly(personId, "endSignIn");
+  if (typeof signIn !== "string" || signIn === "") throw new Error("Valet: endSignIn needs the ID of a sign-in.");
+  // Found among the person's own, never looked up by its ID alone: an ID is not proof of whose it is.
+  const token = (await liveTokens(ctx, personId)).find((candidate) => candidate.family === signIn);
+  if (!token) return false;
+  // Ended first. If the token then fails to go, it is refused all the same.
+  await endSignIn(ctx, token.family);
+  await ctx.storage.grants.takeRefreshToken(token.tokenHash);
+  ctx.emit({ type: "signin.ended", clientId: token.clientId, personId });
+  return true;
 }

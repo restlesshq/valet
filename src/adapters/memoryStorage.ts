@@ -138,6 +138,9 @@ export function memoryStorage(options: MemoryStorageOptions = {}): Storage {
       async takeRefreshToken(hash) {
         return take(refreshTokens, hash);
       },
+      async listRefreshTokens(personId) {
+        return structuredClone([...refreshTokens.values()].filter((token) => token.person.id === personId));
+      },
     },
     credentials: {
       async find(owner) {
