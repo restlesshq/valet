@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The SQLite adapter uses the SQLite built into Node, which 22 is the first line to have.
+        # Every line of Node that package.json's engines takes and that is still supported.
         node: [22, 24]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
