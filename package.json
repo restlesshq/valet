@@ -28,6 +28,10 @@
       "types": "./dist/mongo/index.d.ts",
       "default": "./dist/mongo/index.js"
     },
+    "./postgres": {
+      "types": "./dist/postgres/index.d.ts",
+      "default": "./dist/postgres/index.js"
+    },
     "./aws": {
       "types": "./dist/aws/index.d.ts",
       "default": "./dist/aws/index.js"
@@ -62,10 +66,13 @@
     "@aws-sdk/client-kms": "^3.1194.0",
     "@aws-sdk/lib-dynamodb": "^3.1194.0",
     "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
     "dynalite": "^4.0.0",
+    "embedded-postgres": "17.12.0-beta.19",
     "esbuild": "^0.28.2",
     "mongodb": "^7.10.1",
     "mongodb-memory-server-core": "^12.1.0",
+    "pg": "^8.23.1",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
@@ -73,7 +80,8 @@
     "@aws-sdk/client-dynamodb": "^3",
     "@aws-sdk/client-kms": "^3",
     "@aws-sdk/lib-dynamodb": "^3",
-    "mongodb": "^6 || ^7"
+    "mongodb": "^6 || ^7",
+    "pg": "^8"
   },
   "peerDependenciesMeta": {
     "@aws-sdk/client-dynamodb": {
@@ -86,6 +94,9 @@
       "optional": true
     },
     "mongodb": {
+      "optional": true
+    },
+    "pg": {
       "optional": true
     }
   }
