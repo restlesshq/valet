@@ -340,6 +340,8 @@ npm run typecheck
 npm run build
 ```
 
+To see it work with a real agent, `npm run try` starts a made-up pet store with Valet in front of it and prints a public address to give the agent. See [examples/try](examples/try/README.md).
+
 ## License
 
 [Apache 2.0](LICENSE)

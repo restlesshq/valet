@@ -54,6 +54,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "try": "npm run build && node examples/try/try.mjs",
     "build:aws": "esbuild deploy/aws/handler.ts --bundle --platform=node --target=node22 --format=esm --outfile=deploy/aws/dist/index.mjs \"--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" && node deploy/aws/check.mjs",
     "build:container": "esbuild deploy/container/server.ts --bundle --platform=node --target=node22 --format=esm --outfile=deploy/container/dist/server.mjs \"--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\""
   },
