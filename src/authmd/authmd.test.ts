@@ -197,7 +197,11 @@ describe("claiming an anonymous registration", () => {
     expect(await (await t.claimPage(first, ALICE)).text()).toContain('name="api_key"');
     expect((await submit(first, { scope: "api.write", user_code: "wrong" })).status).toBe(400);
     expect((await submit(first, { scope: "api.write", api_key: "sk…1234" })).status).toBe(400);
-    expect((await submit(first, {})).status).toBe(200);
+    // A key with nothing allowed that uses it is said so, and does not cost one of the tries at the code.
+    const unused = await submit(first, {});
+    expect(unused.status).toBe(400);
+    expect(await unused.text()).toContain("allowed nothing that uses it");
+    expect((await submit(first, { api_key: "" })).status).toBe(200);
     expect(given).toEqual([]);
 
     const second = await claim();

@@ -104,7 +104,11 @@ export interface ApiKeys {
   /** The last few characters of the key a person has connected, or null. Shown on the page. */
   hint?(person: Person): Promise<string | null>;
   /** Called once a person allows a permission that uses the key, before the agent is given anything.
-   *  Keep the key encrypted. If this throws, nothing is approved. */
+   *  Keep the key encrypted. If this throws, nothing is approved.
+   *
+   *  The approval is saved after this returns, and saving can still fail. The person is then told
+   *  nothing was approved and may try again, so the key can be connected with no agent approved, and
+   *  this can be called more than once with the same key. Make it safe to repeat. */
   connect(approval: KeyApproval): Promise<void>;
 }
 

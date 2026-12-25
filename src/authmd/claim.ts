@@ -4,7 +4,7 @@ import { BadRequest, json, readForm, readJson } from "../http.js";
 import type { Person } from "../identity.js";
 import { StaleWrite, type ClaimAttempt, type Registration } from "../storage.js";
 import { escapeHtml, notice, page, redirect, signedOut } from "../page.js";
-import { KEY_INVALID, KEY_MISSING, KEY_NOT_CONNECTED, KEY_NOT_STORED, connectKey, isSendable, keyHint, keySection, usesPastedKeys } from "../vault.js";
+import { KEY_INVALID, KEY_MISSING, KEY_NOT_CONNECTED, KEY_NOT_STORED, KEY_UNUSED, connectKey, isSendable, keyGoesUnused, keyHint, keySection, usesPastedKeys } from "../vault.js";
 import { profileError } from "./register.js";
 import { claimFor, codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
 
@@ -173,6 +173,12 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   if (pastedKey && (usesPastedKeys(ctx) || ctx.apiKeys) && !isSendable(pastedKey)) {
     return claimForm(ctx, open, person, token!, KEY_INVALID);
   }
+  const ticked = new Set(form.getAll("scope"));
+  const scopes = ctx.scopes.filter((scope) => !scope.write || ticked.has(scope.name)).map((scope) => scope.name);
+  // Said now, or the person would be told the agent was connected and their key would be nowhere.
+  if (keyGoesUnused(ctx, pastedKey, ctx.scopes.map((scope) => scope.name), scopes)) {
+    return claimForm(ctx, open, person, token!, KEY_UNUSED);
+  }
 
   // Every submission counts, right or wrong: six digits are only safe behind a lockout.
   const tries = await ctx.storage.counters.increment(`claim-tries:${attempt.id}`, attempt.expiresAt);
@@ -184,8 +190,6 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
     return claimForm(ctx, open, person, token!, "That code is not right. Check the code your agent gave you.");
   }
 
-  const ticked = new Set(form.getAll("scope"));
-  const scopes = ctx.scopes.filter((scope) => !scope.write || ticked.has(scope.name)).map((scope) => scope.name);
   if ((await connectKey(ctx, { person, pasted: pastedKey, scopes, request })) !== "ok") {
     return notice(500, "Nothing was approved", ctx.apiKeys ? KEY_NOT_CONNECTED : KEY_NOT_STORED);
   }

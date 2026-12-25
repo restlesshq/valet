@@ -284,7 +284,14 @@ describe("an API key the owner keeps", () => {
   it("is not handed over when the permission that uses it was left unticked, or the person denied", async () => {
     const { given, apiKeys } = keeper();
     const t = start({ apiKeys });
-    expect(location(await allow(t, ["api.read"], KEY)).searchParams.get("code")).toBeTruthy();
+    // Nobody is told an agent was connected while the key they pasted went nowhere.
+    const unused = await allow(t, ["api.read"], KEY);
+    expect(unused.status).toBe(400);
+    const html = await unused.text();
+    expect(html).toContain("allowed nothing that uses it");
+    expect(html).not.toContain(KEY);
+    // With the field cleared, the approval goes through as it was ticked.
+    expect(location(await allow(t, ["api.read"], "")).searchParams.get("code")).toBeTruthy();
     const denied = await post(t, [["action", "deny"], ["grant_scope", "api.write"], ["api_key", KEY]]);
     expect(location(denied).searchParams.get("error")).toBe("access_denied");
     expect(given).toEqual([]);

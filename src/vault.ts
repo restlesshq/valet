@@ -109,6 +109,15 @@ async function connectOwnersKey(ctx: Context, apiKeys: ApiKeys, approval: Approv
   }
 }
 
+/** True when a key was pasted into a field that was offered, and nothing the person allowed uses it.
+ *  It would be handed to nobody, and the page would still say the agent was connected. */
+export function keyGoesUnused(ctx: Pick<Context, "apiKeys">, pasted: string, offered: string[], allowed: string[]): boolean {
+  const { apiKeys } = ctx;
+  if (!apiKeys || apiKeys.automatic || pasted.trim() === "") return false;
+  const uses = (names: string[]) => names.some((name) => apiKeys.scopes.includes(name));
+  return uses(offered) && !uses(allowed);
+}
+
 export interface Approval {
   person: Person;
   pasted: string | null;
@@ -139,5 +148,6 @@ export async function connectKey(
 
 export const KEY_MISSING = "Paste your API key to continue.";
 export const KEY_INVALID = "That does not look like an API key. Copy it again, with nothing before or after it.";
+export const KEY_UNUSED = "You pasted an API key, but allowed nothing that uses it. Allow something that uses the key, or clear the field.";
 export const KEY_NOT_CONNECTED = "Your API key could not be connected, so nothing was approved. Try again.";
 export const KEY_NOT_STORED = "Your API key could not be protected, so nothing was approved. Try again.";

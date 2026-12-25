@@ -11,9 +11,11 @@ import {
   KEY_MISSING,
   KEY_NOT_CONNECTED,
   KEY_NOT_STORED,
+  KEY_UNUSED,
   carryKey,
   connectKey,
   isSendable,
+  keyGoesUnused,
   keySection,
   type CarriedKey,
 } from "../vault.js";
@@ -219,6 +221,8 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
     }
     if (!carried) return again(KEY_MISSING);
   } else {
+    // Said now, or the person would be told the agent was connected and their key would be nowhere.
+    if (keyGoesUnused(ctx, pasted, checked.scopes, scopes)) return again(KEY_UNUSED);
     // The key is stored before the code exists, so no grant ever implies a key we failed to keep.
     const connected = await connectKey(ctx, { person, pasted, scopes, request });
     if (connected === "missing") return again(KEY_MISSING);
