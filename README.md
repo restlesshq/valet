@@ -129,6 +129,29 @@ It is off unless you set it, and a call forwarded without it is unchanged. The p
 - If Valet cannot write the headers, the call is not sent, and the agent gets a 500. A call you asked to have named never arrives unnamed.
 - With `callerHeaders` on, `upstream.auth.header` may not start with `Valet-`.
 
+### Limiting what one agent can call
+
+The limits above protect Valet. Two more protect your API from an agent that is approved and too busy. Both are off until you set them:
+
+```ts
+const valet = createValet({
+  // ...
+  limits: {
+    // Calls a minute from one caller.
+    callsPerMinutePerCaller: 120,
+    // Calls a day from one caller that are not a GET, HEAD or OPTIONS.
+    writesPerDayPerCaller: 500,
+  },
+});
+```
+
+- **One caller** is one agent acting for one person (Poppy), one registration (auth.md), or one agent of one platform (WAG). A person with two agents has two allowances, and so does an agent that works for two people. A new pass, a refreshed token or a fresh sign-in is still the same caller, so none of them starts the count again.
+- **Only calls sent to your API count.** A call Valet refuses itself, for a bad pass, a missing permission or a replayed signature, costs nothing, so nobody without a good pass can use up an agent's allowance. A call your API answers with an error does count: it still had to answer it.
+- **A call over a limit** is not sent on. The agent gets a `429` with a `retry-after` header that says how many seconds are left: minutes run on the clock minute and days on the UTC day. You get a `call.limited` event through `onEvent`, naming the caller and the limit.
+- **If the counters cannot be reached,** the call goes through and `onError` is told. A storage problem does not become an outage of your API for every agent.
+
+Each limit that applies to a call is one counter written in storage before the call is sent: one for a read, two for a change when both are set. In the AWS and container deployments, set them in `extend`.
+
 ### When something is set up wrong
 
 Valet would sooner refuse to start than run in a way you did not mean.

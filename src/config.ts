@@ -87,6 +87,11 @@ export interface Limits {
   userCodeAttempts: number;
   /** Failed checks of an agent's documents or signature, a minute from one address, before it is cut off. */
   agentFetchesPerMinutePerIp: number;
+  /** Forwarded calls a minute from one caller: one agent for one person, one registration, or
+   *  one agent of one platform. Off unless set. */
+  callsPerMinutePerCaller?: number;
+  /** Forwarded calls a day from one caller that are not a GET, HEAD or OPTIONS. Off unless set. */
+  writesPerDayPerCaller?: number;
 }
 
 export type ValetEvent =
@@ -97,6 +102,9 @@ export type ValetEvent =
   /** One agent was disconnected from one person, by that person or by the owner for them. */
   | { type: "signin.ended"; clientId: string; personId: string }
   | { type: "call.forwarded"; subject: string; method: string; path: string; status: number }
+  /** A caller went over a limit on forwarded calls, and this call was not sent to the API.
+   *  `clientId` tells a person's agents apart, which `subject` alone does not. */
+  | { type: "call.limited"; subject: string; clientId: string; limit: "callsPerMinutePerCaller" | "writesPerDayPerCaller"; method: string; path: string }
   /** An agent's documents or signature did not check out. `detail` is for the owner only. */
   | { type: "agent.refused"; where: "authorize" | "token" | "session"; detail: string }
   | { type: "registration.created"; registrationId: string; kind: RegistrationKind }
@@ -221,6 +229,9 @@ const DEFAULT_LIMITS: Limits = {
   agentFetchesPerMinutePerIp: 30,
 };
 
+// These have no default. Left out, nothing is counted and no call is ever refused for them.
+const OPTIONAL_LIMITS = ["callsPerMinutePerCaller", "writesPerDayPerCaller"] as const satisfies readonly (keyof Limits)[];
+
 /** A checked config with every default filled in. */
 export interface Context {
   issuer: string;
@@ -259,10 +270,15 @@ export interface Context {
 }
 
 /** The defaults with the owner's settings over them. Each must be a real, positive number. */
-function settings<T extends Lifetimes | Limits>(name: string, defaults: T, given: Partial<T> | undefined): T {
+function settings<T extends Lifetimes | Limits>(
+  name: string,
+  defaults: T,
+  given: Partial<T> | undefined,
+  optional: readonly string[] = [],
+): T {
   const merged = { ...defaults };
   if (given === undefined) return merged;
-  for (const [key, value] of Object.entries(settingsOf(name, given, Object.keys(defaults)))) {
+  for (const [key, value] of Object.entries(settingsOf(name, given, [...Object.keys(defaults), ...optional]))) {
     // An unset or mistyped value must never win. Compared against NaN, every check would pass:
     // codes would not expire, and the limits would not limit.
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
@@ -281,7 +297,7 @@ export function createContext(config: ValetConfig): Context {
   const openapi = config.openapi;
   const keySignIn = !config.identity && !!config.upstream && !config.credential;
   const lifetimes = settings("lifetimes", DEFAULT_LIFETIMES, config.lifetimes);
-  const limits = settings("limits", DEFAULT_LIMITS, config.limits);
+  const limits = settings("limits", DEFAULT_LIMITS, config.limits, OPTIONAL_LIMITS);
   for (const [name, value] of Object.entries(limits)) wholeNumber(`limits.${name}`, value);
   for (const [name, most, why] of CEILINGS) {
     if (lifetimes[name] > most) fail(`lifetimes.${name} must be between 1 and ${most}. ${why}`);
