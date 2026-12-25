@@ -1,6 +1,6 @@
 import type { Context } from "../config.js";
 import { replayExpiry, sha256Hex } from "../encoding.js";
-import { BadRequest, oauthError, readForm, splitScope } from "../http.js";
+import { oauthError, splitScope } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { ClientAssertionError, verifyClientAssertion } from "../oauth/clientAssertion.js";
@@ -13,7 +13,7 @@ import { announceToken, resources, signAccessToken, tokenResponse, type TokenRes
 type Client = { ok: true; clientId: string } | { ok: false; response: Response };
 
 /** Who is asking. An agent's `client_id` is a public URL, so only its signed assertion counts. */
-async function identifyClient(ctx: Context, request: Request, form: URLSearchParams): Promise<Client> {
+export async function identifyClient(ctx: Context, request: Request, form: URLSearchParams): Promise<Client> {
   const refused = { ok: false as const, response: oauthError("invalid_client", "Client authentication failed.", 401) };
   const assertion = form.get("client_assertion");
   if (!assertion || !ctx.canSignIn) return refused;
@@ -178,28 +178,13 @@ export async function poppyGrant(ctx: Context, request: Request, form: URLSearch
     : refreshGrant(ctx, form, client.clientId);
 }
 
-/** POST /oauth/revoke (RFC 7009): an agent signs out. Answers 200 whether or not the token existed. */
-export async function revokeEndpoint(ctx: Context, request: Request): Promise<Response> {
-  let form: URLSearchParams;
-  try {
-    form = await readForm(request);
-  } catch (error) {
-    if (!(error instanceof BadRequest)) throw error;
-    return oauthError("invalid_request", error.description);
-  }
-  const client = await identifyClient(ctx, request, form);
-  if (!client.ok) return client.response;
-  const token = form.get("token");
-  if (!token) return oauthError("invalid_request", "token is required.");
-
+/** A Personal Agent signs out with its refresh token. Another agent's token is left alone. */
+export async function signOutWith(ctx: Context, clientId: string, token: string): Promise<void> {
   const hash = await sha256Hex(token);
   const row = await ctx.storage.grants.findRefreshToken(hash);
-  // Another client's token is left alone, and looks unknown.
-  if (row?.clientId === client.clientId) {
-    await ctx.storage.grants.takeRefreshToken(hash);
-    await markUsed(ctx, hash);
-    // Signing out ends the passes already issued as well, not only the way to get more.
-    await endSignIn(ctx, row.family);
-  }
-  return new Response(null, { status: 200, headers: { "cache-control": "no-store" } });
+  if (row?.clientId !== clientId) return;
+  await ctx.storage.grants.takeRefreshToken(hash);
+  await markUsed(ctx, hash);
+  // Signing out ends the passes already issued as well, not only the way to get more.
+  await endSignIn(ctx, row.family);
 }

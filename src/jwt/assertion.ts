@@ -34,7 +34,7 @@ const MESSAGES: Record<AssertionProblem, string> = {
   bad_signature: "its signature does not verify under the issuer's registered keys",
   expired: "it has expired",
   wrong_audience: "its `aud` does not name this server",
-  missing_claim: "it lacks one of iss, sub, aud, exp, iat and jti",
+  missing_claim: "it lacks one of the claims it must carry, such as iss, sub, aud, iat and jti",
   too_long: "it expires too far in the future",
   issued_in_future: "its `iat` is in the future",
   not_yet_valid: "its `nbf` is in the future",
@@ -97,6 +97,14 @@ export interface VerifiedAssertion extends JWTPayload {
   jti: string;
 }
 
+/** A security event carries no `exp` as a rule (RFC 8417 section 2.2). Its age is the caller's to judge. */
+export interface VerifiedEvent extends JWTPayload {
+  iss: string;
+  sub: string;
+  iat: number;
+  jti: string;
+}
+
 type Clock = Pick<Context, "lifetimes" | "now" | "nowSeconds" | "onError">;
 
 function problemOf(error: unknown, ctx: Clock): AssertionProblem {
@@ -136,13 +144,7 @@ async function verifyWithAnyKey(jwt: string, getKey: JWTVerifyGetKey, options: J
   }
 }
 
-/** Check a signed JWT against a key lookup. The checks WAG and auth.md share. */
-export async function verifyWithKeys(
-  ctx: Clock,
-  jwt: string,
-  getKey: JWTVerifyGetKey,
-  rules: AssertionRules,
-): Promise<VerifiedAssertion> {
+async function verify(ctx: Clock, jwt: string, getKey: JWTVerifyGetKey, rules: AssertionRules, expires: boolean): Promise<JWTPayload> {
   const { header } = peek(jwt);
   const type = normalizeType(header.typ);
   if (!rules.types.map(normalizeType).includes(type) || (header.typ !== undefined && type === undefined)) {
@@ -156,7 +158,7 @@ export async function verifyWithKeys(
       algorithms: ALGORITHMS,
       issuer: rules.issuer,
       audience: rules.audiences,
-      requiredClaims: ["iss", "sub", "aud", "exp", "iat", "jti"],
+      requiredClaims: ["iss", "sub", "aud", "iat", "jti", ...(expires ? ["exp"] : [])],
       clockTolerance: skew,
       currentDate: ctx.now(),
     });
@@ -167,7 +169,7 @@ export async function verifyWithKeys(
 
   const { sub, jti, exp, iat, aud } = claims;
   if (typeof sub !== "string" || !sub || typeof jti !== "string" || !jti) throw new AssertionError("missing_claim");
-  if (typeof exp !== "number" || typeof iat !== "number") throw new AssertionError("missing_claim");
+  if (typeof iat !== "number" || (expires && typeof exp !== "number")) throw new AssertionError("missing_claim");
   // These end up in storage keys, tokens and logs, so they are kept to a sane size.
   if (sub.length > MAX_IDENTIFIER_LENGTH || jti.length > MAX_IDENTIFIER_LENGTH) throw new AssertionError("invalid_claim");
   if (rules.singleAudience && typeof aud !== "string") throw new AssertionError("wrong_audience");
@@ -175,9 +177,19 @@ export async function verifyWithKeys(
   const now = ctx.nowSeconds();
   if (iat > now + skew) throw new AssertionError("issued_in_future");
   const maxSeconds = rules.maxSeconds ?? ctx.lifetimes.maxAssertionSeconds;
-  if (exp > now + maxSeconds + skew) throw new AssertionError("too_long");
+  if (expires && (exp as number) > now + maxSeconds + skew) throw new AssertionError("too_long");
 
-  return claims as VerifiedAssertion;
+  return claims;
+}
+
+/** Check a signed JWT against a key lookup. The checks WAG and auth.md share. */
+export async function verifyWithKeys(
+  ctx: Clock,
+  jwt: string,
+  getKey: JWTVerifyGetKey,
+  rules: AssertionRules,
+): Promise<VerifiedAssertion> {
+  return (await verify(ctx, jwt, getKey, rules, true)) as VerifiedAssertion;
 }
 
 /** Check an assertion from an issuer an admin registered, under that issuer's keys only. */
@@ -194,4 +206,20 @@ export async function verifyTrustedAssertion(
     throw new AssertionError(problemOf(error, ctx));
   }
   return verifyWithKeys(ctx, jwt, getKey, rules);
+}
+
+/** Check a security event from a registered issuer. The same checks, but `exp` may be absent. */
+export async function verifyTrustedEvent(
+  ctx: Clock & Pick<Context, "keyCache">,
+  jwt: string,
+  keys: IssuerKeys,
+  rules: AssertionRules,
+): Promise<VerifiedEvent> {
+  let getKey: JWTVerifyGetKey;
+  try {
+    getKey = await ctx.keyCache.resolve(rules.issuer, keys);
+  } catch (error) {
+    throw new AssertionError(problemOf(error, ctx));
+  }
+  return (await verify(ctx, jwt, getKey, rules, false)) as VerifiedEvent;
 }

@@ -74,6 +74,12 @@ export async function readForm(request: Request, repeatable: string[] = []): Pro
   return form;
 }
 
+/** Read a body that is one JWT, sent under a media type of its own. */
+export async function readJwt(request: Request, type: string): Promise<string> {
+  if (mediaType(request) !== type) throw new BadRequest(`The body must be ${type}.`);
+  return (await readText(request)).trim();
+}
+
 export async function readJson(request: Request): Promise<Record<string, unknown>> {
   if (mediaType(request) !== "application/json") throw new BadRequest("The body must be application/json.");
   let body: unknown;

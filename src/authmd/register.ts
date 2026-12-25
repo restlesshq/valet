@@ -8,10 +8,12 @@ import {
   ID_JAG_TYPE,
   claimFor,
   grantableScopes,
+  isRevocationMarker,
   isSignedOut,
   mintIdentityAssertion,
   newRegistration,
   normalizeEmail,
+  providerRegistration,
   setClaimToken,
   startAttempt,
 } from "./registrations.js";
@@ -133,6 +135,12 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     );
   }
 
+  // A sign-in cannot be later than the ID-JAG that reports it. Holding to that is what lets a
+  // revocation be forgotten in time: every ID-JAG from before it has a sign-in that goes stale.
+  if ((claims.auth_time as number) > claims.iat + skew) {
+    return profileError(400, "invalid_request", "The ID-JAG's auth_time is later than the ID-JAG itself. Mint a new one.");
+  }
+
   const { providerRegistrationsPerHourPerIp: perIp, providerRegistrationsPerHour: total } = ctx.limits;
   if (await overLimit(ctx, request, "provider", { windowSeconds: 3600, perIp, total })) return rateLimited();
 
@@ -143,11 +151,11 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     return profileError(400, "invalid_request", "The ID-JAG has already been used. Mint a new one.");
   }
 
-  // One registration per person at a provider, under an ID derived from the pair. Looked up by
-  // that ID as well, in case storage has dropped the pointer to an old row before the row itself.
-  const id = `reg_${(await sha256Hex(`${ctx.issuer}\n${provider.issuer}\n${claims.sub}`)).slice(0, 32)}`;
-  const existing =
-    (await ctx.storage.registrations.findByProvider(provider.issuer, claims.sub)) ?? (await ctx.storage.registrations.find(id));
+  const { id, existing } = await providerRegistration(ctx, provider.issuer, claims.sub);
+  // The provider has revoked this person since. Only an ID-JAG it minted afterwards counts.
+  if (existing?.revokedAt && claims.iat * 1000 <= existing.revokedAt.getTime()) {
+    return profileError(400, "invalid_request", "The ID-JAG is from before the provider revoked this identity. Mint a new one.");
+  }
   // A link the person has since signed out of counts for nothing: they are asked again.
   if (existing?.claimedBy && (await isSignedOut(ctx, existing))) {
     delete existing.claimedBy;
@@ -170,6 +178,8 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
   const registration = existing ?? newRegistration(ctx, "identity_assertion", []);
   // Two first requests arriving together cannot each make one: the second create is refused.
   if (!existing) registration.id = id;
+  // A record that only held a revocation counts as new: this is the first an agent has made of it.
+  const isNew = isRevocationMarker(registration);
   registration.provider = { issuer: provider.issuer, subject: claims.sub };
   registration.claimEmail = email;
 
@@ -188,7 +198,7 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
     delete registration.claimTokenHash;
     delete registration.claimTokenExpiresAt;
     await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));
-    if (!existing) ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
+    if (isNew) ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
     ctx.emit({ type: "account.created", registrationId: registration.id, personId: person.id });
     return json(200, {
       registration_id: registration.id,
@@ -200,15 +210,14 @@ async function registerIdJag(ctx: Context, request: Request, body: Record<string
 
   // An account exists (or the owner creates none this way): a provider's word alone never
   // binds one. The person signs in and confirms.
-  registration.expiresAt = new Date(ctx.now().getTime() + ctx.lifetimes.claimWindowSeconds * 1000);
+  const window = new Date(ctx.now().getTime() + ctx.lifetimes.claimWindowSeconds * 1000);
+  // Never sooner than it already was: a record that holds a revocation has to outlast the
+  // ID-JAGs from before it, however short the claim window is.
+  if (!registration.expiresAt || registration.expiresAt < window) registration.expiresAt = window;
   const claimToken = await setClaimToken(ctx, registration);
   const claim = await startAttempt(ctx, registration);
-  if (existing) {
-    await ctx.storage.registrations.save(registration);
-  } else {
-    await ctx.storage.registrations.create(registration);
-    ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
-  }
+  await (existing ? ctx.storage.registrations.save(registration) : ctx.storage.registrations.create(registration));
+  if (isNew) ctx.emit({ type: "registration.created", registrationId: registration.id, kind: "identity_assertion" });
   ctx.emit({ type: "claim.requested", registrationId: registration.id });
 
   return challenge("interaction_required", "The person must sign in and confirm linking this provider to their account.", {

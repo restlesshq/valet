@@ -2,13 +2,14 @@ import { isExpired, isSignedOut } from "../authmd/registrations.js";
 import type { Context, CredentialRequest } from "../config.js";
 import { splitScope } from "../http.js";
 import { isCurrentPass, isEnded } from "../oauth/signins.js";
-import type { AccessTokenClaims } from "./accessToken.js";
+import { isRevoked, type AccessTokenClaims } from "./accessToken.js";
 
-/** Who a verified pass is for. Null when what stands behind it has ended since it was signed:
+/** Who a verified pass is for. Null when the pass was revoked, or what stands behind it has ended:
  *  the agent signed out, the person signed everything out, or a claim replaced the registration. */
 export async function callerOf(ctx: Context, claims: AccessTokenClaims): Promise<CredentialRequest | null> {
   const scopes = splitScope(claims.scope);
   const principal = claims.valet;
+  if (await isRevoked(ctx, claims)) return null;
   if (principal.standard === "wag") return { principal, scopes };
   if (principal.standard === "poppy") {
     // A pass signed by an older version has no sign-in or generation on it. It cannot be

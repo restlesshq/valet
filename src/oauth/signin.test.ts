@@ -665,4 +665,23 @@ describe("revocation", () => {
     await refusal(await revoke(t, ""), 400, "invalid_request");
     expect((await refresh(t, token)).status).toBe(200);
   });
+
+  it("ends one pass for the agent it was issued to, and leaves the sign-in standing", async () => {
+    const t = start();
+    const tokens = await body(await exchange(t, await approve(t, ["api.read"])));
+    expect((await revoke(t, tokens.access_token)).status).toBe(200);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+
+    const next = await refresh(t, tokens.refresh_token);
+    expect(next.status).toBe(200);
+    expect(await t.valet.verifyAccessToken((await body(next)).access_token)).not.toBeNull();
+  });
+
+  it("will not end a Personal Agent's pass for another agent, or for nobody", async () => {
+    const t = start();
+    const tokens = await body(await exchange(t, await approve(t, ["api.read"])));
+    expect((await revoke(t, tokens.access_token, other)).status).toBe(200);
+    await refusal(await revoke(t, tokens.access_token, null), 401, "invalid_client");
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+  });
 });

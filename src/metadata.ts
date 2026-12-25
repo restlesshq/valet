@@ -1,4 +1,4 @@
-import { CLAIM_GRANT, ID_JAG_TOKEN_TYPE, JWT_BEARER_GRANT, endpoints } from "./authmd/registrations.js";
+import { ASSERTION_REVOKED_EVENT, CLAIM_GRANT, ID_JAG_TOKEN_TYPE, JWT_BEARER_GRANT, endpoints } from "./authmd/registrations.js";
 import type { Context } from "./config.js";
 import { CLIENT_ASSERTION_ALGS } from "./oauth/clientAssertion.js";
 import { resources } from "./token/accessToken.js";
@@ -15,6 +15,8 @@ export function metadata(ctx: Context): Record<string, unknown> {
   const document: Record<string, unknown> = {
     issuer: ctx.issuer,
     token_endpoint: urls.token,
+    // Any agent may end a pass it holds (RFC 7009).
+    revocation_endpoint: urls.revoke,
     jwks_uri: urls.jwks,
     // The jwt-bearer grant needs no client. A Personal Agent signs in with its own key.
     token_endpoint_auth_methods_supported: ["none", ...(ctx.canSignIn ? ["private_key_jwt"] : [])],
@@ -35,7 +37,6 @@ export function metadata(ctx: Context): Record<string, unknown> {
   if (ctx.canSignIn) {
     Object.assign(document, {
       authorization_endpoint: urls.authorize,
-      revocation_endpoint: urls.revoke,
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_signing_alg_values_supported: CLIENT_ASSERTION_ALGS,
       authorization_response_iss_parameter_supported: true,
@@ -49,6 +50,8 @@ export function metadata(ctx: Context): Record<string, unknown> {
       ...(canApprove ? { claim_endpoint: urls.claim } : {}),
       identity_types_supported: identityTypes,
       ...(canApprove ? { identity_assertion: { assertion_types_supported: [ID_JAG_TOKEN_TYPE] } } : {}),
+      // Where a provider reports that a person's sign-in there has ended.
+      ...(canApprove ? { events_endpoint: urls.events, events_supported: [ASSERTION_REVOKED_EVENT] } : {}),
     };
   }
   return document;

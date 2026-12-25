@@ -1,4 +1,5 @@
 import { claimPage, completeClaim, startClaim } from "./authmd/claim.js";
+import { receiveEvent } from "./authmd/events.js";
 import { registerAgent } from "./authmd/register.js";
 import { selfCheck } from "./check.js";
 import { createContext, type Context, type ValetConfig } from "./config.js";
@@ -12,7 +13,7 @@ import { signOutEverywhere } from "./oauth/signins.js";
 import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
 import { callerOf } from "./token/caller.js";
 import { tokenEndpoint } from "./token/endpoint.js";
-import { revokeEndpoint } from "./token/poppy.js";
+import { revokeEndpoint } from "./token/revoke.js";
 
 export interface Valet {
   /** Where this Valet is served: the issuer it was configured with. */
@@ -70,6 +71,7 @@ const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
   "/agent/identity": { POST: registerAgent },
   "/agent/identity/claim": { POST: startClaim },
   "/agent/identity/claim/complete": { POST: completeClaim },
+  "/agent/event/notify": { POST: receiveEvent },
   "/claim": { GET: claimPage },
 };
 

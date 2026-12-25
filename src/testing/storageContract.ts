@@ -83,6 +83,7 @@ export function storageContract(name: string, make: () => Promise<{ storage: Sto
         claimEmail: "alice@example.com",
         attempt: { id: "cla_1", tokenHash: unique(), codeHash: "h", expiresAt: later(600) },
         provider: { issuer: "https://provider.example", subject: "user#1" },
+        revokedAt: later(-60),
       });
       await storage.registrations.create(stored);
       expect(await storage.registrations.find(stored.id)).toEqual(stored);

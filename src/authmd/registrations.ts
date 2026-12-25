@@ -8,6 +8,8 @@ export const ID_JAG_TYPE = "oauth-id-jag+jwt";
 export const ID_JAG_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id-jag";
 export const JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 export const CLAIM_GRANT = "urn:workos:agent-auth:grant-type:claim";
+/** The one security event Valet acts on: a provider's sign-in for a person has ended. */
+export const ASSERTION_REVOKED_EVENT = "https://schemas.workos.com/events/agent/auth/identity/assertion/revoked";
 
 export function endpoints(ctx: Pick<Context, "issuer">) {
   return {
@@ -19,7 +21,23 @@ export function endpoints(ctx: Pick<Context, "issuer">) {
     claim: `${ctx.issuer}/agent/identity/claim`,
     claimComplete: `${ctx.issuer}/agent/identity/claim/complete`,
     claimPage: `${ctx.issuer}/claim`,
+    events: `${ctx.issuer}/agent/event/notify`,
   };
+}
+
+/** The registration for one person at a provider, and the ID it has or would be given. There is
+ *  one per pair, under an ID derived from it, so two first requests cannot each make their own. */
+export async function providerRegistration(ctx: Context, issuer: string, subject: string) {
+  const id = `reg_${(await sha256Hex(`${ctx.issuer}\n${issuer}\n${subject}`)).slice(0, 32)}`;
+  // Looked up by ID as well, in case storage has dropped the pointer to an old row before the row.
+  const existing = (await ctx.storage.registrations.findByProvider(issuer, subject)) ?? (await ctx.storage.registrations.find(id));
+  return { id, existing };
+}
+
+/** True for a record made only to hold the time of a revocation. No agent has registered with
+ *  it, so it has no email, and nothing was ever issued on it. */
+export function isRevocationMarker(registration: Registration): boolean {
+  return registration.kind === "identity_assertion" && registration.claimEmail === undefined;
 }
 
 /** Lower-cased and trimmed, or null when it does not look like an email. */

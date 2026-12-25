@@ -502,6 +502,16 @@ describe("ID-JAG registration", () => {
     }
   });
 
+  it("refuses an ID-JAG whose sign-in is later than the ID-JAG itself", async () => {
+    const t = start();
+    const now = t.clock.seconds();
+    const impossible = await idJag(t, { iat: now - 200, auth_time: now - 30 });
+    const json = await refused(await present(t, impossible), 400, "invalid_request");
+    expect(json.error_description).toMatch(/auth_time is later than the ID-JAG itself/);
+    // Within the allowance for two clocks that disagree, it is taken.
+    await refused(await present(t, await idJag(t, { iat: now - 60, auth_time: now - 30 })), 401, "interaction_required");
+  });
+
   it("checks freshness even for a pair it already trusts", async () => {
     const t = start();
     const stepUp = await body(await present(t, await idJag(t)));
@@ -772,5 +782,378 @@ describe("assertions in our own name", () => {
     await refused(await exchange(t, access_token), 400, "invalid_grant");
     // And an identity assertion is not an access token.
     expect(await t.valet.verifyAccessToken(identity_assertion)).toBeNull();
+  });
+});
+
+describe("revoking a pass", () => {
+  const revoke = (t: Harness, fields: Record<string, string>) =>
+    t.valet.handle(new Request(`${ISSUER}/oauth/revoke`, { method: "POST", body: new URLSearchParams(fields) }));
+
+  const withPass = async () => {
+    const t = setup({ anonymous: { scopes: ["api.read"] } });
+    const registration = await body(await register(t, { type: "anonymous" }));
+    const pass = (await body(await exchange(t, registration.identity_assertion))).access_token as string;
+    return { t, registration, pass };
+  };
+
+  it("ends the one pass, and leaves the agent able to get another", async () => {
+    const { t, registration, pass } = await withPass();
+    const other = (await body(await exchange(t, registration.identity_assertion))).access_token as string;
+
+    const response = await revoke(t, { token: pass, token_type_hint: "access_token" });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("");
+    expect(await t.valet.verifyAccessToken(pass)).toBeNull();
+    expect(await t.valet.verifyAccessToken(other)).not.toBeNull();
+    expect(t.events).toContainEqual({ type: "token.revoked", standard: "auth.md", subject: registration.registration_id });
+
+    // Only the pass ended. The assertion still exchanges, as the standard has it.
+    const next = (await body(await exchange(t, registration.identity_assertion))).access_token as string;
+    expect(await t.valet.verifyAccessToken(next)).not.toBeNull();
+  });
+
+  it("answers 200 when asked twice, and for a token it never issued", async () => {
+    const { t, pass } = await withPass();
+    expect((await revoke(t, { token: pass })).status).toBe(200);
+    expect((await revoke(t, { token: pass })).status).toBe(200);
+    expect((await revoke(t, { token: "made-up" })).status).toBe(200);
+
+    const forged = await provider.sign({ ...decodeJwt(pass), jti: "forged" }, { typ: "at+jwt" });
+    expect((await revoke(t, { token: forged })).status).toBe(200);
+    expect(t.events.filter((event) => event.type === "token.revoked")).toHaveLength(2);
+  });
+
+  it("does nothing for a pass that has already expired", async () => {
+    const { t, pass } = await withPass();
+    t.clock.advance(301);
+    expect((await revoke(t, { token: pass })).status).toBe(200);
+    expect(t.events.filter((event) => event.type === "token.revoked")).toEqual([]);
+  });
+
+  it("remembers a revoked pass only until it would have expired", async () => {
+    const { t, pass } = await withPass();
+    const kept: [string, Date][] = [];
+    const increment = t.storage.counters.increment;
+    t.storage.counters.increment = (key, expiresAt) => {
+      kept.push([key, expiresAt]);
+      return increment(key, expiresAt);
+    };
+    await revoke(t, { token: pass });
+
+    const { jti, exp } = decodeJwt(pass);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]![0]).toMatch(new RegExp(`:pass-revoked:${jti}$`));
+    // A minute past the pass's own end, so one checked in its last second is still refused.
+    expect(kept[0]![1]).toEqual(new Date((exp! + 60) * 1000));
+    t.clock.advance(400);
+    expect(await t.storage.counters.read(kept[0]![0])).toBe(0);
+  });
+
+  it("refuses a request with no token, or in the wrong form", async () => {
+    const { t, pass } = await withPass();
+    await refused(await revoke(t, {}), 400, "invalid_request");
+    await refused(await t.postJson("/oauth/revoke", { token: pass }), 400, "invalid_request");
+    expect(await t.valet.verifyAccessToken(pass)).not.toBeNull();
+  });
+});
+
+describe("a provider's security events", () => {
+  const REVOKED = "https://schemas.workos.com/events/agent/auth/identity/assertion/revoked";
+
+  const idJag = (t: Harness, overrides: Record<string, unknown> = {}) =>
+    provider.sign(
+      {
+        iss: PROVIDER,
+        sub: "provider-user-1",
+        aud: RESOURCE,
+        iat: t.clock.seconds(),
+        exp: t.clock.seconds() + 300,
+        jti: crypto.randomUUID(),
+        auth_time: t.clock.seconds() - 60,
+        email: "alice@example.com",
+        email_verified: true,
+        ...overrides,
+      },
+      { typ: "oauth-id-jag+jwt" },
+    );
+  const present = async (t: Harness, assertion?: string) =>
+    register(t, { type: "identity_assertion", assertion_type: ID_JAG, assertion: assertion ?? (await idJag(t)) });
+
+  /** A Security Event Token. Pass `undefined` to leave a claim out. */
+  const event = (t: Harness, overrides: Record<string, unknown> = {}, signer = provider, typ = "secevent+jwt") =>
+    signer.sign(
+      { iss: PROVIDER, sub: "provider-user-1", aud: ISSUER, iat: t.clock.seconds(), jti: crypto.randomUUID(), events: { [REVOKED]: {} }, ...overrides },
+      { typ },
+    );
+  const notify = (t: Harness, token: string, type = "application/secevent+jwt") =>
+    t.valet.handle(new Request(`${ISSUER}/agent/event/notify`, { method: "POST", headers: { "content-type": type }, body: token }));
+
+  /** A person has confirmed the link, and the agent holds a pass, an assertion and a claim token. */
+  const linked = async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const first = await body(await present(t));
+    await t.approve(first.claim, ALICE, { scopes: ["api.write"] });
+    const tokens = await body(await poll(t, first.claim_token));
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+    return { t, first, tokens };
+  };
+
+  async function turnedAway(response: Response, err: string) {
+    expect(response.status).toBe(400);
+    expect(response.headers.get("content-language")).toBe("en");
+    expect(response.headers.get("content-type")).toBe("application/json");
+    const json = await body(response);
+    expect(json.err).toBe(err);
+    expect(typeof json.description).toBe("string");
+    return json.description as string;
+  }
+
+  it("ends the assertion, every pass from it, and the claim token that would hand out more", async () => {
+    const { t, first, tokens } = await linked();
+    t.clock.advance(5);
+    const response = await notify(t, await event(t));
+    expect(response.status).toBe(202);
+    expect(await response.text()).toBe("");
+
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+    await refused(await exchange(t, tokens.identity_assertion), 400, "invalid_grant");
+    await refused(await poll(t, first.claim_token), 400, "expired_token");
+    expect(t.events).toContainEqual({ type: "registration.revoked", registrationId: first.registration_id, issuer: PROVIDER });
+  });
+
+  it("lets the agent back in on an ID-JAG minted afterwards, with nobody asked again", async () => {
+    const { t, first } = await linked();
+    t.clock.advance(5);
+    await notify(t, await event(t));
+    t.clock.advance(5);
+
+    const again = await present(t);
+    expect(again.status).toBe(200);
+    const fresh = await body(again);
+    expect(fresh).toMatchObject({ registration_id: first.registration_id, scopes: ["api.read", "api.write"] });
+    expect((await exchange(t, fresh.identity_assertion)).status).toBe(200);
+  });
+
+  it("refuses an ID-JAG minted before the revocation, which would undo it", async () => {
+    const { t } = await linked();
+    t.clock.advance(5);
+    const early = await idJag(t);
+    const sameSecond = await idJag(t);
+    await notify(t, await event(t));
+    t.clock.advance(5);
+
+    const json = await refused(await present(t, early), 400, "invalid_request");
+    expect(json.error_description).toMatch(/before the provider revoked/);
+    await refused(await present(t, sameSecond), 400, "invalid_request");
+  });
+
+  it("does the work once when the provider sends the same event again", async () => {
+    const { t } = await linked();
+    t.clock.advance(5);
+    const sent = await event(t);
+    const earlier = await event(t, { iat: t.clock.seconds() - 3 });
+    expect((await notify(t, sent)).status).toBe(202);
+    t.clock.advance(5);
+    const fresh = await body(await present(t));
+
+    // The provider never saw our answer and tries again. What was issued since is left alone.
+    expect((await notify(t, sent)).status).toBe(202);
+    // So is it when a different event arrives late that speaks of an earlier moment.
+    expect((await notify(t, earlier)).status).toBe(202);
+    expect((await exchange(t, fresh.identity_assertion)).status).toBe(200);
+    expect(t.events.filter((seen) => seen.type === "registration.revoked")).toHaveLength(1);
+  });
+
+  it("remembers a revocation for someone it has never met, so an ID-JAG from before it is refused", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const early = await idJag(t);
+    t.clock.advance(5);
+    expect((await notify(t, await event(t))).status).toBe(202);
+    expect(t.events).toEqual([]);
+
+    const json = await refused(await present(t, early), 400, "invalid_request");
+    expect(json.error_description).toMatch(/before the provider revoked/);
+
+    // One the provider mints afterwards starts the usual confirmation, and counts as a new registration.
+    t.clock.advance(5);
+    const pending = await body(await present(t));
+    expect(pending.error).toBe("interaction_required");
+    expect(t.events.filter((seen) => seen.type === "registration.created")).toHaveLength(1);
+    expect((await t.approve(pending.claim, ALICE)).status).toBe(200);
+    expect((await poll(t, pending.claim_token)).status).toBe(200);
+  });
+
+  it("keeps a revocation at least as long as an ID-JAG from before it could still be presented", async () => {
+    // A claim window far shorter than the hour an ID-JAG's sign-in may be old.
+    const t = setup({ identity: testIdentity, providers: trusted(), lifetimes: { claimWindowSeconds: 900, userCodeSeconds: 600 } });
+    const at = t.clock.seconds();
+    const outlasts = new Date((at + 3600) * 1000);
+
+    // For someone never met: the empty registration.
+    await notify(t, await event(t, { sub: "provider-user-9" }));
+    const marker = await t.storage.registrations.findByProvider(PROVIDER, "provider-user-9");
+    expect(marker!.expiresAt!.getTime()).toBeGreaterThan(outlasts.getTime());
+
+    // For a confirmation under way, whose own window closes in minutes.
+    const pending = await body(await present(t));
+    await notify(t, await event(t));
+    const stored = await t.storage.registrations.find(pending.registration_id);
+    expect(stored!.expiresAt!.getTime()).toBeGreaterThan(outlasts.getTime());
+
+    // A new ID-JAG starts the confirmation again. Its short window must not bring the end forward.
+    t.clock.advance(5);
+    const again = await body(await present(t));
+    expect(again.error).toBe("interaction_required");
+    const restarted = await t.storage.registrations.find(pending.registration_id);
+    expect(restarted!.expiresAt!.getTime()).toBeGreaterThan(outlasts.getTime());
+    // The claim itself still ends when the short window does.
+    expect(Date.parse(again.claim_token_expires)).toBe((t.clock.seconds() + 900) * 1000);
+
+    // Once claimed a registration is kept for good, so there is nothing to push back.
+    const { t: other, first } = await linked();
+    await notify(other, await event(other));
+    expect((await other.storage.registrations.find(first.registration_id))!.expiresAt).toBeUndefined();
+  });
+
+  it("tells the owner nothing about a record that only ever held a revocation", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    await notify(t, await event(t));
+    t.clock.advance(5);
+    const second = await event(t);
+    await notify(t, second);
+    expect(t.events).toEqual([]);
+    const marker = await t.storage.registrations.findByProvider(PROVIDER, "provider-user-1");
+    expect(marker).toMatchObject({ epoch: 0, revokedAt: new Date(t.clock.seconds() * 1000) });
+  });
+
+  it("will not let an ID-JAG from before a revocation create an account, where the owner allows that", async () => {
+    const people: string[] = [];
+    const identity: Identity = {
+      ...testIdentity,
+      findByEmail: async (email) => (people.includes(email) ? { id: `user_${email}`, email, emailVerified: true } : null),
+      create: async ({ email }) => {
+        people.push(email);
+        return { id: `user_${email}`, email, emailVerified: true };
+      },
+    };
+    const t = setup({ identity, providers: trusted() });
+    const early = await idJag(t, { email: "new@example.com" });
+    t.clock.advance(5);
+    await notify(t, await event(t));
+
+    await refused(await present(t, early), 400, "invalid_request");
+    expect(people).toEqual([]);
+    t.clock.advance(5);
+    expect((await present(t, await idJag(t, { email: "new@example.com" }))).status).toBe(200);
+    expect(people).toEqual(["new@example.com"]);
+  });
+
+  it("does not let an event sent again reach a registration made since", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const sent = await event(t);
+    expect((await notify(t, sent)).status).toBe(202);
+    t.clock.advance(5);
+    const pending = await body(await present(t));
+
+    expect((await notify(t, sent)).status).toBe(202);
+    expect((await t.approve(pending.claim, ALICE)).status).toBe(200);
+    expect((await poll(t, pending.claim_token)).status).toBe(200);
+  });
+
+  it("does the work when an event is sent again after a write that lost a race", async () => {
+    const { t, first, tokens } = await linked();
+    const save = t.storage.registrations.save;
+    t.storage.registrations.save = async () => {
+      throw new StaleWrite();
+    };
+    const sent = await event(t);
+    expect((await notify(t, sent)).status).toBe(503);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+
+    t.storage.registrations.save = save;
+    expect((await notify(t, sent)).status).toBe(202);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+    expect(first.registration_id).toMatch(/^reg_/);
+  });
+
+  it("stops a confirmation that was still under way", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    const pending = await body(await present(t));
+    expect((await notify(t, await event(t))).status).toBe(202);
+
+    expect((await t.approve(pending.claim, ALICE)).status).not.toBe(200);
+    await refused(await poll(t, pending.claim_token), 400, "expired_token");
+    expect((await t.storage.registrations.find(pending.registration_id))?.claimedBy).toBeUndefined();
+  });
+
+  it("leaves everyone else alone, and takes an event about someone it has never met", async () => {
+    const { t, tokens } = await linked();
+    expect((await notify(t, await event(t, { sub: "provider-user-2" }))).status).toBe(202);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+    expect(t.events.filter((seen) => seen.type === "registration.revoked")).toEqual([]);
+  });
+
+  it("accepts a kind of event it has nothing to do for", async () => {
+    const { t, tokens } = await linked();
+    const other = await event(t, { events: { "https://schemas.openid.net/secevent/risc/event-type/account-enabled": {} } });
+    expect((await notify(t, other)).status).toBe(202);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+  });
+
+  it("accepts an event addressed to several services, and one addressed to the API", async () => {
+    const { t, tokens } = await linked();
+    expect((await notify(t, await event(t, { aud: RESOURCE, sub: "nobody" }))).status).toBe(202);
+    expect((await notify(t, await event(t, { aud: ["https://other-service.example", ISSUER] }))).status).toBe(202);
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).toBeNull();
+  });
+
+  it("refuses an event it cannot trust, in the shape the standard gives", async () => {
+    const { t, tokens } = await linked();
+    const now = t.clock.seconds();
+    const cases: [string, string | Promise<string>, string][] = [
+      ["signed by someone else", event(t, {}, stranger), "authentication_failed"],
+      ["past its own expiry", event(t, { exp: now - 3600 }), "authentication_failed"],
+      ["addressed to another service", event(t, { aud: "https://other-service.example" }), "invalid_audience"],
+      ["typed as a plain JWT", event(t, {}, provider, "JWT"), "invalid_request"],
+      ["typed as an ID-JAG", event(t, {}, provider, "oauth-id-jag+jwt"), "invalid_request"],
+      ["with no events", event(t, { events: undefined }), "invalid_request"],
+      ["with an empty events object", event(t, { events: {} }), "invalid_request"],
+      ["with events as a list", event(t, { events: [REVOKED] }), "invalid_request"],
+      ["with no subject", event(t, { sub: undefined }), "invalid_request"],
+      ["with no ID", event(t, { jti: undefined }), "invalid_request"],
+      ["with no issue time", event(t, { iat: undefined }), "invalid_request"],
+      ["issued in the future", event(t, { iat: now + 3600 }), "invalid_request"],
+      ["issued more than a day ago", event(t, { iat: now - 25 * 3600 }), "invalid_request"],
+      ["that is not a JWT", "nope", "invalid_request"],
+      ["that is empty", "", "invalid_request"],
+    ];
+    for (const [name, token, err] of cases) {
+      const description = await turnedAway(await notify(t, await token), err);
+      expect(description, name).not.toContain("provider-user-1");
+    }
+    await turnedAway(await notify(t, await event(t), "application/jwt"), "invalid_request");
+    await turnedAway(await notify(t, await event(t, { iss: "https://unknown.example" })), "invalid_issuer");
+    expect(await t.valet.verifyAccessToken(tokens.access_token)).not.toBeNull();
+  });
+
+  it("takes events from nobody when no one can sign in", async () => {
+    const t = setup({ providers: trusted(), anonymous: { scopes: ["api.read"] } });
+    await turnedAway(await notify(t, await event(t)), "invalid_issuer");
+  });
+
+  it("asks the provider to send again when its keys do not load", async () => {
+    const t = setup({
+      identity: testIdentity,
+      providers: [{ issuer: PROVIDER, name: "Acme Assistant", keys: { jwksUri: `${PROVIDER}/keys.json` } }],
+      fetch: (async () => new Response("down", { status: 503 })) as typeof fetch,
+    });
+    const response = await notify(t, await event(t));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("30");
+  });
+
+  it("answers only a POST", async () => {
+    const t = setup({ identity: testIdentity, providers: trusted() });
+    expect((await t.valet.handle(new Request(`${ISSUER}/agent/event/notify`))).status).toBe(405);
   });
 });
