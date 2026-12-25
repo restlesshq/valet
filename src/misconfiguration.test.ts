@@ -163,10 +163,11 @@ describe("keys that are wrong are refused when they are made", () => {
   });
 
   it("reports a key that will not load when it is first used, and not as a crash", async () => {
-    // The shape is right and the numbers are nonsense, which only shows when the key is imported.
+    // The shape is right and the numbers are nonsense. Some versions of Node refuse to import it,
+    // and others import it and fail to sign with it. Either way the report names the key.
     const nonsense = { ...signingKey, d: "AAAA", p: "AAAA", q: "AAAA", dp: "AAAA", dq: "AAAA", qi: "AAAA" };
     const unusable = localKeys({ signingKey: nonsense });
-    await expect(unusable.signJwt({ a: 1 }, { typ: "x" })).rejects.toThrow(/signingKey could not be loaded/);
+    await expect(unusable.signJwt({ a: 1 }, { typ: "x" })).rejects.toThrow(/signingKey could not be loaded or does not sign/);
   });
 });
 

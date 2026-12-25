@@ -109,9 +109,12 @@ export function localKeys(given: LocalKeysOptions): Keys {
     try {
       const kid = signingKey.kid ?? (await calculateJwkThumbprint(signingKey));
       const key = await importJWK(signingKey, alg);
+      // Some versions of Node import a key whose numbers are nonsense and only fail when it signs,
+      // with a message that names nothing. So it signs once here, where the failure can say which key.
+      await new SignJWT({}).setProtectedHeader({ alg }).sign(key);
       return { kid, key };
     } catch (error) {
-      throw new Error(`Valet: localKeys.signingKey could not be loaded: ${error instanceof Error ? error.message : "it is not a usable key"}`);
+      throw new Error(`Valet: localKeys.signingKey could not be loaded or does not sign: ${error instanceof Error ? error.message : "it is not a usable key"}`);
     }
   })();
   // The failure is reported when the key is first used. Until then it must not count as unhandled.
