@@ -4,18 +4,20 @@ import {
   describe,
   fail,
   flag,
+  func,
   httpUrl,
   isRecord,
   list,
   methods,
   optionalFunc,
+  optionalText,
   settingsOf,
   text,
   textList,
 } from "./validate.js";
 
 const CONFIG = [
-  "issuer", "resource", "name", "scopes", "storage", "keys", "identity", "anonymous", "upstream", "credential",
+  "issuer", "resource", "name", "scopes", "storage", "keys", "identity", "anonymous", "upstream", "credential", "apiKeys",
   "openapi", "upstreamFetch", "lifetimes", "limits", "clientIp", "onEvent", "onError", "fetch", "agentFetch",
   "keyCache", "now", "selfCheck",
 ] as const;
@@ -174,6 +176,22 @@ export function checkOpenApiDocument(where: string, document: unknown): void {
   }
 }
 
+function checkApiKeys(config: Record<string, unknown>): void {
+  if (config.apiKeys === undefined) return;
+  const apiKeys = settingsOf("apiKeys", config.apiKeys, ["scopes", "automatic", "hint", "connect"]);
+  func("apiKeys.connect", apiKeys.connect);
+  optionalFunc("apiKeys.hint", apiKeys.hint);
+  optionalText("apiKeys.automatic", apiKeys.automatic);
+  const names = textList("apiKeys.scopes", apiKeys.scopes);
+  if (names.length === 0) fail("apiKeys needs at least one scope, or nobody would ever be asked for a key.");
+  const scopes = config.scopes as { name: string }[];
+  for (const name of names) {
+    if (!scopes.some((scope) => scope.name === name)) fail(`apiKeys scope "${name}" is not in scopes.`);
+  }
+  if (config.upstream) fail("apiKeys is set with upstream. With an upstream, Valet asks for the key and keeps it, so use one or the other.");
+  if (!config.identity) fail("apiKeys is set, but there is no identity. A key is kept for a person, so someone has to be signed in.");
+}
+
 /** Refuse any configuration that would fail later, or quietly do something other than what was meant. */
 export function validateConfig(given: ValetConfig): void {
   const config = settingsOf("config", given, CONFIG);
@@ -185,6 +203,7 @@ export function validateConfig(given: ValetConfig): void {
   checkIdentity(config.identity);
   checkUpstream(config.upstream, issuer);
   optionalFunc("credential", config.credential);
+  checkApiKeys(config);
   checkOpenApi(config.openapi);
   for (const name of ["upstreamFetch", "clientIp", "onEvent", "onError", "fetch", "agentFetch", "now"] as const) {
     optionalFunc(name, config[name]);
