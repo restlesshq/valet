@@ -1,7 +1,7 @@
 import type { Context, CredentialRequest } from "../config.js";
 import { replayExpiry, sha256Hex } from "../encoding.js";
 import { json } from "../http.js";
-import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
+import { agentCheckFailed, agentChecksBlocked, overCallLimit } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { poppyAudiences } from "../poppy/document.js";
 import { redactStream, redactText } from "./redact.js";
@@ -214,6 +214,20 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   } catch {
     // Not passed to onError: the message would quote the credential.
     return json(403, { error: "credential_rejected", error_description: REJECTED });
+  }
+
+  // Counted here, after every check of ours, so a call Valet refuses costs the caller nothing
+  // and nobody without a good pass can use up someone else's allowance. A call the API then
+  // turns down, or never answers, still counts: it was sent, and that is the load being limited.
+  const limited = await overCallLimit(ctx, claims.valet, reading);
+  if (limited) {
+    ctx.emit({ type: "call.limited", subject: claims.sub, clientId: claims.client_id, limit: limited.limit, method, path });
+    const what = limited.limit === "writesPerDayPerCaller" ? "changes today" : "calls this minute";
+    return json(
+      429,
+      { error: "rate_limited", error_description: `This agent has made too many ${what}. Try again later.` },
+      { "retry-after": String(limited.retryAfter) },
+    );
   }
 
   // The deadline is for the API to start answering. A long download or a stream is not cut short.

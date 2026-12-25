@@ -70,6 +70,11 @@ describe("a config that is wrong is refused when Valet is created", () => {
     ["half an attempt", { limits: { userCodeAttempts: 0.5 } }, /userCodeAttempts must be a whole number/],
     ["limits as a number", { limits: 5 }, /limits must be an object/],
     ["a misspelled limit", { limits: { userCodeAttempt: 5 } }, /limits\.userCodeAttempt is not a setting. Did you mean userCodeAttempts\?/],
+    ["a call limit of none", { limits: { callsPerMinutePerCaller: 0 } }, /limits\.callsPerMinutePerCaller must be a positive number. It was 0/],
+    ["a call limit given as text", { limits: { callsPerMinutePerCaller: "60" } }, /limits\.callsPerMinutePerCaller must be a positive number. It was a string/],
+    ["half a change a day", { limits: { writesPerDayPerCaller: 1.5 } }, /limits\.writesPerDayPerCaller must be a whole number of at least 1. It was 1\.5/],
+    ["a write limit with no end", { limits: { writesPerDayPerCaller: Infinity } }, /limits\.writesPerDayPerCaller must be a positive number. It was Infinity/],
+    ["a misspelled call limit", { limits: { callsPerMinutePerCallers: 5 } }, /limits\.callsPerMinutePerCallers is not a setting. Did you mean callsPerMinutePerCaller\?/],
   ])("%s", (_name, wrong, message) => {
     expect(broken(wrong)).toThrow(message);
     expect(broken(wrong)).toThrow(/^Valet: /);
