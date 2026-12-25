@@ -22,6 +22,8 @@ export interface AccessTokenClaims {
   scope: string;
   client_id: string;
   valet: Principal;
+  /** Set on a token bound to a key (RFC 9449): the thumbprint of that key. */
+  cnf?: { jkt: string };
   /** The person's API key, locked so only Valet can open it. Set when nothing is stored. */
   valet_key?: string;
 }
@@ -40,7 +42,7 @@ export function resources(ctx: Pick<Context, "issuer" | "resource">): string[] {
 
 export interface TokenResponse {
   access_token: string;
-  token_type: "Bearer";
+  token_type: "Bearer" | "DPoP";
   expires_in: number;
   scope: string;
 }
@@ -52,6 +54,8 @@ export async function signAccessToken(
   scopes: string[],
   audience = ctx.resource,
   carriedKey?: string,
+  /** The thumbprint of the key this pass is bound to. A bound pass needs a proof on every call. */
+  boundTo?: string,
 ): Promise<TokenResponse> {
   const now = ctx.nowSeconds();
   const subject = subjectOf(principal);
@@ -66,12 +70,13 @@ export async function signAccessToken(
     // For a Personal Agent this is the agent, which its Session header must then name.
     client_id: principal.standard === "poppy" ? principal.client : subject,
     valet: principal,
+    ...(boundTo ? { cnf: { jkt: boundTo } } : {}),
     ...(carriedKey ? { valet_key: carriedKey } : {}),
   };
   const token = await ctx.keys.signJwt({ ...claims }, { typ: "at+jwt" });
   return {
     access_token: token,
-    token_type: "Bearer",
+    token_type: boundTo ? "DPoP" : "Bearer",
     expires_in: ctx.lifetimes.accessTokenSeconds,
     scope: claims.scope,
   };

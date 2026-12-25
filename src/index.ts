@@ -58,6 +58,7 @@ export {
   verifyClientAssertion,
   type VerifyClientAssertionInput,
 } from "./oauth/clientAssertion.js";
+export { DPOP_ALGS, DpopError, verifyDpopProof, type VerifiedDpopProof, type VerifyDpopProofInput } from "./oauth/dpop.js";
 export {
   findAgentKey,
   loadAgentIdentity,

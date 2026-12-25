@@ -14,7 +14,7 @@ import {
   type ClaimBlock,
   type Signer,
 } from "../testing/harness.js";
-import { makeTestAgent, serveAgents, type TestAgent } from "../testing/testAgent.js";
+import { makeDpopKey, makeTestAgent, serveAgents, type TestAgent } from "../testing/testAgent.js";
 import { callerHeaders } from "./callerHeaders.js";
 
 const PLATFORM = "https://acme.agents.platform.example";
@@ -1172,7 +1172,7 @@ describe("discovery", () => {
 
 describe("a Personal Agent published the way Muse is", () => {
   // The members Muse's own client metadata has, with this test's keys: ones Poppy 1.0 does not
-  // define, and a statement that it always asks for DPoP-bound tokens, which Valet does not issue.
+  // define, and a statement that it always asks for DPoP-bound tokens.
   async function muse() {
     const made = await makeTestAgent({ host: "muse.example", audience: ISSUER, now: () => clock.seconds() });
     Object.assign(made.documents[made.clientId] as Record<string, unknown>, {
@@ -1204,9 +1204,11 @@ describe("a Personal Agent published the way Muse is", () => {
     expect(server.protected_resources).toContain(`https://${poppy.organization.domain}`);
     expect(server.grant_types_supported).toEqual(expect.arrayContaining(["authorization_code", "refresh_token"]));
     expect(server.token_endpoint_auth_signing_alg_values_supported).toEqual(expect.arrayContaining(["ES256", "PS384"]));
-    // Nothing here offers DPoP or pushed requests, so an agent sends neither and expects neither.
-    expect(server.dpop_signing_alg_values_supported).toBeUndefined();
+    // DPoP is offered, with the algorithm Muse's keys use, so it sends proofs (Poppy 4.5).
+    // Pushed requests are not, so it sends none.
+    expect(server.dpop_signing_alg_values_supported).toContain("ES256");
     expect(server.pushed_authorization_request_endpoint).toBeUndefined();
+    const dpop = await makeDpopKey(() => clock.seconds());
     const api = await get(new URL(poppy.apis[0].url).pathname);
     expect(api.paths["/projects"].get.security).toEqual([{ valet: ["api.read"] }]);
 
@@ -1236,11 +1238,11 @@ describe("a Personal Agent published the way Muse is", () => {
     expect(back.searchParams.get("iss")).toBe(ISSUER);
     expect(back.searchParams.get("state")).toBe("s1");
 
-    // The token request carries a DPoP proof all the same. It is answered with a plain token.
+    // The token request carries a DPoP proof, and is answered with a token bound to its key.
     const exchanged = await t.valet.handle(
       new Request(server.token_endpoint, {
         method: "POST",
-        headers: { dpop: "eyJhbGciOiJFUzI1NiJ9.e30.c2ln" },
+        headers: { dpop: await dpop.proof({ method: "POST", url: server.token_endpoint }) },
         body: new URLSearchParams({
           grant_type: "authorization_code",
           code: back.searchParams.get("code")!,
@@ -1253,16 +1255,17 @@ describe("a Personal Agent published the way Muse is", () => {
     );
     expect(exchanged.status).toBe(200);
     const tokens = await body(exchanged);
-    expect(tokens.token_type).toBe("Bearer");
+    expect(tokens.token_type).toBe("DPoP");
     expect(tokens.scope).toBe("api.read");
     expect(tokens.refresh_token).toEqual(expect.any(String));
 
-    // A call, with the operator's signature headers beside the Session header.
+    // A call, with a proof and the operator's signature headers beside the Session header.
     const url = `${api.servers[0].url}/projects`;
     const response = await t.valet.handle(
       new Request(url, {
         headers: {
-          authorization: `Bearer ${tokens.access_token}`,
+          authorization: `DPoP ${tokens.access_token}`,
+          dpop: await dpop.proof({ method: "GET", url, accessToken: tokens.access_token }),
           "poppy-session": await made.sessionJwt({ method: "GET", url, accessToken: tokens.access_token }),
           "poppy-version": "1.0",
           "signature-agent": '"https://muse.example"',
@@ -1275,15 +1278,15 @@ describe("a Personal Agent published the way Muse is", () => {
     expect(t.calls[0]!.url).toBe(`${UPSTREAM}/projects`);
     expect(t.calls[0]!.headers.authorization).toBe("Bearer sk_alice_key");
 
-    // What it would do next: refresh, with the same proof header.
+    // What it would do next: refresh, with a new proof from the same key.
     const refreshed = await t.valet.handle(
       new Request(server.token_endpoint, {
         method: "POST",
-        headers: { dpop: "eyJhbGciOiJFUzI1NiJ9.e30.c2ln" },
+        headers: { dpop: await dpop.proof({ method: "POST", url: server.token_endpoint }) },
         body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, ...(await made.assertion()) }),
       }),
     );
     expect(refreshed.status).toBe(200);
-    expect((await body(refreshed)).token_type).toBe("Bearer");
+    expect((await body(refreshed)).token_type).toBe("DPoP");
   });
 });

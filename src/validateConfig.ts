@@ -20,7 +20,7 @@ import {
 const CONFIG = [
   "issuer", "resource", "name", "scopes", "storage", "keys", "identity", "anonymous", "upstream", "credential", "apiKeys",
   "verifyKey", "openapi", "upstreamFetch", "lifetimes", "limits", "clientIp", "onEvent", "onError", "fetch", "agentFetch",
-  "keyCache", "now", "selfCheck",
+  "keyCache", "now", "selfCheck", "dpop",
 ] as const;
 const SCOPE = ["name", "description", "write", "paths", "changes", "personalData"] as const;
 const UPSTREAM = ["url", "auth", "allowInsecure", "timeoutSeconds", "callerHeaders"] as const;
@@ -232,6 +232,7 @@ export function validateConfig(given: ValetConfig): void {
   }
   if (config.keyCache !== undefined) methods("keyCache", config.keyCache, ["resolve"]);
   flag("selfCheck", config.selfCheck);
+  flag("dpop", config.dpop);
   if (typeof config.now === "function") {
     const now = (config.now as () => unknown)();
     if (!(now instanceof Date) || Number.isNaN(now.getTime())) fail(`now must return a Date. It returned ${describe(now)}.`);

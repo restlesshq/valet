@@ -4,6 +4,8 @@ import { oauthError, splitScope } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { ClientAssertionError, verifyClientAssertion } from "../oauth/clientAssertion.js";
+import { DpopError, acceptDpopProof } from "../oauth/dpop.js";
+import { endpoints } from "../authmd/registrations.js";
 import { verifyPkceS256 } from "../oauth/pkce.js";
 import { cachedOnly } from "../poppy/agentIdentity.js";
 import { carriedIn, endIfReused, endSignIn, isCurrent, isEnded, markUsed, newSecret } from "../oauth/signins.js";
@@ -76,6 +78,8 @@ async function finish(
   token: TokenResponse,
   scopes: string[],
   carried: string | undefined,
+  /** The key the sign-in is bound to, which every later refresh token keeps. */
+  boundTo: string | null,
 ): Promise<Response> {
   // The new refresh token keeps everything that was granted, not what this one access token asked for.
   const refreshToken = newSecret(grant.family, carried);
@@ -87,6 +91,7 @@ async function finish(
     scopes: grant.scopes,
     ...(grant.resource ? { resource: grant.resource } : {}),
     family: grant.family,
+    ...(boundTo ? { dpopJkt: boundTo } : {}),
     generation: grant.generation,
     expiresAt: new Date(ctx.now().getTime() + ctx.lifetimes.refreshTokenSeconds * 1000),
   });
@@ -112,7 +117,7 @@ async function missing(ctx: Context, secret: string, hash: string, plain: string
   return oauthError("invalid_grant", (await endIfReused(ctx, secret, hash)) ? REUSED : plain);
 }
 
-async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string): Promise<Response> {
+async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string, proofKey: string | null): Promise<Response> {
   const code = form.get("code");
   if (!code) return oauthError("invalid_request", "code is required.");
   const hash = await sha256Hex(code);
@@ -128,7 +133,10 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
   const signed =
     "refusal" in target
       ? target
-      : { ...target, token: await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carriedIn(code)) };
+      : {
+          ...target,
+          token: await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carriedIn(code), proofKey ?? undefined),
+        };
 
   const row = await ctx.storage.grants.takeCode(hash);
   if (!row) return missing(ctx, code, hash, invalid);
@@ -140,10 +148,13 @@ async function codeGrant(ctx: Context, form: URLSearchParams, clientId: string):
     return oauthError("invalid_grant", "The PKCE check failed.");
   }
   if ("refusal" in signed) return signed.refusal;
-  return finish(ctx, row, signed.token, signed.scopes, carriedIn(code));
+  // The key that proved itself here is the one every refresh must prove again (Poppy 4.4).
+  return finish(ctx, row, signed.token, signed.scopes, carriedIn(code), proofKey);
 }
 
-async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: string): Promise<Response> {
+const WRONG_KEY = "This refresh token is bound to a DPoP key. Send a proof signed with that key.";
+
+async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: string, proofKey: string | null): Promise<Response> {
   const refreshToken = form.get("refresh_token");
   if (!refreshToken) return oauthError("invalid_request", "refresh_token is required.");
   const hash = await sha256Hex(refreshToken);
@@ -154,10 +165,13 @@ async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: strin
   const seen = await ctx.storage.grants.findRefreshToken(hash);
   if (!seen) return missing(ctx, refreshToken, hash, invalid);
   if (seen.clientId !== clientId) return oauthError("invalid_grant", "The refresh token was issued to another client.");
+  // A copy of a bound refresh token is worth nothing without the key. Refused before it is spent,
+  // so whoever tried without the key has not ended the real agent's sign-in.
+  if (seen.dpopJkt && seen.dpopJkt !== proofKey) return oauthError("invalid_grant", WRONG_KEY);
   const target = targetOf(ctx, form, seen, true);
   if ("refusal" in target) return target.refusal;
   const carried = carriedIn(refreshToken);
-  const token = await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carried);
+  const token = await signAccessToken(ctx, principalOf(seen), target.scopes, target.audience, carried, proofKey ?? undefined);
 
   // Each use replaces the token. If an old one is ever shown again, two parties hold the
   // sign-in and there is no telling which is the agent, so it ends for both.
@@ -166,16 +180,29 @@ async function refreshGrant(ctx: Context, form: URLSearchParams, clientId: strin
   await markUsed(ctx, hash);
   const refusal = await refusalFor(ctx, row, clientId, "refresh token");
   if (refusal) return refusal;
-  return finish(ctx, row, token, target.scopes, carried);
+  if (row.dpopJkt && row.dpopJkt !== proofKey) return oauthError("invalid_grant", WRONG_KEY);
+  // A sign-in that began without a key stays without one: only the pass is bound to this proof.
+  return finish(ctx, row, token, target.scopes, carried, row.dpopJkt ?? null);
 }
 
 /** The two grants a signed-in Personal Agent uses: its code, then its refresh token. */
 export async function poppyGrant(ctx: Context, request: Request, form: URLSearchParams): Promise<Response> {
   const client = await identifyClient(ctx, request, form);
   if (!client.ok) return client.response;
+
+  // A proof is optional (Poppy 4.5). One that is sent is never ignored: if it fails, nothing is issued.
+  let proofKey: string | null = null;
+  if (ctx.dpop && request.headers.has("dpop")) {
+    try {
+      proofKey = await acceptDpopProof(ctx, request, endpoints(ctx).token);
+    } catch (error) {
+      if (!(error instanceof DpopError)) throw error;
+      return oauthError("invalid_dpop_proof", error.message);
+    }
+  }
   return form.get("grant_type") === "authorization_code"
-    ? codeGrant(ctx, form, client.clientId)
-    : refreshGrant(ctx, form, client.clientId);
+    ? codeGrant(ctx, form, client.clientId, proofKey)
+    : refreshGrant(ctx, form, client.clientId, proofKey);
 }
 
 /** A Personal Agent signs out with its refresh token. Another agent's token is left alone. */

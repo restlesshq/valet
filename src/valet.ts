@@ -11,6 +11,7 @@ import { forwardedOpenApi, poppyDocument, poppyUnavailable } from "./poppy/docum
 import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
 import { connectedPage, disconnectAgent } from "./oauth/connected.js";
 import { endSignInOf, listSignIns, signOutEverywhere, type SignIn } from "./oauth/signins.js";
+import { DpopError, acceptDpopProof } from "./oauth/dpop.js";
 import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
 import { callerOf } from "./token/caller.js";
 import { tokenEndpoint } from "./token/endpoint.js";
@@ -23,8 +24,10 @@ export interface Valet {
   handle(request: Request): Promise<Response>;
   /** The authorization server metadata, for a host that serves it elsewhere. */
   metadata(): Record<string, unknown>;
-  /** Check a pass this Valet issued. Null when it does not verify, or what it stood for has ended. */
-  verifyAccessToken(token: string): Promise<AccessTokenClaims | null>;
+  /** Check a pass this Valet issued. Null when it does not verify, or what it stood for has ended.
+   *  A pass bound to a key (`dpop`) is null without `request`: pass the request it arrived on, and
+   *  its DPoP proof is checked against that request's method and URL, and spent. */
+  verifyAccessToken(token: string, request?: Request): Promise<AccessTokenClaims | null>;
   /** Hand an error to the owner's `onError`. For an adapter with something to report. */
   report(error: unknown): void;
   /** Try everything a request will need: keys, storage and documents. Rejects with what is wrong.
@@ -150,10 +153,21 @@ export function createValet(config: ValetConfig): Valet {
       }
     },
     metadata: () => metadata(ctx),
-    async verifyAccessToken(token) {
+    async verifyAccessToken(token, request) {
       // The same answer the forwarder gives: a pass whose sign-in has ended is not valid here either.
       const claims = await verifyAccessToken(ctx, token);
-      return claims && (await callerOf(ctx, claims)) ? claims : null;
+      if (!claims || !(await callerOf(ctx, claims))) return null;
+      // A bound pass with no proof of its key is a copy until shown otherwise.
+      if (claims.cnf?.jkt) {
+        if (!request || !/^DPoP\s/i.test(request.headers.get("authorization") ?? "")) return null;
+        try {
+          if ((await acceptDpopProof(ctx, request, request.url, token)) !== claims.cnf.jkt) return null;
+        } catch (error) {
+          if (!(error instanceof DpopError)) throw error;
+          return null;
+        }
+      }
+      return claims;
     },
     signOut: (who) => signOutEverywhere(ctx, who),
     signIns: async (who) => listSignIns(ctx, who?.person),

@@ -3,6 +3,7 @@ import { replayExpiry, sha256Hex } from "../encoding.js";
 import { json } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked, overCallLimit } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
+import { DPOP_ALGS, DpopError, acceptDpopProof } from "../oauth/dpop.js";
 import { poppyAudiences } from "../poppy/document.js";
 import { CALLER_HEADER_PREFIX, callerHeaders } from "./callerHeaders.js";
 import { redactStream, redactText } from "./redact.js";
@@ -19,7 +20,7 @@ const REJECTED = "The API did not accept the connected credential. The person mu
 // Never sent on: they belong to one hop, or they are ours and not the API's.
 const DROPPED_REQUEST_HEADERS = new Set([
   "authorization", "cookie", "host", "content-length", "accept-encoding", "expect",
-  "poppy-session", "poppy-version", "forwarded", "proxy-authorization",
+  "poppy-session", "poppy-version", "dpop", "forwarded", "proxy-authorization",
   "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
   // The scope check goes by the real method. These would let a GET ask the API for a DELETE.
   "x-http-method-override", "x-http-method", "x-method-override",
@@ -87,11 +88,24 @@ function challenge(ctx: Context, status: number, error: string | null, descripti
     ...(scope ? [`scope="${scope}"`] : []),
     `resource_metadata="${ctx.issuer}/.well-known/oauth-protected-resource"`,
   ];
-  return json(
+  const response = json(
     status,
     { error: error ?? "unauthorized", error_description: description },
     { "www-authenticate": `Bearer ${parts.join(", ")}` },
   );
+  // One challenge for each scheme accepted here (RFC 9449 section 7.1).
+  if (ctx.dpop) response.headers.append("www-authenticate", `DPoP algs="${DPOP_ALGS.join(" ")}"`);
+  return response;
+}
+
+/** A call with a bound pass and no good proof of its key. */
+function proofRefused(ctx: Context, error: "invalid_token" | "invalid_dpop_proof", description: string): Response {
+  const parts = [
+    `error="${error}"`,
+    `algs="${DPOP_ALGS.join(" ")}"`,
+    `resource_metadata="${ctx.issuer}/.well-known/oauth-protected-resource"`,
+  ];
+  return json(401, { error, error_description: description }, { "www-authenticate": `DPoP ${parts.join(", ")}` });
 }
 
 /** A refused Session header. 400, never 401: OAuth libraries read a 401 as a bad access token. */
@@ -114,7 +128,10 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   const method = request.method.toUpperCase();
   const { search } = new URL(request.url);
 
-  const bearer = /^Bearer\s+(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+  // A pass comes under one of two schemes. Which one it must be is decided by the pass, below.
+  const sent = /^(Bearer|DPoP)\s+(.+)$/i.exec(request.headers.get("authorization") ?? "");
+  const scheme = sent?.[1]!.toLowerCase();
+  const bearer = sent?.[2];
   const claims = bearer ? await verifyAccessToken(ctx, bearer) : null;
 
   // The Session header is optional, and never ignored: one that fails any check is refused.
@@ -160,6 +177,20 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     if (bearer) return challenge(ctx, 401, "invalid_token", "The access token is not valid here or has expired.");
     // The agent is told what to ask for when it signs the person in.
     return challenge(ctx, 401, null, "An access token is required.", needed.join(" ") || undefined);
+  }
+  // A pass bound to a key is good only with a proof from that key, made for this request
+  // (RFC 9449 section 7). Sent as a plain bearer token it is refused: that is how a copy arrives.
+  if (claims.cnf?.jkt) {
+    if (scheme !== "dpop") return proofRefused(ctx, "invalid_token", "This access token is bound to a key. Send it with the DPoP scheme and a DPoP proof.");
+    try {
+      const key = await acceptDpopProof(ctx, request, `${ctx.issuer}/api${path}`, bearer);
+      if (key !== claims.cnf.jkt) return proofRefused(ctx, "invalid_dpop_proof", "The DPoP proof is signed with a key other than the one this access token is bound to.");
+    } catch (error) {
+      if (!(error instanceof DpopError)) throw error;
+      return proofRefused(ctx, "invalid_dpop_proof", error.message);
+    }
+  } else if (scheme === "dpop") {
+    return challenge(ctx, 401, "invalid_token", "This access token is not bound to a key. Send it with the Bearer scheme.");
   }
   // A token issued to an agent is useless without that agent's key, so a copied one gets nowhere.
   if (claims.valet.standard === "poppy" && !hasSession) {

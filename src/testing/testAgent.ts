@@ -100,3 +100,31 @@ export function serveAgents(...agents: Pick<TestAgent, "documents">[]): FetchAge
   };
   return Object.assign(fetchJson, { calls });
 }
+
+/** A key an agent holds for DPoP (RFC 9449), and the proofs it signs with it. */
+export async function makeDpopKey(now: () => number) {
+  const { publicKey, privateKey } = await generateKeyPair("ES256");
+  const jwk = await exportJWK(publicKey);
+
+  /** The `DPoP` header for one request. `claims` and `header` override what a correct proof has. */
+  async function proof(
+    request: { method: string; url: string; accessToken?: string },
+    claims: Record<string, unknown> = {},
+    header: Record<string, unknown> = {},
+  ) {
+    return new SignJWT({
+      htm: request.method,
+      htu: request.url,
+      iat: now(),
+      jti: crypto.randomUUID(),
+      ...(request.accessToken ? { ath: await sha256Base64url(request.accessToken) } : {}),
+      ...claims,
+    })
+      .setProtectedHeader({ alg: "ES256", typ: "dpop+jwt", jwk, ...header } as never)
+      .sign(privateKey);
+  }
+
+  return { jwk, thumbprint: await calculateJwkThumbprint(jwk), proof };
+}
+
+export type DpopKey = Awaited<ReturnType<typeof makeDpopKey>>;
