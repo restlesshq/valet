@@ -109,6 +109,7 @@ From there you can:
   ```
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
 - **Tell your API who is calling** by setting `upstream.callerHeaders`, described [below](#telling-your-api-who-is-calling).
+- **Be found by personal agents** by passing `openapi`, described [below](#being-found-by-a-personal-agent). Without it, none will find you.
 
 To put it on the network, wrap it for where it runs:
 
@@ -126,6 +127,37 @@ import { lambdaHandler } from "@restlessai/valet/lambda";
 
 export const handler = lambdaHandler(valet);
 ```
+
+### Being found by a personal agent
+
+A personal agent that speaks Poppy is not given your address by anyone. It looks for a file at `https://<your host>/.well-known/poppy.json`, and uses you only if it finds one. Valet serves that file when all of these hold:
+
+| What | Why |
+|---|---|
+| You pass `openapi`, your API's OpenAPI 3.0 or 3.1 document | The file has to list something the agent can use, and this is how it learns what it can call |
+| There is an `upstream` | Without one there is no API here to call |
+| A person can approve an agent: the default, or your own `identity` | Poppy is a person signing their agent in |
+| The issuer is a hostname with no path, such as `https://valet.example.com` | The file speaks for a whole hostname, so an agent only looks at the root |
+| The issuer is `https` | An agent uses no other kind of address |
+
+```ts
+import openapi from "./openapi.json" with { type: "json" };
+
+const valet = createValet({
+  issuer: "https://valet.example.com",
+  upstream: { url: "https://api.example.com/v1" },
+  openapi,
+  // ...
+});
+```
+
+`openapi` is the document as an object, or a function that resolves to one, so it can be read from wherever you keep it. Parse YAML yourself first.
+
+- **Open `/.well-known/poppy.json` to check.** When Valet is not serving it, the 404 says which of the above is missing.
+- **Agents are given a copy of the document, at `/openapi.json`, and not the original.** Every address in it is Valet's, so an agent calls `<issuer>/api/...` and never your API directly. Gateway and cloud settings (`x-amazon-...`, `x-google-...` and the like) are removed.
+- **The copy says which permission each call needs.** Its one way of signing in is Valet's, with your scopes and their descriptions, and each operation names the scopes that allow it: the same answer Valet gives when the call arrives. An agent can then ask the person for the right permissions before its first call, not after a refusal.
+- **The paths in your document must be the ones under `upstream.url`.** `/projects` in the document is `upstream.url` + `/projects`. If your document's `servers` ends in a different path from `upstream.url`, the copy will describe calls that do not exist.
+- **Tokens are plain bearer tokens.** Valet issues none bound with DPoP. Each call is still tied to the agent's own key through the Session header Poppy has it sign, so a copied token is useless.
 
 ### Telling your API who is calling
 

@@ -6,13 +6,13 @@ import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { poppyAudiences } from "../poppy/document.js";
 import { CALLER_HEADER_PREFIX, callerHeaders } from "./callerHeaders.js";
 import { redactStream, redactText } from "./redact.js";
+import { SAFE_METHODS, scopesFor } from "./scopes.js";
 import { cachedOnly } from "../poppy/agentIdentity.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
 import { verifyAccessToken, type AccessTokenClaims } from "../token/accessToken.js";
 import { callerOf } from "../token/caller.js";
 import { loadKey, openCarriedKey } from "../vault.js";
 
-const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const DEFAULT_TIMEOUT_SECONDS = 25;
 const REJECTED = "The API did not accept the connected credential. The person must connect a new one.";
 
@@ -105,20 +105,6 @@ async function credentialFor(ctx: Context, caller: CredentialRequest, claims: Ac
   if (!caller.person) return null;
   if (!ctx.keySignIn) return loadKey(ctx, caller.person.id);
   return claims.valet_key ? openCarriedKey(ctx, caller.person.id, claims.valet_key) : null;
-}
-
-/** True when a scope covers this path: it names no paths, or the path is one of them or under one. */
-function covers(scope: Context["scopes"][number], path: string): boolean {
-  return !scope.paths || scope.paths.some((prefix) => prefix === "/" || path === prefix || path.startsWith(`${prefix}/`));
-}
-
-/** The scopes that would allow this call. Reading needs a viewing scope, anything else a write scope. */
-function scopesFor(ctx: Context, method: string, path: string): string[] {
-  const here = ctx.scopes.filter((scope) => covers(scope, path || "/"));
-  const writes = here.filter((scope) => scope.write).map((scope) => scope.name);
-  if (!SAFE_METHODS.has(method)) return writes;
-  // An owner who defines no viewing scope at all means for a write scope to cover reading too.
-  return ctx.scopes.some((scope) => !scope.write) ? here.filter((scope) => !scope.write).map((scope) => scope.name) : writes;
 }
 
 /** `<issuer>/api/...`: check the pass, swap in the API's own credential, and send the call on. */

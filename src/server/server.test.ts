@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { DeployConfig } from "../deployConfig.js";
 import { JWT_BEARER, makeSigner, type Signer } from "../testing/harness.js";
@@ -106,6 +106,33 @@ describe("the standalone server", () => {
     expect((await fetch(`${issuer()}/.well-known/jwks.json`)).status).toBe(200);
   });
 
+  it("reads the API's OpenAPI document from a file of its own, and is then found by a personal agent", async () => {
+    const lines: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+    try {
+      await (await start()).close();
+      running.pop();
+      // A server with no OpenAPI document says, once, that no personal agent will find it.
+      expect(lines.map((line) => JSON.parse(line))).toContainEqual({
+        message: "Personal agents cannot find this server.",
+        reason: expect.stringContaining("No OpenAPI document was given"),
+      });
+
+      lines.length = 0;
+      const path = join(folder(), "openapi.json");
+      writeFileSync(path, JSON.stringify({ openapi: "3.1.0", servers: [{ url: "https://api.acme.test/v1" }], paths: { "/projects": { get: { responses: {} } } } }));
+      const server = await serve({ env: env({ VALET_OPENAPI: path }), config: file() });
+      running.push(server);
+      expect(lines.join()).not.toContain("cannot find this server");
+      const poppy = (await (await fetch(`${issuer()}/.well-known/poppy.json`)).json()) as { apis: { url: string }[] };
+      expect(poppy.apis[0]!.url).toBe(`${issuer()}/openapi.json`);
+      const served = (await (await fetch(poppy.apis[0]!.url)).json()) as { servers: unknown };
+      expect(served.servers).toEqual([{ url: `${issuer()}/api` }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("takes the signing key as plain JSON too", async () => {
     const json = new TextDecoder().decode(Buffer.from(keys.VALET_SIGNING_KEY!, "base64url"));
     await start({ env: env({ VALET_SIGNING_KEY: json }) });
@@ -167,6 +194,8 @@ describe("a standalone server that is set up wrong", () => {
     writeFileSync(badJson, "{ name: ");
     const notAFolder = join(folder(), "a-file");
     writeFileSync(notAFolder, "");
+    const yaml = join(folder(), "openapi.yaml");
+    writeFileSync(yaml, "openapi: 3.1.0\npaths: {}\n");
 
     const cases: [string, Partial<ServeOptions>, RegExp][] = [
       ["no issuer", { env: env({ VALET_ISSUER: undefined }) }, /VALET_ISSUER is not set/],
@@ -175,6 +204,9 @@ describe("a standalone server that is set up wrong", () => {
       ["no config file named", { env: env(), config: undefined }, /VALET_CONFIG is not set/],
       ["a config file that is not there", { env: env({ VALET_CONFIG: join(root, "nope.json") }), config: undefined }, /VALET_CONFIG names could not be read/],
       ["a config file that is not JSON", { env: env({ VALET_CONFIG: badJson }), config: undefined }, /valet.config.json is not valid JSON/],
+      ["an OpenAPI file that is not there", { env: env({ VALET_OPENAPI: join(root, "nope.json") }) }, /VALET_OPENAPI names could not be read/],
+      ["an OpenAPI file written as YAML", { env: env({ VALET_OPENAPI: yaml }) }, /VALET_OPENAPI names is not JSON.*YAML/],
+      ["an OpenAPI document given twice", { env: env({ VALET_OPENAPI: yaml }), config: file({ openapi: { openapi: "3.1.0", paths: {} } }) }, /VALET_OPENAPI or `openapi` in valet.config.json, not both/],
       ["a misspelled setting in the file", { config: { ...file(), scope: [] } as never }, /scope is not a setting/],
       ["the example address", { config: file({ upstream: { url: "https://api.example.com/v1" } }) }, /still has the example address/],
       ["a platform with a scope the API does not have", { config: file({ platforms: [{ id: "acme", issuer: PLATFORM, keys: { jwks: acme.jwks }, scopes: ["api.admin"] }] }) }, /^Valet: platform "acme".*api.admin/],

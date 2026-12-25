@@ -1,4 +1,6 @@
 import type { Context } from "../config.js";
+import { endpoints } from "../authmd/registrations.js";
+import { scopesFor } from "../forward/scopes.js";
 
 export const POPPY_PROTOCOL_VERSION = "1.0";
 
@@ -20,6 +22,19 @@ export async function hasListedApi(ctx: Context): Promise<boolean> {
   if (!ctx.openapi || !ctx.upstream) return false;
   const version = (await ctx.openapi()).openapi;
   return typeof version === "string" && version.startsWith("3.");
+}
+
+/** Why a Personal Agent cannot find this server, in words for its owner, or null when it can.
+ *  Nothing here is secret: it is what anyone would work out from the 404. */
+export async function poppyUnavailable(ctx: Context): Promise<string | null> {
+  if (!ctx.canSignIn) return "Nobody can approve a personal agent here: there is no sign-in, and no way for a person to paste their own API key.";
+  if (ctx.basePath !== "") {
+    return "This server is mounted under a path. poppy.json speaks for a whole hostname, so a personal agent only looks for it at the root.";
+  }
+  if (!ctx.upstream) return "There is no upstream API here for a personal agent to call.";
+  if (!ctx.openapi) return "No OpenAPI document was given. A personal agent is told what it can call through one: pass `openapi`.";
+  if (!(await hasListedApi(ctx))) return "The OpenAPI document is not version 3.0 or 3.1, which is all a personal agent is asked to read.";
+  return null;
 }
 
 /** The discovery document served at `/.well-known/poppy.json`. It speaks for the host that serves it. */
@@ -49,6 +64,36 @@ export function poppyDocument(ctx: Context): Record<string, unknown> {
 }
 
 type Json = Record<string, unknown>;
+
+/** How a pass is come by. With sign-in, the scheme says where, and what each scope is for, so an
+ *  agent can ask the person for the right ones before its first call (Poppy 4.7). */
+function signInScheme(ctx: Context): Json {
+  if (!ctx.canSignIn) return { type: "http", scheme: "bearer" };
+  const urls = endpoints(ctx);
+  const scopes = Object.fromEntries(ctx.scopes.map((scope) => [scope.name, scope.description]));
+  return {
+    type: "oauth2",
+    flows: { authorizationCode: { authorizationUrl: urls.authorize, tokenUrl: urls.token, refreshUrl: urls.token, scopes } },
+  };
+}
+
+const OPERATIONS = ["get", "put", "post", "delete", "options", "head", "patch", "trace", "query"];
+
+/** Say, on each operation, which scopes allow it: the same answer the forwarder gives when the
+ *  call arrives. Any one of them is enough, so each is an alternative of its own. */
+function nameScopes(ctx: Context, paths: unknown): void {
+  if (!isObject(paths)) return;
+  for (const [path, item] of Object.entries(paths)) {
+    if (!isObject(item)) continue;
+    for (const method of OPERATIONS) {
+      const operation = item[method];
+      if (!isObject(operation)) continue;
+      const needed = scopesFor(ctx, method.toUpperCase(), path);
+      // With none, no pass allows the call. It is left to the document's own requirement.
+      if (needed.length > 0) operation.security = needed.map((scope) => ({ valet: [scope] }));
+    }
+  }
+}
 
 const isObject = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
 const each = (value: unknown): Json[] => (isObject(value) ? Object.values(value).filter(isObject) : []);
@@ -112,11 +157,12 @@ export async function forwardedOpenApi(ctx: Context): Promise<Json | null> {
   } else {
     document.servers = [{ url: forwarder.toString() }];
     const components = isObject(document.components) ? document.components : (document.components = {} as Json);
-    (components as Json).securitySchemes = { valet: { type: "http", scheme: "bearer" } };
+    (components as Json).securitySchemes = { valet: signInScheme(ctx) };
   }
   document.security = [{ valet: [] }];
 
   each(document.paths).forEach(cleanPathItem);
+  if (ctx.canSignIn && typeof document.openapi === "string") nameScopes(ctx, document.paths);
   each(document.webhooks).forEach(cleanPathItem);
   const components = isObject(document.components) ? document.components : {};
   each(components.pathItems).forEach(cleanPathItem);
