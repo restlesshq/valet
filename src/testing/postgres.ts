@@ -57,6 +57,10 @@ export async function startPostgres() {
   /** A pool of its own connections. Every pool made here is closed when the server stops. */
   const pool = (over: pg.PoolConfig = {}) => {
     const made = new pg.Pool({ host: "127.0.0.1", port, user: "valet", password, database: "postgres", ...over });
+    // A connection still closing when the server stops is told so by the server. With nobody
+    // listening, that would be reported as a failure of whichever test happened to be running.
+    made.on("error", () => undefined);
+    made.on("connect", (client) => client.on("error", () => undefined));
     pools.push(made);
     return made;
   };
