@@ -206,6 +206,17 @@ It is off unless you set it, and a call forwarded without it is unchanged. The p
 - If Valet cannot write the headers, the call is not sent, and the agent gets a 500. A call you asked to have named never arrives unnamed.
 - With `callerHeaders` on, `upstream.auth.header` may not start with `Valet-`.
 
+### Following one call
+
+Every call Valet forwards carries an `X-Request-Id` header, so one call can be found on both sides.
+
+- **Valet makes the ID** when the agent sent none: a random UUID, new for each call.
+- **An agent's own ID is kept** when it is one line of visible ASCII, 128 characters at most. Anything else is replaced.
+- **You are told which ID each call had.** The `call.forwarded` event through `onEvent` has it as `requestId`, next to `durationMs`, the time your API took to start answering.
+- **It names a call and proves nothing.** An agent can choose the value, so do not use it to decide who is calling.
+
+Logging tools that sit in your API often answer with an ID of their own in a response header. Valet passes those headers back to the agent unchanged.
+
 ### Limiting what one agent can call
 
 The limits above protect Valet. Two more protect your API from an agent that is approved and too busy. Both are off until you set them:

@@ -107,7 +107,9 @@ export type ValetEvent =
   | { type: "signin.approved"; clientId: string; personId: string; scopes: string[] }
   /** One agent was disconnected from one person, by that person or by the owner for them. */
   | { type: "signin.ended"; clientId: string; personId: string }
-  | { type: "call.forwarded"; subject: string; method: string; path: string; status: number }
+  /** The API answered a call. `requestId` is the `X-Request-Id` the call was sent on with, and
+   *  `durationMs` is how long the API took to start answering. */
+  | { type: "call.forwarded"; subject: string; method: string; path: string; status: number; requestId: string; durationMs: number }
   /** A caller went over a limit on forwarded calls, and this call was not sent to the API.
    *  `clientId` tells a person's agents apart, which `subject` alone does not. */
   | { type: "call.limited"; subject: string; clientId: string; limit: "callsPerMinutePerCaller" | "writesPerDayPerCaller"; method: string; path: string }
