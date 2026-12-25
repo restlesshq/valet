@@ -21,6 +21,7 @@
   },
   "include": [
     "src",
-    "deploy/aws/handler.ts"
+    "deploy/aws/handler.ts",
+    "deploy/container/server.ts"
   ]
 }
