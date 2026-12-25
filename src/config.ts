@@ -88,6 +88,8 @@ export type ValetEvent =
   /** One pass was ended early, by whoever held it. */
   | { type: "token.revoked"; standard: "wag" | "auth.md" | "poppy"; subject: string }
   | { type: "signin.approved"; clientId: string; personId: string; scopes: string[] }
+  /** One agent was disconnected from one person, by that person or by the owner for them. */
+  | { type: "signin.ended"; clientId: string; personId: string }
   | { type: "call.forwarded"; subject: string; method: string; path: string; status: number }
   /** An agent's documents or signature did not check out. `detail` is for the owner only. */
   | { type: "agent.refused"; where: "authorize" | "token" | "session"; detail: string }

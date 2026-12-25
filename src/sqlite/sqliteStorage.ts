@@ -30,11 +30,15 @@ export interface SqliteStorage extends Storage {
   close(): void;
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 // Every expiry that matters is checked by the code that reads the record. This only bounds
 // what is kept, and how often the file is swept.
 const KEEP_AFTER_EXPIRY_MS = 3600 * 1000;
 const SWEEP_EVERY_MS = 10 * 60 * 1000;
+
+// The person a refresh token is for, read out of the record. Indexed as written here, so the
+// query must spell it the same way. Nothing is stored twice, and rows from before the index have it too.
+const PERSON = "json_extract(body, '$.person.id')";
 
 const SCHEMA = `
   CREATE TABLE registrations (
@@ -46,6 +50,7 @@ const SCHEMA = `
   CREATE INDEX registrations_provider ON registrations (provider_issuer, provider_subject) WHERE provider_issuer IS NOT NULL;
   CREATE TABLE codes (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, body TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE refresh_tokens (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, body TEXT NOT NULL) WITHOUT ROWID;
+  CREATE INDEX refresh_tokens_person ON refresh_tokens (${PERSON});
   CREATE TABLE credentials (owner TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE counters (key TEXT PRIMARY KEY, total INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
   CREATE TABLE agents (
@@ -53,6 +58,11 @@ const SCHEMA = `
     PRIMARY KEY (platform, subject)
   ) WITHOUT ROWID;
 `;
+
+// What each version of the file needs to become the next. A file is brought up one step at a time.
+const MIGRATIONS: Record<number, string> = {
+  1: `CREATE INDEX refresh_tokens_person ON refresh_tokens (${PERSON});`,
+};
 
 type Row = Record<string, unknown> | undefined;
 const body = <T>(row: Row): T | null => (row ? decode<T>(row.body as string) : null);
@@ -108,7 +118,10 @@ export function sqliteStorage(options: SqliteStorageOptions): SqliteStorage {
     if (found > SCHEMA_VERSION) {
       fail("sqliteStorage.file was made by a newer version of Valet than this one. Upgrade Valet, or point it at another file.");
     }
-    if (found === 0) db.exec(`${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION};`);
+    if (found === 0) db.exec(SCHEMA);
+    // In the same transaction as the version, so a file is never left between two of them.
+    for (let version = found; version > 0 && version < SCHEMA_VERSION; version++) db.exec(MIGRATIONS[version]!);
+    if (found < SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec("COMMIT");
   } catch (error) {
     // Closing gives up the lock and whatever was half made.
@@ -243,6 +256,8 @@ export function sqliteStorage(options: SqliteStorageOptions): SqliteStorage {
       createRefreshToken: async (token) => refreshTokens.create(token.tokenHash, token),
       findRefreshToken: async (hash) => refreshTokens.find(hash),
       takeRefreshToken: async (hash) => refreshTokens.take(hash),
+      listRefreshTokens: async (personId) =>
+        sql(`SELECT body FROM refresh_tokens WHERE ${PERSON} = ?`).all(personId).map((row) => decode<RefreshToken>(row.body as string)),
     },
     credentials: {
       find: async (owner) => body<StoredCredential>(sql("SELECT body FROM credentials WHERE owner = ?").get(owner)),

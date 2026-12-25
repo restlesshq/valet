@@ -86,6 +86,10 @@ describe("a config that is wrong is refused when Valet is created", () => {
     const older = memoryStorage() as unknown as Record<string, Record<string, unknown>>;
     delete older.agents!.admit;
     expect(broken({ storage: older })).toThrow(/storage\.agents\.admit/);
+    // Written before a person's sign-ins could be listed.
+    const oldest = memoryStorage() as unknown as Record<string, Record<string, unknown>>;
+    delete oldest.grants!.listRefreshTokens;
+    expect(broken({ storage: oldest })).toThrow(/storage\.grants\.listRefreshTokens must be a function.*earlier version/);
   });
 
   it("takes an API on the same host as Valet, which is a loop only under Valet's own forwarder", () => {

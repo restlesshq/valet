@@ -123,6 +123,25 @@ Two more things end access without you doing anything:
 - **An agent ends its own pass** by posting it to `/oauth/revoke` (RFC 7009). Only that pass stops. The agent can ask for another the way it got the first.
 - **A provider you trust reports that a person's sign-in there has ended,** by posting a signed event to `/agent/event/notify` (RFC 8935). Everything Valet issued on that provider's word for that person stops. The agent is let back in, with nobody asked again, once the provider vouches for the person afresh.
 
+### Seeing what a person has connected
+
+With `identity` set, Valet serves a page at `<issuer>/connected`. It shows the signed-in person each agent they approved through Poppy: its name and the domain its identity came from, what it may do, and a Disconnect button. Disconnecting ends that one agent's sign-in, passes already issued included, and leaves the person's other agents alone. Link to the page from your own account settings. Without `identity` there are no accounts, so the page does not exist.
+
+For a screen of your own, the same two things are on the object `createValet` returns:
+
+```ts
+const signIns = await valet.signIns({ person: user.id });
+// [{ id, clientId, scopes, expiresAt }], one for each approval that still stands
+
+const ended = await valet.endSignIn({ person: user.id, signIn: signIns[0].id });
+```
+
+`endSignIn` only ends a sign-in that belongs to the person named, and resolves to `false` when they have none with that ID. Check that the person asking is that person before you call it. Each disconnect is reported to `onEvent` as `signin.ended`.
+
+- An approval is listed once the agent has collected its first pass.
+- The agent's name comes from the agent's own document, and the page never fetches one. When Valet is not holding that document, the page shows the domain alone.
+- Agents claimed through auth.md are not shown yet. `valet.signOut({ person })` still ends them.
+
 All of this takes effect at once for calls that go through Valet. A gateway that checks passes by their signature alone sees none of it, so there a pass lasts until it expires: five minutes unless you changed it.
 
 `memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
@@ -144,6 +163,18 @@ const storage = mongoStorage({ db, collection: "valet", scope: customer.id });
 - **To delete a customer,** delete the documents with their `scope`. Passes already given out are checked by signature and stay good until they expire, so stop serving that Valet first.
 - **Expired records** are removed by MongoDB about an hour after they end, which is what one of the indexes is for.
 - Reads go to the primary and writes wait for a majority, whatever your connection is set to. A code or token is used up in one such write, so it can never be used twice, and a sign-out that was recorded is never undone. When MongoDB changes primary, the old one can answer reads for a few seconds more, so a sign-out made in that moment can take that long to be seen.
+
+### Writing your own storage
+
+Storage is a plain object, and `memoryStorage` is the shortest example of one. The tests every built-in adapter passes are in `src/testing/storageContract.ts`.
+
+An adapter written before a person's agents could be listed needs one more method, `grants.listRefreshTokens(personId)`. It returns every refresh token on file whose `person.id` is that ID, and none that was taken. Expired ones may be among them. Valet refuses to start with an adapter that lacks it, and says so.
+
+### Upgrading from before agents could be listed
+
+- **SQLite:** nothing to do. The file is brought up to date the first time the new version opens it, and sign-ins already in it are listed. An earlier version of Valet will then refuse to open the file, so copy it first if you may need to go back.
+- **MongoDB:** nothing to do, and no new index. A sign-in made before the upgrade is listed after the agent next asks for a pass, which an agent in use does every five minutes unless you changed how long a pass lasts. Until then it works as before, is not shown, and is still ended by `valet.signOut({ person })`.
+- **DynamoDB:** no change to the table or to the function's permissions. As with MongoDB, a sign-in made before the upgrade is listed after the agent next asks for a pass.
 
 ## Development
 

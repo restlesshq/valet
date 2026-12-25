@@ -30,7 +30,7 @@ const STORAGE = {
   providers: ["findByIssuer"],
   agents: ["find", "count", "admit"],
   registrations: ["create", "find", "findByClaimToken", "findByAttemptToken", "findByProvider", "save"],
-  grants: ["createCode", "findCode", "takeCode", "createRefreshToken", "findRefreshToken", "takeRefreshToken"],
+  grants: ["createCode", "findCode", "takeCode", "createRefreshToken", "findRefreshToken", "takeRefreshToken", "listRefreshTokens"],
   credentials: ["find", "save", "delete"],
   counters: ["increment", "read"],
 } as const;
