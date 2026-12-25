@@ -7,7 +7,7 @@ import { json } from "./http.js";
 import { forward } from "./forward/forwarder.js";
 import { metadata, resourceMetadata } from "./metadata.js";
 import { StaleWrite } from "./storage.js";
-import { forwardedOpenApi, hasListedApi, poppyDocument } from "./poppy/document.js";
+import { forwardedOpenApi, poppyDocument, poppyUnavailable } from "./poppy/document.js";
 import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
 import { connectedPage, disconnectAgent } from "./oauth/connected.js";
 import { endSignInOf, listSignIns, signOutEverywhere, type SignIn } from "./oauth/signins.js";
@@ -62,8 +62,11 @@ const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
   "/.well-known/oauth-protected-resource": { GET: async (ctx) => publicJson(resourceMetadata(ctx)) },
   // Host-root discovery: the document speaks for a whole host, so a path mount does not serve it.
   "/.well-known/poppy.json": {
-    GET: async (ctx) =>
-      ctx.canSignIn && ctx.basePath === "" && (await hasListedApi(ctx)) ? publicJson(poppyDocument(ctx)) : notFound(),
+    GET: async (ctx) => {
+      // The owner who opens this address to see why no agent finds them is told why.
+      const why = await poppyUnavailable(ctx);
+      return why ? json(404, { error: "not_found", error_description: why }) : publicJson(poppyDocument(ctx));
+    },
   },
   "/openapi.json": {
     GET: async (ctx) => {

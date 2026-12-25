@@ -64,6 +64,7 @@ To check an image you have built, run `deploy/container/smoke.sh valet`. It star
 | `VALET_RETIRED_KEYS` | The public halves of signing keys you have replaced, so that what they signed is honored until it expires. A JSON list, or the whole of what `/.well-known/jwks.json` showed before the change |
 | `VALET_CONFIG` | Where the config file is. The image sets `/config/valet.config.json` |
 | `VALET_DATA` | The folder the database is kept in. The image sets `/data`. Mount a volume there |
+| `VALET_OPENAPI` | Your API's OpenAPI 3.0 or 3.1 document, as a JSON file. Personal agents find this server only when it is given one (see [below](#being-found-by-a-personal-agent)) |
 | `VALET_EXTEND` | A module that adds your own sign-in or credentials (see below) |
 | `VALET_CLIENT_IP_HEADER` | Behind a proxy, the header that proxy sets with the caller's address, such as `x-forwarded-for` |
 | `PORT` | The port to listen on. The image sets 8080 |
@@ -97,6 +98,21 @@ It is the same file the [AWS template](../aws#the-config-file) takes, and that p
 The example address is refused on purpose. Started as it comes, Valet would send people's API keys to an address that is not yours.
 
 After changing the file, restart the container.
+
+## Being found by a personal agent
+
+A personal agent looks for `/.well-known/poppy.json` at your address, and uses you only if it finds one. This server serves it once it has your API's OpenAPI document:
+
+```sh
+-v "$PWD/openapi.json:/config/openapi.json:ro" -e VALET_OPENAPI=/config/openapi.json
+```
+
+- The file must be JSON. Convert a YAML document first.
+- `VALET_ISSUER` must be `https` and a hostname with no path.
+- Without one, the server says so once when it starts: a log line with the message `Personal agents cannot find this server.` and the reason. Opening `/.well-known/poppy.json` gives the same reason.
+- A short document can go in `valet.config.json` instead, under `"openapi"`. Use one or the other.
+
+[The main page](../../README.md#being-found-by-a-personal-agent) says what agents are given.
 
 ## Your own sign-in, or your own credentials
 

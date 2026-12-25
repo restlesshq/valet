@@ -1038,12 +1038,73 @@ describe("discovery", () => {
     const text = JSON.stringify(served);
     expect(text).not.toMatch(/internal\.example|arn:aws|123456789012/);
     expect(served.servers).toEqual([{ url: `${ISSUER}/api` }]);
-    expect(served.components.securitySchemes).toEqual({ valet: { type: "http", scheme: "bearer" } });
+    // Where to sign in is Valet's own address, with the scopes as the owner described them.
+    expect(served.components.securitySchemes).toEqual({
+      valet: {
+        type: "oauth2",
+        flows: {
+          authorizationCode: {
+            authorizationUrl: `${ISSUER}/oauth/authorize`,
+            tokenUrl: `${ISSUER}/oauth/token`,
+            refreshUrl: `${ISSUER}/oauth/token`,
+            scopes: { "api.read": "View your projects", "api.write": "Change your projects" },
+          },
+        },
+      },
+    });
     expect(served.security).toEqual([{ valet: [] }]);
-    // The API called this operation public. Through Valet it is not.
-    expect(served.paths["/projects"].get.security).toBeUndefined();
+    // The API called this operation public. Through Valet it needs a pass that may view.
+    expect(served.paths["/projects"].get.security).toEqual([{ valet: ["api.read"] }]);
     expect(served.info.description).toBe(`See ${ISSUER}/api/docs for more.`);
     expect(served.paths["/projects"].get["x-codeSamples"][0].source).toBe(`curl ${ISSUER}/api/projects`);
+  });
+
+  it("tells an agent which permissions each call needs, as the forwarder will decide it", async () => {
+    const document = {
+      openapi: "3.0.3",
+      paths: {
+        "/projects": { parameters: [{ name: "page", in: "query" }], get: { responses: {} }, post: { responses: {} } },
+        "/billing/invoices/{id}": { get: { responses: {} }, delete: { responses: {} } },
+        "/nothing": { get: { responses: {} } },
+      },
+    };
+    const scopes = [
+      { name: "projects.read", description: "View your projects", paths: ["/projects"] },
+      { name: "projects.write", description: "Change your projects", write: true, paths: ["/projects"] },
+      { name: "billing.read", description: "View your invoices", paths: ["/billing"] },
+      { name: "admin", description: "Change anything", write: true },
+    ];
+    const t = start({ identity: testIdentity, openapi: document, scopes });
+    const served = await body(await get(t, "/openapi.json"));
+    expect(served.paths["/projects"].get.security).toEqual([{ valet: ["projects.read"] }]);
+    // Either of two scopes allows this change, so each is an alternative of its own.
+    expect(served.paths["/projects"].post.security).toEqual([{ valet: ["projects.write"] }, { valet: ["admin"] }]);
+    expect(served.paths["/billing/invoices/{id}"].get.security).toEqual([{ valet: ["billing.read"] }]);
+    expect(served.paths["/billing/invoices/{id}"].delete.security).toEqual([{ valet: ["admin"] }]);
+    // No scope allows this one. It keeps the document's own requirement, and a call is refused.
+    expect(served.paths["/nothing"].get.security).toBeUndefined();
+    // A path item's parameters are not an operation.
+    expect(served.paths["/projects"].parameters).toEqual([{ name: "page", in: "query" }]);
+  });
+
+  it("names a plain bearer token where nobody can sign in", async () => {
+    const document = { openapi: "3.1.0", paths: { "/projects": { get: { security: [], responses: {} } } } };
+    const served = await body(await get(start({ openapi: document }), "/openapi.json"));
+    expect(served.components.securitySchemes).toEqual({ valet: { type: "http", scheme: "bearer" } });
+    expect(served.paths["/projects"].get.security).toBeUndefined();
+  });
+
+  it("says why it serves no Poppy document, to the owner who opens the address", async () => {
+    const why = async (t: Started, url = `${ISSUER}/.well-known/poppy.json`) => {
+      const response = await t.valet.handle(new Request(url));
+      expect(response.status).toBe(404);
+      return (await body(response)).error_description as string;
+    };
+    expect(await why(start({ identity: testIdentity }))).toContain("No OpenAPI document was given");
+    expect(await why(start({ identity: testIdentity, openapi: { swagger: "2.0", paths: {} } }))).toContain("not version 3.0 or 3.1");
+    expect(await why(start({ openapi }))).toContain("Nobody can approve a personal agent here");
+    const mounted = start({ identity: testIdentity, openapi, issuer: "https://example.com/valet" });
+    expect(await why(mounted, "https://example.com/valet/.well-known/poppy.json")).toContain("mounted under a path");
   });
 
   it("keeps names that are part of the API, even ones that look like gateway settings", async () => {
@@ -1106,5 +1167,123 @@ describe("discovery", () => {
     const old = await body(await get(start({ identity: testIdentity, openapi: swagger }), "/openapi.json"));
     expect(old).toMatchObject({ host: "valet.example", basePath: "/api", schemes: ["https"] });
     expect(old.servers).toBeUndefined();
+  });
+});
+
+describe("a Personal Agent published the way Muse is", () => {
+  // The members Muse's own client metadata has, with this test's keys: ones Poppy 1.0 does not
+  // define, and a statement that it always asks for DPoP-bound tokens, which Valet does not issue.
+  async function muse() {
+    const made = await makeTestAgent({ host: "muse.example", audience: ISSUER, now: () => clock.seconds() });
+    Object.assign(made.documents[made.clientId] as Record<string, unknown>, {
+      client_name: "Muse",
+      logo_uri: "https://muse.example/images/512.png",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      dpop_bound_access_tokens: true,
+      extensions: { operations: { version: "2" } },
+      poppy: { protocol_versions: ["1.0", "0.4", "0.3"], extensions: { operations: ["3", "2"], ucp: ["1"] } },
+    });
+    return made;
+  }
+
+  it("finds the server, signs a person in and calls the API", async () => {
+    const made = await muse();
+    const openapi = { openapi: "3.1.0", servers: [{ url: UPSTREAM }], paths: { "/projects": { get: { responses: {} } } } };
+    const t = start({ identity: testIdentity, credential: undefined, openapi, agentFetch: serveAgents(made) });
+    const get = async (path: string) => body(await t.valet.handle(new Request(`${ISSUER}${path}`)));
+
+    // Discovery, checked as Poppy 3 and 3.2 have an agent check it before using the document.
+    const poppy = await get("/.well-known/poppy.json");
+    expect(poppy.organization.domain).toBe(new URL(ISSUER).host);
+    const resource = await get("/.well-known/oauth-protected-resource");
+    expect(resource.resource).toBe(`https://${poppy.organization.domain}`);
+    expect(resource.authorization_servers).toEqual([ISSUER]);
+    const server = await get("/.well-known/oauth-authorization-server");
+    expect(server.issuer).toBe(ISSUER);
+    expect(server.protected_resources).toContain(`https://${poppy.organization.domain}`);
+    expect(server.grant_types_supported).toEqual(expect.arrayContaining(["authorization_code", "refresh_token"]));
+    expect(server.token_endpoint_auth_signing_alg_values_supported).toEqual(expect.arrayContaining(["ES256", "PS384"]));
+    // Nothing here offers DPoP or pushed requests, so an agent sends neither and expects neither.
+    expect(server.dpop_signing_alg_values_supported).toBeUndefined();
+    expect(server.pushed_authorization_request_endpoint).toBeUndefined();
+    const api = await get(new URL(poppy.apis[0].url).pathname);
+    expect(api.paths["/projects"].get.security).toEqual([{ valet: ["api.read"] }]);
+
+    // Sign-in, with the parameter Poppy 4.2 has an agent send and one Valet has never heard of.
+    const form = new URLSearchParams({
+      response_type: "code",
+      client_id: made.clientId,
+      redirect_uri: made.redirectUri,
+      state: "s1",
+      code_challenge: await sha256Base64url(VERIFIER),
+      code_challenge_method: "S256",
+      scope: "api.read",
+      prompt: "consent",
+      something_new: "1",
+    });
+    const page = await t.valet.handle(new Request(`${server.authorization_endpoint}?${form}`, { headers: { "x-test-person": JSON.stringify(ALICE) } }));
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("Muse");
+    form.set("action", "allow");
+    form.append("grant_scope", "api.read");
+    form.set("api_key", "sk_alice_key");
+    const decision = await t.valet.handle(
+      new Request(server.authorization_endpoint, { method: "POST", headers: { origin: ISSUER, "x-test-person": JSON.stringify(ALICE) }, body: form }),
+    );
+    const back = new URL(decision.headers.get("location")!);
+    expect(`${back.origin}${back.pathname}`).toBe(made.redirectUri);
+    expect(back.searchParams.get("iss")).toBe(ISSUER);
+    expect(back.searchParams.get("state")).toBe("s1");
+
+    // The token request carries a DPoP proof all the same. It is answered with a plain token.
+    const exchanged = await t.valet.handle(
+      new Request(server.token_endpoint, {
+        method: "POST",
+        headers: { dpop: "eyJhbGciOiJFUzI1NiJ9.e30.c2ln" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: back.searchParams.get("code")!,
+          redirect_uri: made.redirectUri,
+          code_verifier: VERIFIER,
+          resource: `https://${poppy.organization.domain}`,
+          ...(await made.assertion()),
+        }),
+      }),
+    );
+    expect(exchanged.status).toBe(200);
+    const tokens = await body(exchanged);
+    expect(tokens.token_type).toBe("Bearer");
+    expect(tokens.scope).toBe("api.read");
+    expect(tokens.refresh_token).toEqual(expect.any(String));
+
+    // A call, with the operator's signature headers beside the Session header.
+    const url = `${api.servers[0].url}/projects`;
+    const response = await t.valet.handle(
+      new Request(url, {
+        headers: {
+          authorization: `Bearer ${tokens.access_token}`,
+          "poppy-session": await made.sessionJwt({ method: "GET", url, accessToken: tokens.access_token }),
+          "poppy-version": "1.0",
+          "signature-agent": '"https://muse.example"',
+          "signature-input": 'sig1=("@authority" "poppy-session" "authorization");created=1790900000;keyid="k1";tag="web-bot-auth"',
+          signature: "sig1=:c2ln:",
+        },
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(t.calls[0]!.url).toBe(`${UPSTREAM}/projects`);
+    expect(t.calls[0]!.headers.authorization).toBe("Bearer sk_alice_key");
+
+    // What it would do next: refresh, with the same proof header.
+    const refreshed = await t.valet.handle(
+      new Request(server.token_endpoint, {
+        method: "POST",
+        headers: { dpop: "eyJhbGciOiJFUzI1NiJ9.e30.c2ln" },
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, ...(await made.assertion()) }),
+      }),
+    );
+    expect(refreshed.status).toBe(200);
+    expect((await body(refreshed)).token_type).toBe("Bearer");
   });
 });

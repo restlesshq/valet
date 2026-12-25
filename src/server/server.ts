@@ -82,6 +82,24 @@ function readConfig(env: Env): DeployConfig {
   }
 }
 
+/** The API's OpenAPI document, from a file of its own: a real one is too long for the config file. */
+function readOpenApi(env: Env, config: DeployConfig): DeployConfig {
+  const path = env.VALET_OPENAPI;
+  if (!path) return config;
+  if (config.openapi !== undefined) fail("set the environment variable VALET_OPENAPI or `openapi` in valet.config.json, not both.");
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    fail(`the file that the environment variable VALET_OPENAPI names could not be read. It should be your API's OpenAPI document, at ${path}.`);
+  }
+  try {
+    return { ...config, openapi: JSON.parse(raw) as NonNullable<DeployConfig["openapi"]> };
+  } catch {
+    fail("the file that the environment variable VALET_OPENAPI names is not JSON. An OpenAPI document written as YAML has to be converted to JSON first.");
+  }
+}
+
 async function loadExtend(path: string): Promise<Extend> {
   let loaded: { default?: unknown };
   try {
@@ -116,7 +134,7 @@ export async function serve(options: ServeOptions): Promise<Running> {
   optionalFunc("serve options.extend", options.extend);
   const { env } = options;
 
-  const config = options.config ?? readConfig(env);
+  const config = readOpenApi(env, options.config ?? readConfig(env));
   checkDeployFile(config);
   const issuer = requiredEnv(env, "VALET_ISSUER");
   httpUrl("the environment variable VALET_ISSUER", issuer);
@@ -162,6 +180,13 @@ export async function serve(options: ServeOptions): Promise<Running> {
       server.listen(port, () => started());
     });
     console.log(JSON.stringify({ message: "Valet is listening.", issuer: valet.issuer, port }));
+    // Said once, at the start: a personal agent that finds nothing says nothing, and nobody
+    // would otherwise learn that this server was never looked at.
+    const discovery = await valet.handle(new Request(`${valet.issuer}/.well-known/poppy.json`));
+    if (discovery.status !== 200) {
+      const { error_description: reason } = (await discovery.json().catch(() => ({}))) as { error_description?: string };
+      console.log(JSON.stringify({ message: "Personal agents cannot find this server.", reason: reason ?? "It is not serving /.well-known/poppy.json." }));
+    }
 
     const close = () =>
       new Promise<void>((closed) => {
