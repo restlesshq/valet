@@ -9,7 +9,8 @@ import { metadata, resourceMetadata } from "./metadata.js";
 import { StaleWrite } from "./storage.js";
 import { forwardedOpenApi, hasListedApi, poppyDocument } from "./poppy/document.js";
 import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
-import { signOutEverywhere } from "./oauth/signins.js";
+import { connectedPage, disconnectAgent } from "./oauth/connected.js";
+import { endSignInOf, listSignIns, signOutEverywhere, type SignIn } from "./oauth/signins.js";
 import { verifyAccessToken, type AccessTokenClaims } from "./token/accessToken.js";
 import { callerOf } from "./token/caller.js";
 import { tokenEndpoint } from "./token/endpoint.js";
@@ -32,6 +33,12 @@ export interface Valet {
   /** End every sign-in of a person (Poppy and auth.md), or of an agent (Poppy), by ID. For a
    *  disconnect button, a password reset, or an agent whose key leaked. Their passes stop working at once. */
   signOut(who: { person?: string; client?: string }): Promise<void>;
+  /** The agents a person has connected (Poppy) that are still signed in, one entry for each approval.
+   *  For a screen of your own that lists them. auth.md registrations are not among them. */
+  signIns(who: { person: string }): Promise<SignIn[]>;
+  /** End one sign-in from `signIns`, and leave the person's others alone. Resolves to false, and
+   *  ends nothing, when the person has no live sign-in with that ID. */
+  endSignIn(which: { person: string; signIn: string }): Promise<boolean>;
 }
 
 const RECHECK_MS = 5000;
@@ -73,6 +80,7 @@ const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
   "/agent/identity/claim/complete": { POST: completeClaim },
   "/agent/event/notify": { POST: receiveEvent },
   "/claim": { GET: claimPage },
+  "/connected": { GET: connectedPage, POST: disconnectAgent },
 };
 
 /** Build the request handler for one API. */
@@ -145,5 +153,7 @@ export function createValet(config: ValetConfig): Valet {
       return claims && (await callerOf(ctx, claims)) ? claims : null;
     },
     signOut: (who) => signOutEverywhere(ctx, who),
+    signIns: async (who) => listSignIns(ctx, who?.person),
+    endSignIn: async (which) => endSignInOf(ctx, which?.person, which?.signIn),
   };
 }

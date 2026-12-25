@@ -4,6 +4,7 @@ import { json } from "../http.js";
 import { agentCheckFailed, agentChecksBlocked, overCallLimit } from "../limit.js";
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { poppyAudiences } from "../poppy/document.js";
+import { CALLER_HEADER_PREFIX, callerHeaders } from "./callerHeaders.js";
 import { redactStream, redactText } from "./redact.js";
 import { cachedOnly } from "../poppy/agentIdentity.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
@@ -44,6 +45,8 @@ function isDroppedRequestHeader(name: string): boolean {
   // Many servers read "_" and "-" in a header name as the same character. A name spelled with
   // an underscore could then stand in for any header dropped here, so none is passed on.
   if (name.includes("_")) return true;
+  // Only Valet says who is calling. Dropped even when it adds none of its own.
+  if (name.startsWith(CALLER_HEADER_PREFIX)) return true;
   return DROPPED_REQUEST_HEADERS.has(name) || name.startsWith("x-forwarded-");
 }
 
@@ -209,6 +212,16 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   request.headers.forEach((value, name) => {
     if (!isDroppedRequestHeader(name)) headers.set(name, value);
   });
+  if (upstream.callerHeaders) {
+    try {
+      for (const [name, value] of callerHeaders(caller)) headers.set(name, value);
+    } catch {
+      // Refused, not sent without them: an API that was told it would learn who is calling
+      // would record this call against nobody, or read it as its owner's own.
+      ctx.onError(new Error("upstream.callerHeaders: the caller could not be written as headers, so the call was not sent."));
+      return json(500, { error: "server_error", error_description: "The call could not be sent on." });
+    }
+  }
   try {
     headers.set(auth.header, `${auth.prefix ?? ""}${credential}`);
   } catch {

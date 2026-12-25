@@ -195,6 +195,91 @@ describe("the agent count on DynamoDB", () => {
   });
 });
 
+describe("a person's refresh tokens on DynamoDB", () => {
+  const token = (tokenHash: string, person: string) => ({
+    tokenHash,
+    issuer: ISSUER,
+    family: `f-${tokenHash}`,
+    generation: { person: 0, client: 0 },
+    clientId: "https://agent.example/agent.json",
+    person: { id: person },
+    scopes: ["api.read"],
+    expiresAt: new Date(Date.parse("2026-12-19T13:00:00Z")),
+  });
+  const pointersOf = async (person: string) => {
+    const { ScanCommand } = await import("@aws-sdk/client-dynamodb");
+    const { Items = [] } = await dynamo.client.send(new ScanCommand({ TableName: dynamo.table }));
+    const pk = `person#${await sha256Hex(person)}`;
+    return Items.filter((item) => item.pk?.S === pk);
+  };
+
+  it("are found through a pointer beside each one, which goes when the token is taken", async () => {
+    const storage = dynamoStorage({ client: dynamo.client, table: dynamo.table });
+    const person = `user ${crypto.randomUUID()}`;
+    const [one, two] = [token(crypto.randomUUID(), person), token(crypto.randomUUID(), person)];
+    await storage.grants.createRefreshToken(one);
+    await storage.grants.createRefreshToken(two);
+
+    const pointers = await pointersOf(person);
+    expect(pointers.map((item) => item.sk?.S).sort()).toEqual([one.tokenHash, two.tokenHash].sort());
+    // Each expires with its token, so one that is left behind does not stay for good.
+    expect(pointers.every((item) => Number(item.expires?.N) === Math.floor(one.expiresAt.getTime() / 1000) + 3600)).toBe(true);
+    // The person's ID is not written into a key, where it would show in logs and metrics.
+    expect(JSON.stringify(pointers)).not.toContain(person);
+
+    await storage.grants.takeRefreshToken(one.tokenHash);
+    expect((await pointersOf(person)).map((item) => item.sk?.S)).toEqual([two.tokenHash]);
+    expect(await storage.grants.listRefreshTokens(person)).toEqual([two]);
+  });
+
+  it("are not listed from a pointer whose token is gone, or one that leads to another person's", async () => {
+    const { DeleteItemCommand, PutItemCommand } = await import("@aws-sdk/client-dynamodb");
+    const storage = dynamoStorage({ client: dynamo.client, table: dynamo.table });
+    const [alice, mallory] = [`alice ${crypto.randomUUID()}`, `mallory ${crypto.randomUUID()}`];
+    const [kept, removed] = [token(crypto.randomUUID(), alice), token(crypto.randomUUID(), alice)];
+    await storage.grants.createRefreshToken(kept);
+    await storage.grants.createRefreshToken(removed);
+    // DynamoDB removes expired items one by one, in no order. The pointer can outlive its token.
+    await dynamo.client.send(
+      new DeleteItemCommand({ TableName: dynamo.table, Key: { pk: { S: `refresh#${removed.tokenHash}` }, sk: { S: "-" } } }),
+    );
+    expect(await storage.grants.listRefreshTokens(alice)).toEqual([kept]);
+
+    // A pointer under one person that names another's token lists nothing.
+    await dynamo.client.send(
+      new PutItemCommand({ TableName: dynamo.table, Item: { pk: { S: `person#${await sha256Hex(mallory)}` }, sk: { S: kept.tokenHash } } }),
+    );
+    expect(await storage.grants.listRefreshTokens(mallory)).toEqual([]);
+  });
+
+  it("does not list a token stored by an earlier version until the agent uses it again", async () => {
+    const { DeleteItemCommand } = await import("@aws-sdk/client-dynamodb");
+    const storage = dynamoStorage({ client: dynamo.client, table: dynamo.table });
+    const person = `user ${crypto.randomUUID()}`;
+    const old = token(crypto.randomUUID(), person);
+    await storage.grants.createRefreshToken(old);
+    // As it was written before tokens were listed: the token, and no pointer to it.
+    for (const item of await pointersOf(person)) {
+      await dynamo.client.send(new DeleteItemCommand({ TableName: dynamo.table, Key: { pk: item.pk!, sk: item.sk! } }));
+    }
+    expect(await storage.grants.listRefreshTokens(person)).toEqual([]);
+
+    // Taking it works with no pointer to clear, and the token stored in its place is listed.
+    expect(await storage.grants.takeRefreshToken(old.tokenHash)).toEqual(old);
+    const next = token(crypto.randomUUID(), person);
+    await storage.grants.createRefreshToken(next);
+    expect(await storage.grants.listRefreshTokens(person)).toEqual([next]);
+  });
+
+  it("lists every one of them when a person has many", async () => {
+    const storage = dynamoStorage({ client: dynamo.client, table: dynamo.table });
+    const person = `user ${crypto.randomUUID()}`;
+    const tokens = Array.from({ length: 30 }, () => token(crypto.randomUUID(), person));
+    await Promise.all(tokens.map((each) => storage.grants.createRefreshToken(each)));
+    expect(await storage.grants.listRefreshTokens(person)).toHaveLength(30);
+  });
+});
+
 describe("an ID-JAG registration on DynamoDB", () => {
   it("is found again when the pointer to it has been removed before the row itself", async () => {
     // DynamoDB removes expired items one by one, in no order. The row can outlive its pointer.
@@ -367,6 +452,7 @@ describe("an AWS deployment that is set up wrong", () => {
   it.each<[string, Record<string, unknown>, RegExp]>([
     ["a misspelled setting", { upstrem: { url: "https://api.acme.test" } }, /valet\.config\.json\.upstrem is not a setting. Did you mean upstream\?/],
     ["no upstream", { upstream: undefined }, /has no upstream/],
+    ["callerHeaders given as text", { upstream: { url: "https://api.acme.test", callerHeaders: "true" } }, /upstream\.callerHeaders must be true or false/],
     ["write given as text", { scopes: [{ name: "a", description: "x", write: "true" }] }, /write must be true or false/],
     ["a platform given a scope the API does not define", { platforms: [{ id: "acme", issuer: "https://agents.acme.test", keys: { discovery: "oauth" }, scopes: ["api.admin"] }] }, /which the API does not define/],
     ["a platform at Valet's own address", { platforms: [{ id: "acme", issuer: "https://valet.acme.test", keys: { discovery: "oauth" }, scopes: ["api.read"] }] }, /Valet's own address/],
