@@ -14,11 +14,13 @@ export interface DeployConfig {
   providers?: Provider[];
   anonymous?: { scopes: string[] };
   openapi?: OpenApiDocument;
+  /** False issues plain bearer tokens only. See `dpop` in the README. */
+  dpop?: boolean;
 }
 
 type Env = Record<string, string | undefined>;
 
-const CONFIG_FILE = ["name", "scopes", "upstream", "platforms", "providers", "anonymous", "openapi"] as const;
+const CONFIG_FILE = ["name", "scopes", "upstream", "platforms", "providers", "anonymous", "openapi", "dpop"] as const;
 
 /** True for the addresses set aside for examples, which no real API answers at. */
 function isExampleHost(hostname: string): boolean {
@@ -65,6 +67,7 @@ export function fromDeployFile(config: DeployConfig) {
     upstream: config.upstream,
     ...(config.anonymous ? { anonymous: config.anonymous } : {}),
     ...(config.openapi ? { openapi: config.openapi } : {}),
+    ...(config.dpop === undefined ? {} : { dpop: config.dpop }),
     onError: logError,
     onEvent: (happened) => console.log(JSON.stringify(happened)),
   } satisfies Partial<ValetConfig>;

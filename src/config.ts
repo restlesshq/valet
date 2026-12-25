@@ -203,6 +203,11 @@ export interface ValetConfig {
    *  there and not on the agent's first call. It is a setting of its own, not part of `upstream`
    *  or `apiKeys`, because a key is pasted under either. Not called when the field is left blank. */
   verifyKey?: KeyVerifier;
+  /** Whether a Personal Agent's tokens are bound to a key it holds (DPoP, RFC 9449), so a copied
+   *  token is useless without that key. An agent that sends a proof gets bound tokens, and one
+   *  that sends none gets plain ones. On by default with an `upstream`, where Valet is the one
+   *  checking each call. Off by default without one: your own code would have to check the proofs. */
+  dpop?: boolean;
   /** Your OpenAPI document. Agents are given a copy whose `servers` is Valet. */
   openapi?: OpenApiDocument | (() => Promise<OpenApiDocument>);
   /** Sends the forwarded call. Pass a guarded fetch when you do not choose the upstream yourself. */
@@ -278,6 +283,8 @@ export interface Context {
   keySignIn: boolean;
   /** True when a Personal Agent can sign a person in, by either means. */
   canSignIn: boolean;
+  /** True when a Personal Agent that sends a DPoP proof is issued tokens bound to its key. */
+  dpop: boolean;
   anonymousScopes: string[] | null;
   upstream: Upstream | null;
   credential: CredentialSource | null;
@@ -358,6 +365,7 @@ export function createContext(config: ValetConfig): Context {
     identity: config.identity ? checkedIdentity(config.identity, config.issuer) : null,
     keySignIn,
     canSignIn: keySignIn || !!config.identity,
+    dpop: (keySignIn || !!config.identity) && (config.dpop ?? !!config.upstream),
     anonymousScopes,
     upstream: config.upstream ?? null,
     credential: config.credential ? checkedCredential(config.credential) : null,

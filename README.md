@@ -157,7 +157,31 @@ const valet = createValet({
 - **Agents are given a copy of the document, at `/openapi.json`, and not the original.** Every address in it is Valet's, so an agent calls `<issuer>/api/...` and never your API directly. Gateway and cloud settings (`x-amazon-...`, `x-google-...` and the like) are removed.
 - **The copy says which permission each call needs.** Its one way of signing in is Valet's, with your scopes and their descriptions, and each operation names the scopes that allow it: the same answer Valet gives when the call arrives. An agent can then ask the person for the right permissions before its first call, not after a refusal.
 - **The paths in your document must be the ones under `upstream.url`.** `/projects` in the document is `upstream.url` + `/projects`. If your document's `servers` ends in a different path from `upstream.url`, the copy will describe calls that do not exist.
-- **Tokens are plain bearer tokens.** Valet issues none bound with DPoP. Each call is still tied to the agent's own key through the Session header Poppy has it sign, so a copied token is useless.
+- **Tokens can be bound to a key the agent holds.** See "Binding tokens to an agent's key", below.
+
+### Binding tokens to an agent's key
+
+A Personal Agent can prove on every request that it holds a private key, and have its tokens bound to that key. This is DPoP (RFC 9449). A bound token that is copied from a log or a proxy is useless to whoever copied it.
+
+Valet says in its metadata that it accepts these proofs, and an agent that supports DPoP then sends one with each token request.
+
+- **An agent that sends a proof gets bound tokens.** The token response says `token_type: "DPoP"`. Each call to `<issuer>/api/...` must then use the `DPoP` scheme in `Authorization` and carry a new proof for that method, URL and token. Anything less is a `401`.
+- **An agent that sends none gets plain bearer tokens,** as before. Nothing requires a proof.
+- **The sign-in is bound too.** A refresh token issued with a proof works only with a proof from the same key, and so does every refresh token that replaces it. Without the key the answer is `invalid_grant`, and the real agent's sign-in is left alone.
+- **A proof that fails is never ignored.** The token request gets `invalid_dpop_proof` and nothing is issued. The code or refresh token it came with is not used up.
+- **Each proof is good once,** for 60 seconds, signed with ES256, ES384, PS256, PS384 or EdDSA.
+- **Your API never sees the proof.** The `DPoP` header is not forwarded.
+- **WAG and auth.md tokens are never bound.** Those agents send no proofs.
+
+It is on when Valet forwards the calls (`upstream`). Set `dpop: false` to issue plain tokens only, in `createValet` or in `valet.config.json`.
+
+Without an `upstream` it is off, because your own code is what checks each pass. To turn it on there, set `dpop: true` and give `verifyAccessToken` the request the pass arrived on:
+
+```ts
+const claims = await valet.verifyAccessToken(token, request);
+```
+
+A bound pass checked without its request is `null`. `request.url` must be the address the agent called, so behind a proxy rebuild it from your public address first.
 
 ### Telling your API who is calling
 

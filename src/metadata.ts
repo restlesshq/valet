@@ -1,6 +1,7 @@
 import { ASSERTION_REVOKED_EVENT, CLAIM_GRANT, ID_JAG_TOKEN_TYPE, JWT_BEARER_GRANT, endpoints } from "./authmd/registrations.js";
 import type { Context } from "./config.js";
 import { CLIENT_ASSERTION_ALGS } from "./oauth/clientAssertion.js";
+import { DPOP_ALGS } from "./oauth/dpop.js";
 import { resources } from "./token/accessToken.js";
 
 /** The authorization server metadata (RFC 8414), with auth.md's `agent_auth` block. */
@@ -41,6 +42,8 @@ export function metadata(ctx: Context): Record<string, unknown> {
       token_endpoint_auth_signing_alg_values_supported: CLIENT_ASSERTION_ALGS,
       authorization_response_iss_parameter_supported: true,
       protected_resources: resources(ctx),
+      // Listing these is what makes an agent send a proof with its token requests (Poppy 4.5).
+      ...(ctx.dpop ? { dpop_signing_alg_values_supported: DPOP_ALGS } : {}),
     });
   }
 
@@ -66,5 +69,6 @@ export function resourceMetadata(ctx: Context): Record<string, unknown> {
     authorization_servers: [ctx.issuer],
     scopes_supported: ctx.scopes.map((scope) => scope.name),
     bearer_methods_supported: ["header"],
+    ...(ctx.dpop ? { dpop_signing_alg_values_supported: DPOP_ALGS } : {}),
   };
 }
