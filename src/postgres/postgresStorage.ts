@@ -1,6 +1,6 @@
 import { decode, encode } from "../adapters/records.js";
 import { sha256Hex } from "../encoding.js";
-import { StaleWrite, type Agent, type Platform, type Provider, type Registration, type Storage } from "../storage.js";
+import { StaleWrite, type Agent, type Platform, type Provider, type RefreshToken, type Registration, type Storage } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
 import { fail, methods, optionalFunc, optionalText, settingsOf, text } from "../validate.js";
 
@@ -112,12 +112,13 @@ export async function createPostgresTable(options: Pick<PostgresStorageOptions, 
         claim text COLLATE "C",
         attempt text COLLATE "C",
         provider text COLLATE "C",
+        person text COLLATE "C",
         first_seen bigint,
         last_seen bigint,
         PRIMARY KEY (scope, kind, id, sub)
       )`);
     await client.query(`CREATE INDEX IF NOT EXISTS ${table.index("expires")} ON ${table.quoted} (expires) WHERE expires IS NOT NULL`);
-    for (const secret of ["claim", "attempt", "provider"]) {
+    for (const secret of ["claim", "attempt", "provider", "person"]) {
       await client.query(`CREATE INDEX IF NOT EXISTS ${table.index(secret)} ON ${table.quoted} (scope, ${secret}) WHERE ${secret} IS NOT NULL`);
     }
   });
@@ -338,10 +339,22 @@ export function postgresStorage(options: PostgresStorageOptions): Storage {
       takeCode: async (hash) => take("code", await id(hash)),
       async createRefreshToken(token) {
         await sweep();
-        await put("refresh", await id(token.tokenHash), token, token.expiresAt);
+        // The person beside the record, hashed like every other key, so their tokens can be listed.
+        await run(
+          `INSERT INTO ${t} (scope, kind, id, data, expires, person) VALUES ($1, 'refresh', $2, $3, $4, $5)
+           ON CONFLICT (scope, kind, id, sub) DO UPDATE SET data = EXCLUDED.data, expires = EXCLUDED.expires, person = EXCLUDED.person`,
+          [scope, await id(token.tokenHash), encode(token), token.expiresAt.getTime(), await id(token.person.id)],
+        );
       },
       findRefreshToken: async (hash) => get("refresh", await id(hash)),
       takeRefreshToken: async (hash) => take("refresh", await id(hash)),
+      async listRefreshTokens(personId) {
+        const found = await run(`SELECT data FROM ${t} WHERE scope = $1 AND person = $2 AND kind = 'refresh'`, [scope, await id(personId)]);
+        return found.rows
+          .map((row) => decode<RefreshToken>(row.data as string))
+          // Checked again, whatever was found: this decides whose sign-in can be ended.
+          .filter((token) => token.person.id === personId);
+      },
     },
     credentials: {
       find: async (owner) => get("credential", await id(owner)),

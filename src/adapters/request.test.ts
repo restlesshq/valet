@@ -27,6 +27,8 @@ function echo(respond?: (request: Request) => Response): Valet & { seen: Request
     metadata: () => ({}),
     verifyAccessToken: async () => null,
     signOut: async () => {},
+    signIns: async () => [],
+    endSignIn: async () => false,
   };
 }
 

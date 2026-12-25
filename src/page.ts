@@ -32,6 +32,7 @@ form + .muted { margin-top: 16px; }
 .row { display: flex; gap: 12px; }
 .row button { flex: 1; }
 button.quiet { background: #fff; color: #111; }
+li button { margin-top: 12px; }
 a { color: #111; }
 .error { padding: 10px 12px; border: 1px solid #b00020; color: #b00020; }
 `;

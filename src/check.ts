@@ -60,6 +60,7 @@ export async function selfCheck(ctx: Context): Promise<void> {
     must((await ctx.storage.counters.read(key)) === 2, "counters.read did not return what counters.increment had counted");
     must((await ctx.storage.registrations.find("reg_self_check_missing")) === null, "registrations.find must return null for one that does not exist");
     must((await ctx.storage.grants.findCode("self-check-missing")) === null, "grants.findCode must return null for one that does not exist");
+    must(Array.isArray(await ctx.storage.grants.listRefreshTokens("self-check-missing")), "grants.listRefreshTokens must return a list, empty when there are none");
     must((await ctx.storage.agents.find("self-check", "missing")) === null, "agents.find must return null for one that does not exist");
     const unknown = "https://self-check.invalid";
     must(Array.isArray(await ctx.storage.platforms.findByIssuer(unknown)), "platforms.findByIssuer must return a list, empty when there are none");

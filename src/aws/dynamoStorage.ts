@@ -9,7 +9,7 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 
 import { sha256Hex } from "../encoding.js";
-import { StaleWrite, type Agent, type Platform, type Provider, type Registration, type Storage } from "../storage.js";
+import { StaleWrite, type Agent, type Platform, type Provider, type RefreshToken, type Registration, type Storage } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
 import { decode, encode } from "../adapters/records.js";
 import { methods, optionalFunc, settingsOf, text } from "../validate.js";
@@ -106,6 +106,35 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
     const pointer = await get<{ id: string }>(pk);
     const registration = pointer ? await get<Registration>(`reg#${pointer.id}`) : null;
     return registration && matches(registration) ? registration : null;
+  }
+
+  // A person's refresh tokens are found through pointer items that share one partition, with the
+  // token's hash as the sort key. That needs no index on the table. A pointer is written before its
+  // token and removed after it, so it can be there with no token, and never the other way round.
+  const personPk = async (personId: string) => `person#${await sha256Hex(personId)}`;
+
+  async function listRefreshTokens(personId: string): Promise<RefreshToken[]> {
+    const pk = await personPk(personId);
+    const hashes: string[] = [];
+    let start: Record<string, unknown> | undefined;
+    do {
+      const page = await db.send(
+        new QueryCommand({
+          TableName,
+          KeyConditionExpression: "pk = :pk",
+          ExpressionAttributeValues: { ":pk": pk },
+          ProjectionExpression: "sk",
+          ConsistentRead: true,
+          ExclusiveStartKey: start,
+        }),
+      );
+      for (const item of page.Items ?? []) hashes.push(item.sk as string);
+      start = page.LastEvaluatedKey;
+    } while (start);
+    // A pointer whose token is gone is left for its expiry to remove. Deleting it here could
+    // take away one whose token is just about to be written.
+    const tokens = await Promise.all(hashes.map((hash) => get<RefreshToken>(`refresh#${hash}`)));
+    return tokens.filter((token): token is RefreshToken => token?.person.id === personId);
   }
 
   /** The number of agents a platform has, kept as one item beside them. */
@@ -256,14 +285,25 @@ export function dynamoStorage(options: DynamoStorageOptions): Storage {
         return take(`code#${hash}`);
       },
       async createRefreshToken(token) {
+        const pointer = { pk: await personPk(token.person.id), sk: token.tokenHash, ...expiry(token.expiresAt) };
+        await db.send(new PutCommand({ TableName, Item: pointer }));
         await put(`refresh#${token.tokenHash}`, token, token.expiresAt);
       },
       async findRefreshToken(hash) {
         return get(`refresh#${hash}`);
       },
       async takeRefreshToken(hash) {
-        return take(`refresh#${hash}`);
+        const token = await take<RefreshToken>(`refresh#${hash}`);
+        if (!token) return null;
+        try {
+          await db.send(new DeleteCommand({ TableName, Key: { pk: await personPk(token.person.id), sk: hash } }));
+        } catch {
+          // The token is spent either way, and a pointer left behind leads nowhere. Failing here
+          // would lose the agent its sign-in over a row that expires by itself.
+        }
+        return token;
       },
+      listRefreshTokens,
     },
     credentials: {
       async find(owner) {

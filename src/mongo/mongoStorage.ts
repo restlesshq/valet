@@ -2,7 +2,7 @@ import type { Collection, Db } from "mongodb";
 
 import { decode, encode } from "../adapters/records.js";
 import { sha256Hex } from "../encoding.js";
-import { StaleWrite, type Agent, type Platform, type Provider, type Registration, type Storage } from "../storage.js";
+import { StaleWrite, type Agent, type Platform, type Provider, type RefreshToken, type Registration, type Storage } from "../storage.js";
 import { checkPlatforms, checkProviders } from "../trust.js";
 import { methods, optionalFunc, optionalText, settingsOf, text } from "../validate.js";
 
@@ -28,7 +28,7 @@ interface Row {
   data?: string;
   /** When MongoDB may remove the document. */
   expires?: Date;
-  /** The secrets a registration can be found by. */
+  /** The secrets a registration can be found by. On a refresh token: the person it is for. */
   keys?: string[];
   version?: number;
   total?: number;
@@ -112,8 +112,8 @@ export function mongoStorage(options: MongoStorageOptions): Storage {
     }
   }
 
-  async function put(_id: string, record: unknown, expires?: Date): Promise<void> {
-    const row = { scope, data: encode(record), ...(expires ? { expires } : {}) };
+  async function put(_id: string, record: unknown, expires?: Date, keys?: string[]): Promise<void> {
+    const row = { scope, data: encode(record), ...(expires ? { expires } : {}), ...(keys ? { keys } : {}) };
     await again(() => col.replaceOne({ _id }, row, { upsert: true }));
   }
 
@@ -122,6 +122,10 @@ export function mongoStorage(options: MongoStorageOptions): Storage {
     const row = await col.findOneAndDelete({ _id }, { includeResultMetadata: false });
     return row?.data ? decode<T>(row.data) : null;
   }
+
+  // The scope is part of the key, as it is of every ID, so one scope cannot list another's tokens.
+  // Hashed, as a credential's owner is: a person's ID is the owner's to choose, and can be long.
+  const personKey = async (personId: string) => id("person", await sha256Hex(personId));
 
   const registrationId = (registration: Registration) => id("registration", registration.id);
 
@@ -246,9 +250,18 @@ export function mongoStorage(options: MongoStorageOptions): Storage {
       createCode: (code) => put(id("code", code.codeHash), code, code.expiresAt),
       findCode: (hash) => get(id("code", hash)),
       takeCode: (hash) => take(id("code", hash)),
-      createRefreshToken: (token) => put(id("refresh", token.tokenHash), token, token.expiresAt),
+      createRefreshToken: async (token) =>
+        put(id("refresh", token.tokenHash), token, token.expiresAt, [await personKey(token.person.id)]),
       findRefreshToken: (hash) => get(id("refresh", hash)),
       takeRefreshToken: (hash) => take(id("refresh", hash)),
+      // A token stored before tokens were listed has no key and is not found here. It gets one
+      // the next time the agent uses it, since every use stores a new token.
+      async listRefreshTokens(personId) {
+        const found = await col.find({ keys: await personKey(personId) }).toArray();
+        return found
+          .map((row) => (row.data ? decode<RefreshToken>(row.data) : null))
+          .filter((token): token is RefreshToken => token?.person.id === personId);
+      },
     },
     credentials: {
       find: async (owner) => get(id("credential", await sha256Hex(owner))),

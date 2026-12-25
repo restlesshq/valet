@@ -110,6 +110,102 @@ describe("sqliteStorage", () => {
     storage.close();
   });
 
+  // The tables as the first version of the file had them, before a person's tokens were indexed.
+  const VERSION_1 = `
+    CREATE TABLE registrations (
+      id TEXT PRIMARY KEY, version INTEGER NOT NULL, claim_token TEXT, attempt_token TEXT,
+      provider_issuer TEXT, provider_subject TEXT, expires INTEGER, body TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX registrations_claim ON registrations (claim_token) WHERE claim_token IS NOT NULL;
+    CREATE INDEX registrations_attempt ON registrations (attempt_token) WHERE attempt_token IS NOT NULL;
+    CREATE INDEX registrations_provider ON registrations (provider_issuer, provider_subject) WHERE provider_issuer IS NOT NULL;
+    CREATE TABLE codes (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, body TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE refresh_tokens (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, body TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE credentials (owner TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE counters (key TEXT PRIMARY KEY, total INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE agents (
+      platform TEXT NOT NULL, subject TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+      PRIMARY KEY (platform, subject)
+    ) WITHOUT ROWID;
+    PRAGMA user_version = 1;
+  `;
+
+  it("brings a file from the first version up to date, and lists the tokens that were already in it", async () => {
+    const file = newFile();
+    const clock = new Clock();
+    const old = new DatabaseSync(file);
+    old.exec(VERSION_1);
+    const row = (hash: string, person: string) => {
+      const expires = later(3600);
+      const record = { ...refresh(hash, expires), person: { id: person }, expiresAt: { $date: expires.toISOString() } };
+      old.prepare("INSERT INTO refresh_tokens (hash, expires, body) VALUES (?, ?, ?)").run(hash, expires.getTime(), JSON.stringify(record));
+    };
+    row("t1", "p1");
+    row("t2", "p1");
+    row("t3", "p2");
+    old.prepare("INSERT INTO counters (key, total, expires) VALUES ('k', 7, ?)").run(later(3600).getTime());
+    old.close();
+
+    const storage = sqliteStorage({ file, now: clock.now });
+    const listed = await storage.grants.listRefreshTokens("p1");
+    expect(listed.map((token) => token.tokenHash).sort()).toEqual(["t1", "t2"]);
+    expect(listed[0]).toEqual({ ...refresh(listed[0]!.tokenHash, later(3600)), person: { id: "p1" } });
+    expect(await storage.grants.listRefreshTokens("p2")).toHaveLength(1);
+    // What was there is still there, and what is written now is listed beside it.
+    expect(await storage.counters.read("k")).toBe(7);
+    expect((await storage.grants.takeRefreshToken("t1"))?.person.id).toBe("p1");
+    await storage.grants.createRefreshToken({ ...refresh("t4", later(3600)), person: { id: "p1" } });
+    expect((await storage.grants.listRefreshTokens("p1")).map((token) => token.tokenHash).sort()).toEqual(["t2", "t4"]);
+    storage.close();
+
+    const db = new DatabaseSync(file);
+    expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+    db.close();
+    // Opened again, there is nothing left to do, and doing it twice would fail.
+    const again = sqliteStorage({ file, now: clock.now });
+    expect(await again.grants.listRefreshTokens("p1")).toHaveLength(2);
+    again.close();
+  });
+
+  it("gives a new file and a migrated one the same tables and indexes", () => {
+    const [made, migrated] = [newFile(), newFile()];
+    sqliteStorage({ file: made }).close();
+    const old = new DatabaseSync(migrated);
+    old.exec(VERSION_1);
+    old.close();
+    sqliteStorage({ file: migrated }).close();
+
+    const shape = (file: string) => {
+      const db = new DatabaseSync(file);
+      const objects = db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name").all();
+      const version = db.prepare("PRAGMA user_version").get();
+      db.close();
+      return { objects: objects.map((object) => ({ ...object, sql: String(object.sql).replace(/\s+/g, " ") })), version };
+    };
+    expect(shape(migrated)).toEqual(shape(made));
+  });
+
+  it("finds a person's tokens by an index, not by reading every row", () => {
+    const file = newFile();
+    sqliteStorage({ file }).close();
+    const db = new DatabaseSync(file);
+    const plan = db.prepare("EXPLAIN QUERY PLAN SELECT body FROM refresh_tokens WHERE json_extract(body, '$.person.id') = ?").all("p1");
+    db.close();
+    expect(JSON.stringify(plan)).toContain("refresh_tokens_person");
+  });
+
+  it("is brought up to date by the first of two servers to open an old file, and left alone by the second", async () => {
+    const file = newFile();
+    const old = new DatabaseSync(file);
+    old.exec(VERSION_1);
+    old.close();
+    const [a, b] = [sqliteStorage({ file }), sqliteStorage({ file })];
+    await a.grants.createRefreshToken({ ...refresh("t1", new Date(Date.now() + 60_000)), person: { id: "p9" } });
+    expect(await b.grants.listRefreshTokens("p9")).toHaveLength(1);
+    a.close();
+    b.close();
+  });
+
   it("refuses a file from a newer version, a file that is not a database, and a wrong setting", () => {
     const newer = newFile();
     const db = new DatabaseSync(newer);

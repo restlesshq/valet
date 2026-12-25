@@ -89,6 +89,7 @@ describe("postgresStorage, scopes", () => {
       expect(await other.grants.findCode("same")).toBeNull();
       expect(await other.grants.takeCode("same")).toBeNull();
       expect(await other.grants.takeRefreshToken("same")).toBeNull();
+      expect(await other.grants.listRefreshTokens("p1")).toEqual([]);
       expect(await other.registrations.find("same")).toBeNull();
       expect(await other.registrations.findByClaimToken("claim")).toBeNull();
       expect(await other.registrations.findByAttemptToken("attempt")).toBeNull();
@@ -271,6 +272,7 @@ describe("postgresStorage, on its own", () => {
       "Auth.Valet_1_attempt",
       "Auth.Valet_1_claim",
       "Auth.Valet_1_expires",
+      "Auth.Valet_1_person",
       "Auth.Valet_1_pkey",
       "Auth.Valet_1_provider",
     ]);

@@ -36,6 +36,12 @@ export interface Upstream {
   /** Allow an `http:` address. The credential then crosses that link unencrypted, so it must be private. */
   allowInsecure?: boolean;
   timeoutSeconds?: number;
+  /** Tell the API who is calling, in headers added to each forwarded call: `Valet-Standard`,
+   *  `Valet-Agent`, `Valet-Person` when the agent acts for someone, and `Valet-Scopes`. Off unless
+   *  set. A value is percent-encoded wherever it is not visible ASCII. Headers of these names sent
+   *  by an agent are always dropped, but the API can only believe them on a call that came through
+   *  Valet: it must be reachable through Valet alone, or check the credential Valet sends. */
+  callerHeaders?: boolean;
 }
 
 /** Who a call is for, handed to the function that supplies the API's credential. */
@@ -88,6 +94,8 @@ export type ValetEvent =
   /** One pass was ended early, by whoever held it. */
   | { type: "token.revoked"; standard: "wag" | "auth.md" | "poppy"; subject: string }
   | { type: "signin.approved"; clientId: string; personId: string; scopes: string[] }
+  /** One agent was disconnected from one person, by that person or by the owner for them. */
+  | { type: "signin.ended"; clientId: string; personId: string }
   | { type: "call.forwarded"; subject: string; method: string; path: string; status: number }
   /** An agent's documents or signature did not check out. `detail` is for the owner only. */
   | { type: "agent.refused"; where: "authorize" | "token" | "session"; detail: string }
@@ -122,7 +130,20 @@ export interface KeyApproval {
   key: string | null;
   /** The form post, for reading your own session. Its body has been read already. */
   request: Request;
+  /** The permissions the person allowed, not the ones the agent asked for. */
+  scopes: string[];
+  /** The agent the key is being connected for. Use it to keep a key per agent, or to write an audit line. */
+  agent: ApprovedAgent;
 }
+
+/** The agent a person approved, as far as its standard names it. */
+export type ApprovedAgent =
+  /** Approved on the consent page. `name` is the one shown there. It is the agent's own word for
+   *  itself, so do not trust it for more than display. */
+  | { standard: "poppy"; clientId: string; name: string }
+  /** Approved on the claim page. auth.md gives an agent no client ID, so its registration stands
+   *  for it. `providerIssuer` is set when a trusted provider vouched for the person. */
+  | { standard: "auth.md"; registrationId: string; providerIssuer?: string };
 
 export interface ValetConfig {
   /** Where Valet is served, and its issuer identifier. No trailing slash. */
