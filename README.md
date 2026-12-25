@@ -188,6 +188,26 @@ const storage = mongoStorage({ db, collection: "valet", scope: customer.id });
 - **Expired records** are removed by MongoDB about an hour after they end, which is what one of the indexes is for.
 - Reads go to the primary and writes wait for a majority, whatever your connection is set to. A code or token is used up in one such write, so it can never be used twice, and a sign-out that was recorded is never undone. When MongoDB changes primary, the old one can answer reads for a few seconds more, so a sign-out made in that moment can take that long to be seen.
 
+### Keeping records in PostgreSQL
+
+`postgresStorage` keeps everything in one table of a database you already have, over your own connection pool. It needs the `pg` package, version 8. It is tested against PostgreSQL 17.
+
+```ts
+import { createPostgresTable, postgresStorage } from "@restlessai/valet/postgres";
+
+// Once, when you deploy. Safe to run again.
+await createPostgresTable({ pool, table: "valet" });
+
+const storage = postgresStorage({ pool, table: "valet", scope: customer.id });
+```
+
+- **`pool`** is a `Pool` from `pg`. Valet never opens or closes a connection. A single `Client` will not do: letting a new agent in under a platform's cap takes a connection to itself for a moment.
+- **`table`** is used exactly as written, capitals included, and may have a schema in front: `"auth.valet"`. It is the only thing Valet writes into a statement, so it is held to letters, digits and underscores. Everything else is sent as a value.
+- **`scope`** is for running a Valet for each of your customers over one table. A record made under one scope does not exist in any other. Use an ID that is never given to anyone else: a name or an address can change hands, and its sign-ins would go with it. Leave it out if you run one Valet.
+- **To delete a customer,** run `DELETE FROM valet WHERE scope = $1`. Passes already given out are checked by signature and stay good until they expire, so stop serving that Valet first.
+- **Expired records** are not removed by PostgreSQL, so Valet removes them: as it writes, every ten minutes at most, it deletes what expired more than an hour ago, and counters as soon as they end. Nothing waits on that. An expired counter reads as zero and starts again whether or not it was removed, and a code or token is refused by its date. On a Valet that can sit idle, or to do it at a time you choose, call `deleteExpiredPostgresRows({ pool, table: "valet" })` on a schedule. It covers every scope and returns how many rows it removed.
+- Point the pool at the primary, not at a read replica. A code or token is used up by one `DELETE`, a counter moves in one statement, and a platform's cap on agents is held by a lock taken before the count is made, so none of it leans on your isolation level: PostgreSQL's default, READ COMMITTED, is enough, and under a stricter default a statement that loses a race is tried again. What PostgreSQL has committed is what Valet goes by. If you fail over to a standby that was behind, the last writes are gone with the old primary: a code spent in that moment could be spent once more, and a sign-out made then would have to be made again. Synchronous replication closes that gap.
+
 ### Writing your own storage
 
 Storage is a plain object, and `memoryStorage` is the shortest example of one. The tests every built-in adapter passes are in `src/testing/storageContract.ts`.
