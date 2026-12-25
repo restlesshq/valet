@@ -4,7 +4,7 @@ import { BadRequest, json, readForm, readJson } from "../http.js";
 import type { Person } from "../identity.js";
 import { StaleWrite, type ClaimAttempt, type Registration } from "../storage.js";
 import { escapeHtml, notice, page, redirect, signedOut } from "../page.js";
-import { KEY_INVALID, KEY_MISSING, KEY_NOT_CONNECTED, KEY_NOT_STORED, KEY_UNUSED, connectKey, isSendable, keyGoesUnused, keyHint, keySection, usesPastedKeys } from "../vault.js";
+import { KEY_CHECKS_LIMITED, KEY_INVALID, KEY_MISSING, KEY_NOT_CHECKED, KEY_NOT_CONNECTED, KEY_NOT_STORED, KEY_REJECTED, KEY_UNUSED, connectKey, isSendable, keyGoesUnused, keyHint, keySection, usesPastedKeys } from "../vault.js";
 import { profileError } from "./register.js";
 import { claimFor, codeHash, endpoints, isExpired, normalizeEmail, startAttempt } from "./registrations.js";
 
@@ -199,7 +199,15 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
     return claimForm(ctx, open, person, token!, "That code is not right. Check the code your agent gave you.");
   }
 
-  if ((await connectKey(ctx, { person, pasted: pastedKey, scopes, request, agent: approvedAgent(registration) })) !== "ok") {
+  // The owner's check of a pasted key runs here, after the code, unlike the checks above. It calls
+  // the owner's API with whatever was typed, so it waits until the code shows this is the person the
+  // agent spoke to, and the lockout caps how many calls one link can cause. The price is that a key
+  // that does not work costs one of the tries.
+  const connected = await connectKey(ctx, { person, pasted: pastedKey, scopes, request, agent: approvedAgent(registration) });
+  if (connected === "rejected") return claimForm(ctx, open, person, token!, KEY_REJECTED);
+  if (connected === "limited") return notice(429, "Nothing was approved", KEY_CHECKS_LIMITED);
+  if (connected === "unchecked") return notice(500, "Nothing was approved", KEY_NOT_CHECKED);
+  if (connected !== "ok") {
     return notice(500, "Nothing was approved", ctx.apiKeys ? KEY_NOT_CONNECTED : KEY_NOT_STORED);
   }
   registration.scopes = scopes;

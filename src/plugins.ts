@@ -1,4 +1,4 @@
-import type { ApiKeys, CredentialSource, OpenApiDocument } from "./config.js";
+import type { ApiKeys, CredentialSource, KeyVerifier, OpenApiDocument } from "./config.js";
 import type { Identity, Person } from "./identity.js";
 import { describe, fail, isRecord } from "./validate.js";
 import { checkOpenApiDocument } from "./validateConfig.js";
@@ -70,6 +70,15 @@ export function checkedApiKeys(apiKeys: ApiKeys): ApiKeys {
       return value;
     },
     connect: (approval) => apiKeys.connect(approval),
+  };
+}
+
+/** The key check, with what it returns checked. Anything truthy would otherwise pass every key. */
+export function checkedVerifyKey(verifyKey: KeyVerifier): KeyVerifier {
+  return async (check) => {
+    const value: unknown = await verifyKey(check);
+    if (typeof value !== "boolean") fail(`verifyKey must return true or false. It returned ${describe(value)}.`);
+    return value;
   };
 }
 

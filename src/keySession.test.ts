@@ -247,6 +247,31 @@ describe("sign-in with no sign-in configured: the pasted key is the identity", (
     }
   });
 
+  it("asks the owner's check about a pasted key, and not about the one the browser remembers", async () => {
+    const asked: string[] = [];
+    const t = start({ verifyKey: async ({ person, key }) => (asked.push(`${person.id.slice(0, 4)}${key}`), key === "sk_first_key") });
+    const rejected = await decide(t, { api_key: "sk_mistyped" });
+    expect(rejected.status).toBe(400);
+    expect(rejected.headers.get("set-cookie")).toBeNull();
+    const html = await rejected.text();
+    expect(html).toContain("That API key did not work.");
+    expect(html).not.toContain("sk_mistyped");
+
+    const decision = await decide(t, { api_key: "sk_first_key" });
+    expect(decision.status).toBe(303);
+    expect((await decide(t, {}, cookiePair(decision))).status).toBe(303);
+    expect(asked).toEqual(["key_sk_mistyped", "key_sk_first_key"]);
+  });
+
+  it("approves nothing when the owner's check fails", async () => {
+    const t = start({ verifyKey: async () => Promise.reject(new Error("api is down")) });
+    const response = await decide(t, { api_key: "sk_first_key" });
+    expect(response.status).toBe(500);
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(await response.text()).not.toMatch(/api is down|sk_first/);
+    expect(String(t.errors[0])).toContain("api is down");
+  });
+
   it("treats a forged or expired cookie as a new browser", async () => {
     const t = start();
     const cookie = cookiePair(await decide(t, { api_key: "sk_first_key" }));

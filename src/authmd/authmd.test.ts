@@ -222,6 +222,110 @@ describe("claiming an anonymous registration", () => {
     expect(approvals[0]!.agent).toEqual({ standard: "auth.md", registrationId });
   });
 
+  describe("with a check of the pasted key", () => {
+    const KEY = "sk_live_abcd1234";
+    const stored = (over: Parameters<typeof setup>[0] = {}) => {
+      const asked: string[] = [];
+      const t = setup({
+        identity: testIdentity,
+        upstream: { url: "https://api.internal.example" },
+        verifyKey: async ({ key }) => (asked.push(key), key === KEY),
+        ...over,
+      });
+      return { t, asked };
+    };
+    const claim = async (t: Harness) => {
+      const registration = await body(await register(t, { type: "service_auth", login_hint: ALICE.email }));
+      return { registration, block: registration.claim as ClaimBlock };
+    };
+    const submit = (t: Harness, block: ClaimBlock, fields: Record<string, string>) =>
+      t.valet.handle(
+        new Request(`${ISSUER}/agent/identity/claim/complete`, {
+          method: "POST",
+          headers: { origin: ISSUER, "x-test-person": JSON.stringify(ALICE) },
+          body: new URLSearchParams({
+            claim_attempt_token: new URL(block.verification_uri).searchParams.get("claim_attempt_token")!,
+            user_code: block.user_code,
+            ...fields,
+          }),
+        }),
+      );
+
+    it("stores a key that passes, and connects the agent", async () => {
+      const { t, asked } = stored();
+      const { registration, block } = await claim(t);
+      expect((await submit(t, block, { api_key: ` Bearer ${KEY} ` })).status).toBe(200);
+      expect(asked).toEqual([KEY]);
+      expect((await t.storage.credentials.find(ALICE.id))?.hint).toBe("1234");
+      expect((await poll(t, registration.claim_token)).status).toBe(200);
+    });
+
+    it("asks again for a key that does not work, and approves and stores nothing", async () => {
+      const { t, asked } = stored();
+      const { registration, block } = await claim(t);
+      const response = await submit(t, block, { api_key: "sk_live_mistyped" });
+      expect(response.status).toBe(400);
+      const html = await response.text();
+      expect(html).toContain("That API key did not work.");
+      expect(html).toContain('name="api_key"');
+      expect(html).not.toContain("sk_live");
+      expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
+      await refused(await poll(t, registration.claim_token), 400, "authorization_pending");
+      expect(t.events.filter((event) => event.type === "claim.confirmed")).toEqual([]);
+      // The same link still works with the right key.
+      expect((await submit(t, block, { api_key: KEY })).status).toBe(200);
+      expect(asked).toEqual(["sk_live_mistyped", KEY]);
+    });
+
+    it("asks the owner only once the code is right, so a link cannot be used to try keys", async () => {
+      const { t, asked } = stored();
+      const { block } = await claim(t);
+      for (let i = 0; i < 5; i++) expect((await submit(t, block, { api_key: KEY, user_code: "000000" })).status).toBe(400);
+      // The link is locked out now, and still nobody was asked.
+      expect((await submit(t, block, { api_key: KEY })).status).toBe(429);
+      expect(asked).toEqual([]);
+    });
+
+    it("is not asked when the field is left blank to keep the stored key", async () => {
+      const { t, asked } = stored();
+      expect((await submit(t, (await claim(t)).block, { api_key: KEY })).status).toBe(200);
+      expect((await submit(t, (await claim(t)).block, { api_key: "" })).status).toBe(200);
+      expect((await submit(t, (await claim(t)).block, {})).status).toBe(200);
+      expect(asked).toEqual([KEY]);
+    });
+
+    it("approves nothing when the check fails, and keeps the reason and the key off the page", async () => {
+      const { t } = stored({ verifyKey: async () => Promise.reject(new Error("api is down")) });
+      const { registration, block } = await claim(t);
+      const response = await submit(t, block, { api_key: KEY });
+      expect(response.status).toBe(500);
+      const html = await response.text();
+      expect(html).toContain("could not be checked, so nothing was approved");
+      expect(html).not.toMatch(/api is down|sk_live/);
+      expect(String(t.errors[0])).toContain("api is down");
+      expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
+      await refused(await poll(t, registration.claim_token), 400, "authorization_pending");
+    });
+
+    it("checks a key the owner keeps before handing it over, and only when it would be used", async () => {
+      const given: (string | null)[] = [];
+      const { t, asked } = stored({ upstream: undefined, apiKeys: { scopes: ["api.write"], connect: async ({ key }) => void given.push(key) } });
+      const first = (await claim(t)).block;
+      // Pasted with nothing allowed that uses it, then left blank: nobody is asked either time.
+      expect((await submit(t, first, { api_key: KEY })).status).toBe(400);
+      expect((await submit(t, first, { api_key: "" })).status).toBe(200);
+      expect(asked).toEqual([]);
+
+      const second = (await claim(t)).block;
+      const rejected = await submit(t, second, { scope: "api.write", api_key: "sk_live_mistyped" });
+      expect(rejected.status).toBe(400);
+      expect(await rejected.text()).toContain("That API key did not work.");
+      expect(given).toEqual([]);
+      expect((await submit(t, second, { scope: "api.write", api_key: KEY })).status).toBe(200);
+      expect(given).toEqual([KEY]);
+    });
+  });
+
   it("moves the agent to the scopes the person granted", async () => {
     const { t, registration, block } = await start();
     const before = await body(await exchange(t, registration.identity_assertion));

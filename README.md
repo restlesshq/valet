@@ -86,6 +86,27 @@ From there you can:
 - **Let agents sign people up** by adding `findByEmail` and `create` to your sign-in. An agent whose provider vouches for an email nobody has yet then gets a new account with no one confirming. An email that already has an account always needs its owner to confirm.
 - **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
 - **Keep the keys yourself** by passing `apiKeys`, when Valet only signs agents in and your own code makes the calls (no `upstream`). The consent page then offers a field for the key and hands it to your `connect` function, or says that you connect one automatically. It is offered only when the agent asks for a permission that uses the key, and handed over only when the person allows one. A key pasted with none of those allowed is not dropped quietly: the person is asked to allow one or clear the field. `connect` is also told which permissions the person allowed and which agent the key is for, so you can keep a key per agent or write an audit line: `agent` holds the client ID and name from the consent page, or the registration ID (and the provider's issuer, if one vouched for the person) from the auth.md claim page. `connect` runs before the approval is saved, so make it safe to call twice.
+- **Check a pasted key** by passing `verifyKey`, a function that is given `{ person, key, request }` and resolves to `true` when the key works and `false` when it does not. Without it, a mistyped key is only found out on the agent's first call.
+  - It works wherever a person pastes a key: with no sign-in, with `identity`, and with `apiKeys`.
+  - A key that fails is asked for again on the same page, and nothing is approved or kept.
+  - It runs only for a key that was just pasted and would be kept, so not on Deny and not when the field is left blank.
+  - If it throws, nothing is approved and `onError` gets the reason.
+  - On the page with a six-digit code it runs after the code is checked, so a key that fails there uses one of the tries.
+  - It calls your API on behalf of whoever submits the page, so keep it to one cheap call. It is given ten seconds, and one that takes longer counts as having failed.
+  - One address may have 10 keys checked a minute (`limits.keyChecksPerMinutePerIp`), and all addresses together 60 (`limits.keyChecksPerMinute`), so the page cannot be used to try keys against your API. The second limit is the one that still holds when Valet cannot see the caller's address.
+
+  ```ts
+  verifyKey: async ({ key }) => {
+    const response = await fetch("https://api.example.com/v1/me", {
+      headers: { authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (response.status === 401 || response.status === 403) return false;
+    // An outage is not a wrong key. Throwing tells the person to try again, not to paste another.
+    if (!response.ok) throw new Error(`key check answered ${response.status}`);
+    return true;
+  },
+  ```
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
 - **Tell your API who is calling** by setting `upstream.callerHeaders`, described [below](#telling-your-api-who-is-calling).
 
@@ -159,7 +180,7 @@ Valet would sooner refuse to start than run in a way you did not mean.
 - **When it is created,** every setting is checked: its type, its spelling, and whether it makes sense beside the others. A misspelled setting is an error, not a setting quietly ignored. So is `"write": "false"` (text, which would have counted as true), an `http` upstream, or an OpenAPI document with nowhere to forward to. Each message names the setting and says what it should be.
 - **On the first request,** Valet tries what requests will need, with harmless values: signing a pass and checking it against the published keys, locking and opening a key, counting in storage, reading the OpenAPI document, and checking each trusted platform against the permissions you defined. If any of it fails, Valet answers 503 to everyone, hands `onError` the reason, and tries again a few seconds later.
 - **At startup, if you prefer,** `await valet.check()` runs the same check and throws.
-- **While running,** what your own functions return is checked. An `identity.current` that returns a person with no `id`, or a `credential` that returns something other than text, is an error and is never used.
+- **While running,** what your own functions return is checked. An `identity.current` that returns a person with no `id`, a `credential` that returns something other than text, or a `verifyKey` that returns something other than `true` or `false`, is an error and is never used.
 
 If you build a Valet for each request, pass `selfCheck: false` and call `check()` once yourself.
 
