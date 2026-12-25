@@ -90,14 +90,21 @@ export function signedOut(signInUrl: string): Response {
   );
 }
 
-/** The field a person pastes their API key into. `hint` is the tail of a key already connected. */
-export function keyField(apiName: string, hint: string | null, stored: boolean): string {
-  const kept = stored ? "It is stored encrypted" : "It is locked before the agent carries it, not stored,";
+/** The field a person pastes their API key into. `hint` is the tail of a key already connected.
+ *  `optional` is a key the owner keeps: an approval goes through without one. */
+export function keyField(apiName: string, hint: string | null, kind: "stored" | "carried" | "optional"): string {
+  const about = {
+    stored: "Calls are made with this key. It is stored encrypted and never shown to the agent.",
+    carried: "Calls are made with this key. It is locked before the agent carries it, not stored, and never shown to the agent.",
+    optional: hint
+      ? "Calls are made with this key. It is never shown to the agent."
+      : "Calls are made with this key. It is never shown to the agent. You can leave this blank, but calls that need a key will not work until you add one.",
+  }[kind];
   const connected = hint
     ? `<p class="muted">A key ending in <strong>${escapeHtml(hint)}</strong> is connected. Leave this blank to keep using it.</p>`
     : "";
   return `<h2><label for="api_key">Your ${escapeHtml(apiName)} API key</label></h2>
 ${connected}
-<input type="password" id="api_key" name="api_key" autocomplete="off"${hint ? "" : " required"}>
-<p class="muted">Calls are made with this key. ${kept} and never shown to the agent.</p>`;
+<input type="password" id="api_key" name="api_key" autocomplete="off"${hint || kind === "optional" ? "" : " required"}>
+<p class="muted">${about}</p>`;
 }

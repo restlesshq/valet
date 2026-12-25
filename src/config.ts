@@ -1,11 +1,11 @@
 import { adapterClientIp } from "./clientIp.js";
-import type { Identity } from "./identity.js";
+import type { Identity, Person } from "./identity.js";
 import type { KeyCache } from "./jwt/issuerKeys.js";
 import { createKeyCache, guardedKeyFetch } from "./jwt/issuerKeys.js";
 import type { Keys } from "./keys.js";
 import type { FetchAgentJson } from "./poppy/agentIdentity.js";
 import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
-import { checkedCredential, checkedIdentity, checkedOpenApi } from "./plugins.js";
+import { checkedApiKeys, checkedCredential, checkedIdentity, checkedOpenApi } from "./plugins.js";
 import { scopedStorage } from "./scopedStorage.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import type { Principal } from "./token/accessToken.js";
@@ -95,6 +95,31 @@ export type ValetEvent =
   /** An account was created on a trusted provider's word, with no person confirming. */
   | { type: "account.created"; registrationId: string; personId: string };
 
+/** Plug point: where people's API keys are kept, when that is not Valet. */
+export interface ApiKeys {
+  /** The permissions that use the key. It is asked about only when the agent asks for one of them. */
+  scopes: string[];
+  /** Set when `connect` finds or makes a key by itself. Shown in place of the field to paste one into. */
+  automatic?: string;
+  /** The last few characters of the key a person has connected, or null. Shown on the page. */
+  hint?(person: Person): Promise<string | null>;
+  /** Called once a person allows a permission that uses the key, before the agent is given anything.
+   *  Keep the key encrypted. If this throws, nothing is approved.
+   *
+   *  The approval is saved after this returns, and saving can still fail. The person is then told
+   *  nothing was approved and may try again, so the key can be connected with no agent approved, and
+   *  this can be called more than once with the same key. Make it safe to repeat. */
+  connect(approval: KeyApproval): Promise<void>;
+}
+
+export interface KeyApproval {
+  person: Person;
+  /** The key they pasted. Null when `automatic` is set. */
+  key: string | null;
+  /** The form post, for reading your own session. Its body has been read already. */
+  request: Request;
+}
+
 export interface ValetConfig {
   /** Where Valet is served, and its issuer identifier. No trailing slash. */
   issuer: string;
@@ -114,6 +139,9 @@ export interface ValetConfig {
   upstream?: Upstream;
   /** Supplies the API's credential. Without it, each person pastes their own key when approving. */
   credential?: CredentialSource;
+  /** Lets a person connect an API key you keep yourself while they approve an agent. For a Valet with
+   *  no `upstream`: with one, Valet asks for the key and keeps it. Leaving the field blank is allowed. */
+  apiKeys?: ApiKeys;
   /** Your OpenAPI document. Agents are given a copy whose `servers` is Valet. */
   openapi?: OpenApiDocument | (() => Promise<OpenApiDocument>);
   /** Sends the forwarded call. Pass a guarded fetch when you do not choose the upstream yourself. */
@@ -187,6 +215,7 @@ export interface Context {
   anonymousScopes: string[] | null;
   upstream: Upstream | null;
   credential: CredentialSource | null;
+  apiKeys: ApiKeys | null;
   openapi: (() => Promise<OpenApiDocument>) | null;
   upstreamFetch: typeof fetch;
   lifetimes: Lifetimes;
@@ -260,6 +289,7 @@ export function createContext(config: ValetConfig): Context {
     anonymousScopes,
     upstream: config.upstream ?? null,
     credential: config.credential ? checkedCredential(config.credential) : null,
+    apiKeys: config.apiKeys ? checkedApiKeys(config.apiKeys) : null,
     openapi: openapi ? checkedOpenApi(openapi) : null,
     upstreamFetch: config.upstreamFetch ?? ((input, init) => fetch(input, init)),
     lifetimes,

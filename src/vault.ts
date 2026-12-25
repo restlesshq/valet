@@ -1,4 +1,6 @@
-import type { Context } from "./config.js";
+import type { ApiKeys, Context } from "./config.js";
+import type { Person } from "./identity.js";
+import { escapeHtml, keyField } from "./page.js";
 
 /** A pasted "Bearer xyz" is stored as "xyz", so the scheme word is never doubled. */
 function clean(key: string): string {
@@ -75,14 +77,64 @@ export async function keyHint(ctx: Context, owner: string): Promise<string | nul
   return (await ctx.storage.credentials.find(owner))?.hint ?? null;
 }
 
+/** The key section of an approval page for these scopes, or "" when no key is involved. */
+export async function keySection(ctx: Context, person: Person, scopes: string[]): Promise<string> {
+  if (usesPastedKeys(ctx)) return keyField(ctx.name, await keyHint(ctx, person.id), "stored");
+  const { apiKeys } = ctx;
+  if (!apiKeys || !scopes.some((name) => apiKeys.scopes.includes(name))) return "";
+  if (apiKeys.automatic) return `<p class="muted">${escapeHtml(apiKeys.automatic)}</p>`;
+  let hint: string | null = null;
+  try {
+    hint = await apiKeys.hint!(person);
+  } catch (error) {
+    // Not worth refusing the page for. The field is shown as if nothing were connected.
+    ctx.onError(error);
+  }
+  return keyField(ctx.name, hint, "optional");
+}
+
+/** On approval: hand a pasted key to the owner, or let the owner find one, if a permission that uses it was allowed. */
+async function connectOwnersKey(ctx: Context, apiKeys: ApiKeys, approval: Approval): Promise<"ok" | "invalid" | "failed"> {
+  const { person, scopes, request } = approval;
+  if (!scopes.some((name) => apiKeys.scopes.includes(name))) return "ok";
+  const pasted = apiKeys.automatic ? "" : (approval.pasted ?? "").trim();
+  if (!pasted && !apiKeys.automatic) return "ok";
+  if (pasted && !isSendable(pasted)) return "invalid";
+  try {
+    await apiKeys.connect({ person, key: pasted ? clean(pasted) : null, request });
+    return "ok";
+  } catch (error) {
+    ctx.onError(error);
+    return "failed";
+  }
+}
+
+/** True when a key was pasted into a field that was offered, and nothing the person allowed uses it.
+ *  It would be handed to nobody, and the page would still say the agent was connected. */
+export function keyGoesUnused(ctx: Pick<Context, "apiKeys">, pasted: string, offered: string[], allowed: string[]): boolean {
+  const { apiKeys } = ctx;
+  if (!apiKeys || apiKeys.automatic || pasted.trim() === "") return false;
+  const uses = (names: string[]) => names.some((name) => apiKeys.scopes.includes(name));
+  return uses(offered) && !uses(allowed);
+}
+
+export interface Approval {
+  person: Person;
+  pasted: string | null;
+  /** What the person allowed, not what the agent asked for. */
+  scopes: string[];
+  request: Request;
+}
+
 /** On approval: keep a pasted key, or make sure one is already there. Nothing to do when the owner supplies it. */
 export async function connectKey(
   ctx: Context,
-  owner: string,
-  pasted: string | null,
+  approval: Approval,
 ): Promise<"ok" | "missing" | "invalid" | "failed"> {
+  if (ctx.apiKeys) return connectOwnersKey(ctx, ctx.apiKeys, approval);
   if (!usesPastedKeys(ctx)) return "ok";
-  const key = (pasted ?? "").trim();
+  const owner = approval.person.id;
+  const key = (approval.pasted ?? "").trim();
   if (!key) return (await keyHint(ctx, owner)) ? "ok" : "missing";
   if (!isSendable(key)) return "invalid";
   try {
@@ -96,4 +148,6 @@ export async function connectKey(
 
 export const KEY_MISSING = "Paste your API key to continue.";
 export const KEY_INVALID = "That does not look like an API key. Copy it again, with nothing before or after it.";
+export const KEY_UNUSED = "You pasted an API key, but allowed nothing that uses it. Allow something that uses the key, or clear the field.";
+export const KEY_NOT_CONNECTED = "Your API key could not be connected, so nothing was approved. Try again.";
 export const KEY_NOT_STORED = "Your API key could not be protected, so nothing was approved. Try again.";

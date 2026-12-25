@@ -87,6 +87,7 @@ From there you can:
 - **Bring your own sign-in** by passing `identity`. That also turns on the auth.md flows that need a verified email. People then have accounts, so a pasted key is kept, encrypted, in storage.
 - **Let agents sign people up** by adding `findByEmail` and `create` to your sign-in. An agent whose provider vouches for an email nobody has yet then gets a new account with no one confirming. An email that already has an account always needs its owner to confirm.
 - **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
+- **Keep the keys yourself** by passing `apiKeys`, when Valet only signs agents in and your own code makes the calls (no `upstream`). The consent page then offers a field for the key and hands it to your `connect` function, or says that you connect one automatically. It is offered only when the agent asks for a permission that uses the key, and handed over only when the person allows one. A key pasted with none of those allowed is not dropped quietly: the person is asked to allow one or clear the field. `connect` runs before the approval is saved, so make it safe to call twice.
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
 
 To put it on the network, wrap it for where it runs:
@@ -120,6 +121,24 @@ If you build a Valet for each request, pass `selfCheck: false` and call `check()
 To end someone's access, call `valet.signOut({ person })`. Every agent acting for that person, signed in through Poppy or auth.md, stops at once, passes already issued included. `valet.signOut({ client })` does the same for one Poppy agent across everyone it acts for. WAG agents act for nobody, so they are ended by taking their platform off the list.
 
 `memoryStorage` and `localKeys` are the built-in adapters, good for trying it out. A real deployment keeps its keys in a secret store and its records in a database.
+
+### Keeping records in MongoDB
+
+`mongoStorage` keeps everything in one collection of a database you already have, over your own connection. It needs the `mongodb` driver, version 6 or 7.
+
+```ts
+import { createMongoIndexes, mongoStorage } from "@restlessai/valet/mongo";
+
+// Once, when you deploy.
+await createMongoIndexes({ db, collection: "valet" });
+
+const storage = mongoStorage({ db, collection: "valet", scope: customer.id });
+```
+
+- **`scope`** is for running a Valet for each of your customers over one collection. A record made under one scope does not exist in any other. Use an ID that is never given to anyone else: a name or an address can change hands, and its sign-ins would go with it. Leave it out if you run one Valet.
+- **To delete a customer,** delete the documents with their `scope`. Passes already given out are checked by signature and stay good until they expire, so stop serving that Valet first.
+- **Expired records** are removed by MongoDB about an hour after they end, which is what one of the indexes is for.
+- Reads go to the primary and writes wait for a majority, whatever your connection is set to. A code or token is used up in one such write, so it can never be used twice, and a sign-out that was recorded is never undone. When MongoDB changes primary, the old one can answer reads for a few seconds more, so a sign-out made in that moment can take that long to be seen.
 
 ## Development
 

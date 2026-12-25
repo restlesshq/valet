@@ -1,4 +1,4 @@
-import type { CredentialSource, OpenApiDocument } from "./config.js";
+import type { ApiKeys, CredentialSource, OpenApiDocument } from "./config.js";
 import type { Identity, Person } from "./identity.js";
 import { describe, fail, isRecord } from "./validate.js";
 import { checkOpenApiDocument } from "./validateConfig.js";
@@ -53,6 +53,23 @@ export function checkedCredential(credential: CredentialSource): CredentialSourc
       fail(`credential must return the credential as text, or null when there is none. It returned ${value === "" ? "empty text" : describe(value)}.`);
     }
     return value;
+  };
+}
+
+/** The API key plug-in, with what it returns checked. The value itself is never put in a message. */
+export function checkedApiKeys(apiKeys: ApiKeys): ApiKeys {
+  return {
+    scopes: [...apiKeys.scopes],
+    ...(apiKeys.automatic === undefined ? {} : { automatic: apiKeys.automatic }),
+    async hint(person) {
+      const value: unknown = await apiKeys.hint?.(person);
+      if (value === null || value === undefined) return null;
+      if (typeof value !== "string" || value === "") fail(`apiKeys.hint must return text or null. It returned ${value === "" ? "empty text" : describe(value)}.`);
+      // A whole key returned by mistake would be printed on the page.
+      if (value.length > 8) fail("apiKeys.hint must return only the last few characters of the key, 8 at most.");
+      return value;
+    },
+    connect: (approval) => apiKeys.connect(approval),
   };
 }
 
