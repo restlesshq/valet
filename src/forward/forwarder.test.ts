@@ -33,7 +33,9 @@ beforeAll(async () => {
 interface Seen {
   url: string;
   method: string;
+  /** Every header but the request ID, which is new on each call and is kept in `requestId`. */
   headers: Record<string, string>;
+  requestId: string | undefined;
   body: string;
   redirect?: string;
 }
@@ -42,10 +44,12 @@ interface Seen {
 function upstreamApi(respond: (seen: Seen) => Response | Promise<Response> = () => Response.json({ ok: true })) {
   const calls: Seen[] = [];
   const upstreamFetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const { "x-request-id": requestId, ...headers } = Object.fromEntries(new Headers(init.headers));
     const seen: Seen = {
       url: String(input),
       method: init.method ?? "GET",
-      headers: Object.fromEntries(new Headers(init.headers)),
+      headers,
+      requestId,
       body: init.body ? await new Response(init.body as BodyInit).text() : "",
       redirect: init.redirect,
     };
@@ -131,7 +135,34 @@ describe("forwarding a call", () => {
       method: "GET",
       path: "/projects",
       status: 200,
+      requestId: seen.requestId,
+      durationMs: expect.any(Number),
     });
+  });
+
+  it("gives each call a request ID of its own, and tells the owner which", async () => {
+    const t = start();
+    const token = await t.workloadToken();
+    await t.call("GET", "/projects", { token });
+    await t.call("GET", "/projects", { token });
+
+    const [first, second] = t.calls.map((seen) => seen.requestId);
+    expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(second).not.toBe(first);
+    const forwarded = t.events.filter((event) => event.type === "call.forwarded");
+    expect(forwarded.map((event) => event.requestId)).toEqual([first, second]);
+  });
+
+  it("keeps the request ID an agent sent, unless it is not fit to log", async () => {
+    const t = start();
+    const token = await t.workloadToken();
+    await t.call("GET", "/projects", { token, headers: { "X-Request-Id": "trace-77" } });
+    await t.call("GET", "/projects", { token, headers: { "x-request-id": "two words" } });
+    await t.call("GET", "/projects", { token, headers: { "x-request-id": "x".repeat(129) } });
+
+    const [kept, spaced, long] = t.calls.map((seen) => seen.requestId);
+    expect(kept).toBe("trace-77");
+    for (const replaced of [spaced, long]) expect(replaced).toMatch(/^[0-9a-f-]{36}$/);
   });
 
   it("sends a body on, and the API's own errors back", async () => {
@@ -922,7 +953,7 @@ describe("an auth.md agent the API is told about", () => {
     const { "valet-agent": id, ...rest } = t.calls[0]!.headers;
     expect(rest).toEqual({ authorization: "Bearer sk_shared_read_key", "valet-standard": "auth.md", "valet-scopes": "api.read" });
     expect(id).toBeTruthy();
-    expect(t.events).toContainEqual({ type: "call.forwarded", subject: id, method: "GET", path: "/projects", status: 200 });
+    expect(t.events).toContainEqual(expect.objectContaining({ type: "call.forwarded", subject: id, method: "GET", path: "/projects", status: 200 }));
 
     const claim = await body(await t.postJson("/agent/identity/claim", { claim_token: registration.claim_token, email: ALICE.email }));
     await t.approve(claim.claim_attempt, ALICE);

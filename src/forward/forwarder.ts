@@ -63,6 +63,16 @@ const RELAYED_RESPONSE_HEADERS = {
   "content-security-policy": "default-src 'none'; sandbox",
 };
 
+// An ID an agent sent is kept when it is one line of plain text and short enough to log.
+const REQUEST_ID = /^[\x21-\x7e]{1,128}$/;
+
+/** The ID this call is sent on with: the agent's own when it sent a usable one, or a new random one.
+ *  Every forwarded call has one, so the API's logs and the owner's events can name the same call. */
+function requestIdFor(request: Request): string {
+  const sent = request.headers.get("x-request-id");
+  return sent && REQUEST_ID.test(sent) ? sent : crypto.randomUUID();
+}
+
 /** True for a path that, once decoded, climbs out of where it started or hides a separator. */
 function isUnsafePath(path: string): boolean {
   let decoded: string;
@@ -198,6 +208,8 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   request.headers.forEach((value, name) => {
     if (!isDroppedRequestHeader(name)) headers.set(name, value);
   });
+  const requestId = requestIdFor(request);
+  headers.set("x-request-id", requestId);
   if (upstream.callerHeaders) {
     try {
       for (const [name, value] of callerHeaders(caller)) headers.set(name, value);
@@ -230,6 +242,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   }
 
   // The deadline is for the API to start answering. A long download or a stream is not cut short.
+  const startedAt = Date.now();
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), (upstream.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000);
   let response: Response;
@@ -251,7 +264,15 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
   } finally {
     clearTimeout(timer);
   }
-  ctx.emit({ type: "call.forwarded", subject: claims.sub, method, path, status: response.status });
+  ctx.emit({
+    type: "call.forwarded",
+    subject: claims.sub,
+    method,
+    path,
+    status: response.status,
+    requestId,
+    durationMs: Date.now() - startedAt,
+  });
 
   // The API turned down its own credential. A 401 here would make the agent throw away a good token.
   if (response.status === 401) {
