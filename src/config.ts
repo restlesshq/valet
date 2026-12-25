@@ -36,6 +36,12 @@ export interface Upstream {
   /** Allow an `http:` address. The credential then crosses that link unencrypted, so it must be private. */
   allowInsecure?: boolean;
   timeoutSeconds?: number;
+  /** Tell the API who is calling, in headers added to each forwarded call: `Valet-Standard`,
+   *  `Valet-Agent`, `Valet-Person` when the agent acts for someone, and `Valet-Scopes`. Off unless
+   *  set. A value is percent-encoded wherever it is not visible ASCII. Headers of these names sent
+   *  by an agent are always dropped, but the API can only believe them on a call that came through
+   *  Valet: it must be reachable through Valet alone, or check the credential Valet sends. */
+  callerHeaders?: boolean;
 }
 
 /** Who a call is for, handed to the function that supplies the API's credential. */

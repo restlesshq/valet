@@ -112,6 +112,7 @@ The table is protected against deletion, so deleting the stack stops there. Swit
 - **`scopes`** are shown to the person approving, so write each `description` for them. A scope marked `"write": true` starts unticked. Reading needs a scope without it, and every other kind of call needs one with it. Leave write scopes out to make Valet read-only.
 - To split the API into parts, give a scope `"paths": ["/orders"]`. It then covers only calls under those paths. Only one viewing scope and one write scope may go without `paths`, since two that covered everything could not be told apart.
 - **`upstream.url`** must be `https`. If your API is only reachable over plain `http` on a private network, add `"allowInsecure": true` to say you know the key crosses that link unencrypted.
+- To have each forwarded call say who is making it, add `"callerHeaders": true` to `upstream`. Your API then receives `Valet-Standard`, `Valet-Agent`, `Valet-Scopes` and, when the agent acts for a person, `Valet-Person`. [The main page](../../README.md#telling-your-api-who-is-calling) gives the values and how they are encoded. Believe them only on calls that came through Valet: your API must be reachable through Valet alone, or check the credential Valet sends.
 - **`platforms`** lists agent platforms whose agents may act on their own, with no person approving each one. Each entry needs an `id`, the platform's `issuer`, its `keys` (for example `{ "jwksUri": "https://..." }`) and the `scopes` its agents may hold.
 
 ## Your own sign-in, or your own credentials

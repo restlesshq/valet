@@ -87,6 +87,7 @@ From there you can:
 - **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
 - **Keep the keys yourself** by passing `apiKeys`, when Valet only signs agents in and your own code makes the calls (no `upstream`). The consent page then offers a field for the key and hands it to your `connect` function, or says that you connect one automatically. It is offered only when the agent asks for a permission that uses the key, and handed over only when the person allows one. A key pasted with none of those allowed is not dropped quietly: the person is asked to allow one or clear the field. `connect` is also told which permissions the person allowed and which agent the key is for, so you can keep a key per agent or write an audit line: `agent` holds the client ID and name from the consent page, or the registration ID (and the provider's issuer, if one vouched for the person) from the auth.md claim page. `connect` runs before the approval is saved, so make it safe to call twice.
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
+- **Tell your API who is calling** by setting `upstream.callerHeaders`, described [below](#telling-your-api-who-is-calling).
 
 To put it on the network, wrap it for where it runs:
 
@@ -104,6 +105,29 @@ import { lambdaHandler } from "@restlessai/valet/lambda";
 
 export const handler = lambdaHandler(valet);
 ```
+
+### Telling your API who is calling
+
+Your API sees its own key on every forwarded call, so by itself it cannot tell one agent from another, or an agent from you. Set `callerHeaders` and Valet adds what it knows to each call it forwards, for your API and its logs to record:
+
+```ts
+upstream: { url: "https://api.example.com/v1", callerHeaders: true },
+```
+
+| Header | Value | Sent |
+|---|---|---|
+| `Valet-Standard` | `poppy`, `auth.md` or `wag` | Always |
+| `Valet-Agent` | Poppy: the agent's `client_id`, a URL. auth.md: the registration's ID. WAG: the platform's `id`, a `:`, and the agent's subject, such as `acme:agent-1` | Always |
+| `Valet-Person` | The ID your sign-in gave the person the agent acts for | Only when there is a person: never for WAG, nor for an auth.md agent nobody has claimed |
+| `Valet-Scopes` | The permissions on the pass, with a space between them, such as `api.read api.write` | Always |
+
+It is off unless you set it, and a call forwarded without it is unchanged. The person's email is never sent: the ID is enough to find them, and an address would end up in every log along the way.
+
+- **Values are percent-encoded.** Every byte that is not a visible ASCII character becomes `%XX` over the value's UTF-8, and so do spaces and `%` itself. An ID of `Zoë Smith` arrives as `Zo%C3%AB%20Smith`, and one holding a line break cannot start a header of its own. Percent-decode a value once to get it back exactly. In `Valet-Agent` for WAG, split at the first `:` and then decode each half. In `Valet-Scopes`, split at the spaces and then decode each name. Most IDs and scope names are plain enough to arrive as they are.
+- **An agent cannot set them.** Valet drops every header an agent sends whose name starts with `Valet-`, in any casing, and every header spelled with an underscore. It does so whether or not `callerHeaders` is on, so if you turn it on later, your API was never sent a forged one.
+- **Only believe them on a call that came through Valet.** Anyone who can reach your API directly can write these headers themselves. They mean something only if your API can be reached through Valet alone, or if it checks the credential Valet sends before it reads them. With one key shared by Valet and other callers, the headers prove nothing.
+- If Valet cannot write the headers, the call is not sent, and the agent gets a 500. A call you asked to have named never arrives unnamed.
+- With `callerHeaders` on, `upstream.auth.header` may not start with `Valet-`.
 
 ### When something is set up wrong
 

@@ -367,6 +367,7 @@ describe("an AWS deployment that is set up wrong", () => {
   it.each<[string, Record<string, unknown>, RegExp]>([
     ["a misspelled setting", { upstrem: { url: "https://api.acme.test" } }, /valet\.config\.json\.upstrem is not a setting. Did you mean upstream\?/],
     ["no upstream", { upstream: undefined }, /has no upstream/],
+    ["callerHeaders given as text", { upstream: { url: "https://api.acme.test", callerHeaders: "true" } }, /upstream\.callerHeaders must be true or false/],
     ["write given as text", { scopes: [{ name: "a", description: "x", write: "true" }] }, /write must be true or false/],
     ["a platform given a scope the API does not define", { platforms: [{ id: "acme", issuer: "https://agents.acme.test", keys: { discovery: "oauth" }, scopes: ["api.admin"] }] }, /which the API does not define/],
     ["a platform at Valet's own address", { platforms: [{ id: "acme", issuer: "https://valet.acme.test", keys: { discovery: "oauth" }, scopes: ["api.read"] }] }, /Valet's own address/],
