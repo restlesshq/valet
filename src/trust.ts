@@ -5,7 +5,13 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /** True for a URL hostname that names this machine. Every `*.localhost` name does (RFC 6761 section 6.3). */
 export function isLoopbackHost(hostname: string): boolean {
-  return LOOPBACK.has(hostname) || hostname.endsWith(".localhost");
+  return LOOPBACK.has(hostname) || isLocalhostName(hostname);
+}
+
+/** True for a name under `localhost`. It means this machine, but unlike `localhost` itself it is often
+ *  sent to DNS, so a request to one is safe only when it is connected to the loopback address directly. */
+export function isLocalhostName(hostname: string): boolean {
+  return hostname.endsWith(".localhost");
 }
 
 /** True for an address no caller on the internet has: this machine, or a private network. */
