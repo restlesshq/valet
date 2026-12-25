@@ -43,6 +43,8 @@ export async function openCarriedKey(ctx: Context, owner: string, sealed: string
   }
 }
 
+const KEY_CHECK_SECONDS = 10;
+
 /** Ask the owner whether a pasted key works, when they gave a way to ask. The key goes nowhere else. */
 export async function verifyPastedKey(
   ctx: Context,
@@ -53,13 +55,22 @@ export async function verifyPastedKey(
   if (!ctx.verifyKey) return "ok";
   // Each check is a call to the owner's API with a key somebody typed. Unlimited, the page would
   // let anyone try keys against that API from Valet's address.
-  if (await overLimit(ctx, request, "key-check", { windowSeconds: 60, perIp: ctx.limits.keyChecksPerMinutePerIp })) return "limited";
+  // The total is what holds when the caller's address cannot be seen, so there is no per-address count.
+  const { keyChecksPerMinutePerIp: perIp, keyChecksPerMinute: total } = ctx.limits;
+  if (await overLimit(ctx, request, "key-check", { windowSeconds: 60, perIp, total })) return "limited";
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return (await ctx.verifyKey({ person, key: clean(key), request })) ? "ok" : "rejected";
+    // A check that never answers would hold the person's page, and a connection, for good.
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`Valet: verifyKey did not answer within ${KEY_CHECK_SECONDS} seconds.`)), KEY_CHECK_SECONDS * 1000);
+    });
+    return (await Promise.race([ctx.verifyKey({ person, key: clean(key), request }), late])) ? "ok" : "rejected";
   } catch (error) {
     // An outage is not a wrong key. The person is not told to paste another, and the owner gets the reason.
     ctx.onError(error);
     return "unchecked";
+  } finally {
+    clearTimeout(timer);
   }
 }
 

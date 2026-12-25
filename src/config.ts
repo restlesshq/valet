@@ -90,6 +90,9 @@ export interface Limits {
   /** Keys one address may have checked by `verifyKey` in a minute. Past it, a pasted key is not
    *  checked and nothing is approved, so the page cannot be used to try keys against your API. */
   keyChecksPerMinutePerIp: number;
+  /** The same across every address. It is what still holds when Valet cannot see the caller's
+   *  address, which is the case behind a proxy until you name the header the proxy sets. */
+  keyChecksPerMinute: number;
 }
 
 export type ValetEvent =
@@ -162,7 +165,8 @@ export interface KeyCheck {
  *  key on false. If this throws, nothing is approved and the reason goes to `onError`.
  *
  *  Anyone who can submit the approval page can make this run, so keep it to one cheap call to
- *  your API, and give that call a timeout: the person waits on the page until it answers. */
+ *  your API. It is given ten seconds. After that it counts as having failed: nothing is approved,
+ *  and the person is told to try again. */
 export type KeyVerifier = (check: KeyCheck) => Promise<boolean>;
 
 export interface ValetConfig {
@@ -244,6 +248,7 @@ const DEFAULT_LIMITS: Limits = {
   userCodeAttempts: 5,
   agentFetchesPerMinutePerIp: 30,
   keyChecksPerMinutePerIp: 10,
+  keyChecksPerMinute: 60,
 };
 
 /** A checked config with every default filled in. */

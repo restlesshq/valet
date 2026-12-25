@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ApiKeys, KeyApproval, KeyCheck } from "../config.js";
 import { sha256Base64url } from "../encoding.js";
@@ -427,6 +427,40 @@ describe("a pasted API key the owner can check", () => {
     expect(approved(t)).toEqual([]);
     t.clock.advance(60);
     expect(location(await allow(t, ["api.read"], KEY)).searchParams.get("code")).toBeTruthy();
+  });
+
+  it("still limits checks when it cannot see the caller's address", async () => {
+    const { asked, verifyKey } = checker();
+    // No clientIp, as behind a proxy nobody told Valet about.
+    const t = start({ upstream: UPSTREAM, verifyKey, limits: { keyChecksPerMinute: 2 } });
+    expect((await allow(t, ["api.read"], "sk_live_guess_1")).status).toBe(400);
+    expect((await allow(t, ["api.read"], "sk_live_guess_2")).status).toBe(400);
+    expect((await allow(t, ["api.read"], KEY)).status).toBe(429);
+    expect(asked).toHaveLength(2);
+    expect(approved(t)).toEqual([]);
+  });
+
+  it("gives up on a check that does not answer, and approves nothing", async () => {
+    // Only the clock that the wait is measured on. The rest of the request runs as it does.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const t = start({ upstream: UPSTREAM, verifyKey: () => new Promise<boolean>(() => undefined) });
+      let answered = false;
+      const waiting = allow(t, ["api.read"], KEY).finally(() => (answered = true));
+      // The wait starts partway through the request, so the clock is moved on until it has run out.
+      for (let seconds = 0; !answered && seconds < 60; seconds++) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      const response = await waiting;
+      expect(response.status).toBe(500);
+      expect(await response.text()).toContain("could not be checked");
+      expect(t.errors.map(String).join()).toContain("verifyKey did not answer within 10 seconds");
+      expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
+      expect(approved(t)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the key already stored when a new one does not work", async () => {
