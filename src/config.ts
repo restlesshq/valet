@@ -122,7 +122,20 @@ export interface KeyApproval {
   key: string | null;
   /** The form post, for reading your own session. Its body has been read already. */
   request: Request;
+  /** The permissions the person allowed, not the ones the agent asked for. */
+  scopes: string[];
+  /** The agent the key is being connected for. Use it to keep a key per agent, or to write an audit line. */
+  agent: ApprovedAgent;
 }
+
+/** The agent a person approved, as far as its standard names it. */
+export type ApprovedAgent =
+  /** Approved on the consent page. `name` is the one shown there. It is the agent's own word for
+   *  itself, so do not trust it for more than display. */
+  | { standard: "poppy"; clientId: string; name: string }
+  /** Approved on the claim page. auth.md gives an agent no client ID, so its registration stands
+   *  for it. `providerIssuer` is set when a trusted provider vouched for the person. */
+  | { standard: "auth.md"; registrationId: string; providerIssuer?: string };
 
 export interface ValetConfig {
   /** Where Valet is served, and its issuer identifier. No trailing slash. */
