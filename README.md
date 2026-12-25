@@ -137,7 +137,7 @@ const storage = mongoStorage({ db, collection: "valet", scope: customer.id });
 - **`scope`** is for running a Valet for each of your customers over one collection. A record made under one scope does not exist in any other. Use an ID that is never given to anyone else: a name or an address can change hands, and its sign-ins would go with it. Leave it out if you run one Valet.
 - **To delete a customer,** delete the documents with their `scope`. Passes already given out are checked by signature and stay good until they expire, so stop serving that Valet first.
 - **Expired records** are removed by MongoDB about an hour after they end, which is what one of the indexes is for.
-- Reads go to the primary and writes wait for a majority, whatever your connection is set to. A sign-out or a used code must not be missed or undone.
+- Reads go to the primary and writes wait for a majority, whatever your connection is set to. A code or token is used up in one such write, so it can never be used twice, and a sign-out that was recorded is never undone. When MongoDB changes primary, the old one can answer reads for a few seconds more, so a sign-out made in that moment can take that long to be seen.
 
 ## Development
 

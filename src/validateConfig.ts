@@ -1,5 +1,5 @@
 import type { ValetConfig } from "./config.js";
-import { isIssuerIdentifier, isLoopbackHost } from "./trust.js";
+import { isIssuerIdentifier, isLocalhostName, isLoopbackHost } from "./trust.js";
 import {
   describe,
   fail,
@@ -125,6 +125,14 @@ function checkUpstream(given: unknown, issuer: URL): void {
   if (url.search || url.hash) fail("upstream.url must not have a query or fragment.");
   if (url.username || url.password) fail("upstream.url must not hold a user name or password.");
   flag("upstream.allowInsecure", upstream.allowInsecure);
+  // `localhost` is this machine wherever Valet runs. A name under it is often sent to DNS, which can
+  // answer with another machine, and the forwarded call would carry the API's credential there.
+  if (url.protocol === "http:" && isLocalhostName(url.hostname) && !upstream.allowInsecure) {
+    fail(
+      `upstream.url is http on ${url.hostname}. Not every system keeps a name under localhost on this machine, ` +
+        "and the API's credential would go wherever it leads. Use http://localhost, or set upstream.allowInsecure.",
+    );
+  }
   if (url.protocol === "http:" && !isLoopbackHost(url.hostname) && !upstream.allowInsecure) {
     fail(
       "upstream.url is http, so the API's credential would cross the network unencrypted. " +

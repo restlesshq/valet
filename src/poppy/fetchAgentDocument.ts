@@ -1,6 +1,7 @@
 import { guardedFetch, isGuardedFetchError, readBodyAsText } from "guarded-fetch";
 
-import { isLoopbackHost } from "../trust.js";
+import { loopbackFetch } from "../loopbackFetch.js";
+import { isLocalhostName, isLoopbackHost } from "../trust.js";
 import { fail, flag, settingsOf } from "../validate.js";
 import type { FetchAgentJson } from "./agentIdentity.js";
 
@@ -50,8 +51,12 @@ async function fetchUncached(rawUrl: string, allowLoopback: boolean): Promise<un
   let text: string;
   try {
     // guarded-fetch refuses loopback by design, so a local test agent goes through plain fetch.
+    // A `*.localhost` name is connected to this machine directly, and never looked up.
+    const signal = AbortSignal.timeout(DEADLINE_MS);
     const response = devLoopback
-      ? await fetch(url, { headers, redirect: "manual", signal: AbortSignal.timeout(DEADLINE_MS) })
+      ? url.protocol === "http:" && isLocalhostName(url.hostname)
+        ? await loopbackFetch(url, { headers, signal })
+        : await fetch(url, { headers, redirect: "manual", signal })
       : await guardedFetch(url, { headers, httpsOnly: true, redirect: "manual", timeoutMs: DEADLINE_MS });
     // A redirect lands here as a non-200: following one is forbidden.
     if (response.status !== 200) {

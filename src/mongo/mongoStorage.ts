@@ -33,12 +33,22 @@ interface Row {
   version?: number;
   total?: number;
   /** On a platform's count: agents that have a place and may not have a document yet. */
-  joining?: { agent: string; place: string }[];
+  joining?: Joining[];
   /** On an agent: the place in the count it was given. */
   place?: string;
   firstSeenAt?: Date;
   lastSeenAt?: Date;
 }
+
+interface Joining {
+  agent: string;
+  place: string;
+  /** When the place was taken. One still here long after was left by a server that stopped. */
+  at?: Date;
+}
+
+// No request takes this long between taking a place and settling it, so an older one was abandoned.
+const ABANDONED_AFTER_MS = 60_000;
 
 // An expired document is kept a little longer, in case this server's clock and the database's differ.
 // Every expiry that matters is checked again by the code that reads the record.
@@ -47,6 +57,8 @@ const KEEP_AFTER_EXPIRY_SECONDS = 3600;
 function rows(db: Db, collection: string): Collection<Row> {
   // Set here, whatever the client was made with. A secondary could still show a code that was spent
   // or miss a sign-out, and a write only one server has could be undone when another takes over.
+  // What must happen once is a write, so it holds through a change of primary. A plain read does not:
+  // a primary that has just been replaced can answer from what it had for the few seconds until it learns.
   return db.collection<Row>(collection, { readPreference: "primary", writeConcern: { w: "majority" } });
 }
 
@@ -137,6 +149,19 @@ export function mongoStorage(options: MongoStorageOptions): Storage {
     return row?.data ? decode<Registration>(row.data) : null;
   }
 
+  /** Add the agent a place was taken for, and take the place out of the count's list. */
+  async function settle(count: string, { agent, place, at }: Joining): Promise<void> {
+    const added = { scope, place, firstSeenAt: at, lastSeenAt: at };
+    await again(() => col.updateOne({ _id: agent }, { $setOnInsert: added }, { upsert: true }));
+    // The agent may have been added under another place while this one was being taken. Then this
+    // one is given back. Only the first request to settle a place finds it still there.
+    const kept = (await col.findOne({ _id: agent }))?.place === place;
+    await col.updateOne(
+      { _id: count, "joining.place": place },
+      { $pull: { joining: { place } }, ...(kept ? {} : { $inc: { total: -1 } }) },
+    );
+  }
+
   const agentId = async (platformId: string, subject: string) => id("agent", platformId, await sha256Hex(subject));
   const countId = (platformId: string) => id("agents", platformId);
 
@@ -175,26 +200,25 @@ export function mongoStorage(options: MongoStorageOptions): Storage {
         // write holds the cap when many arrive together. The place is named, so requests for the same
         // agent share it, and one left behind by a server that stopped is finished by the next request.
         await again(() => col.updateOne({ _id: count }, { $setOnInsert: { scope, total: 0 } }, { upsert: true }));
-        let place: string = crypto.randomUUID();
-        const taken = await col.updateOne(
+        let mine: Joining = { agent, place: crypto.randomUUID(), at };
+        const taken = await col.findOneAndUpdate(
           { _id: count, "joining.agent": { $ne: agent }, ...(max === undefined ? {} : { total: { $lt: max } }) },
-          { $inc: { total: 1 }, $push: { joining: { agent, place } } },
+          { $inc: { total: 1 }, $push: { joining: mine } },
+          { returnDocument: "after", includeResultMetadata: false },
         );
-        if (!taken.matchedCount) {
-          const joining = (await col.findOne({ _id: count }))?.joining?.find((entry) => entry.agent === agent);
-          // Full. Unless this same agent got in a moment ago, on another request.
-          if (!joining) return seen();
-          place = joining.place;
+        const joining = (taken ?? (await col.findOne({ _id: count })))?.joining ?? [];
+        // A place a server took and never settled is settled here, so its agent exists like any other
+        // that was let in, whether or not it ever comes back.
+        for (const left of joining) {
+          if (left.agent !== agent && left.at && at.getTime() - left.at.getTime() >= ABANDONED_AFTER_MS) await settle(count, left);
         }
-        const added = { scope, place, firstSeenAt: at, lastSeenAt: at };
-        await again(() => col.updateOne({ _id: agent }, { $setOnInsert: added }, { upsert: true }));
-        // The agent may have been added under another place while this one was being taken. Then this
-        // one is given back. Only the first request to settle a place finds it still there.
-        const kept = (await col.findOne({ _id: agent }))?.place === place;
-        await col.updateOne(
-          { _id: count, "joining.place": place },
-          { $pull: { joining: { place } }, ...(kept ? {} : { $inc: { total: -1 } }) },
-        );
+        if (!taken) {
+          const shared = joining.find((entry) => entry.agent === agent);
+          // Full. Unless this same agent got in a moment ago, on another request.
+          if (!shared) return seen();
+          mine = { agent, place: shared.place, at };
+        }
+        await settle(count, mine);
         return true;
       },
     },

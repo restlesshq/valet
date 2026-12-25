@@ -2,7 +2,8 @@ import { guardedFetch } from "guarded-fetch";
 import { createLocalJWKSet, createRemoteJWKSet, customFetch, type JWTVerifyGetKey } from "jose";
 
 import type { IssuerKeys } from "../storage.js";
-import { isLoopbackHost, isSecureUrl } from "../trust.js";
+import { loopbackFetch } from "../loopbackFetch.js";
+import { isLocalhostName, isLoopbackHost, isSecureUrl } from "../trust.js";
 
 /** Thrown when a trusted issuer's keys cannot be fetched right now. */
 export class KeysUnavailable extends Error {}
@@ -33,7 +34,10 @@ export function guardedKeyFetch(allowLoopback = false): typeof fetch {
   return (async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     // A local test issuer is the one exception, and only when Valet itself is running locally.
-    if (allowLoopback && isLoopbackHost(url.hostname)) return fetch(url, init);
+    if (allowLoopback && isLoopbackHost(url.hostname)) {
+      // A `*.localhost` name is connected to this machine directly, and never looked up.
+      return url.protocol === "http:" && isLocalhostName(url.hostname) ? loopbackFetch(url, init) : fetch(url, init);
+    }
     return guardedFetch(url, {
       headers: init.headers as Record<string, string> | undefined,
       httpsOnly: true,

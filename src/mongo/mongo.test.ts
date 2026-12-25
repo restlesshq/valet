@@ -182,6 +182,29 @@ describe("mongoStorage, on its own", () => {
     expect(await col.countDocuments({ "joining.0": { $exists: true } })).toBe(0);
   });
 
+  it("settles a place a stopped server left, when the agent it was for never comes back", async () => {
+    const storage = make("abandoned");
+    const col = mongo.client.db("abandoned").collection<{ _id: string }>(collection);
+    await storage.agents.admit("acme", "agent-1", at(0), 2);
+    // As it was left between taking the place and adding the agent.
+    const agent = (await col.findOne({ place: { $exists: true } }))!;
+    await col.deleteOne({ _id: agent._id });
+    await col.updateOne({ total: 1 }, { $push: { joining: { agent: agent._id, place: "p", at: at(0) } } } as never);
+
+    // A moment later it may only be slow, so it is left alone.
+    expect(await storage.agents.admit("acme", "agent-2", at(30), 2)).toBe(true);
+    expect(await storage.agents.find("acme", "agent-1")).toBeNull();
+    expect(await col.countDocuments({ "joining.0": { $exists: true } })).toBe(1);
+
+    // Later, any new agent's request settles it, let in or not. The count never moved: the place was taken.
+    expect(await storage.agents.admit("acme", "agent-3", at(120), 2)).toBe(false);
+    expect((await storage.agents.find("acme", "agent-1"))?.firstSeenAt).toEqual(at(0));
+    expect(await storage.agents.count("acme")).toBe(2);
+    expect(await col.countDocuments({ "joining.0": { $exists: true } })).toBe(0);
+    expect(await storage.agents.admit("acme", "agent-1", at(130), 2)).toBe(true);
+    expect(await storage.agents.count("acme")).toBe(2);
+  });
+
   it("gives a place back when the agent got in on another request a moment before", async () => {
     const quick = make("overtaken");
     // This one looks for the agent and finds nothing. Then the other request lets it in, start to finish.
