@@ -1,4 +1,5 @@
 import type { ValetConfig } from "./config.js";
+import { CALLER_HEADER_PREFIX } from "./forward/callerHeaders.js";
 import { isIssuerIdentifier, isLocalhostName, isLoopbackHost } from "./trust.js";
 import {
   describe,
@@ -22,7 +23,7 @@ const CONFIG = [
   "keyCache", "now", "selfCheck",
 ] as const;
 const SCOPE = ["name", "description", "write", "paths", "changes", "personalData"] as const;
-const UPSTREAM = ["url", "auth", "allowInsecure", "timeoutSeconds"] as const;
+const UPSTREAM = ["url", "auth", "allowInsecure", "timeoutSeconds", "callerHeaders"] as const;
 
 // Each must exist, or a request fails halfway through with "is not a function".
 const STORAGE = {
@@ -127,6 +128,7 @@ function checkUpstream(given: unknown, issuer: URL): void {
   if (url.search || url.hash) fail("upstream.url must not have a query or fragment.");
   if (url.username || url.password) fail("upstream.url must not hold a user name or password.");
   flag("upstream.allowInsecure", upstream.allowInsecure);
+  flag("upstream.callerHeaders", upstream.callerHeaders);
   // `localhost` is this machine wherever Valet runs. A name under it is often sent to DNS, which can
   // answer with another machine, and the forwarded call would carry the API's credential there.
   if (url.protocol === "http:" && isLocalhostName(url.hostname) && !upstream.allowInsecure) {
@@ -151,6 +153,10 @@ function checkUpstream(given: unknown, issuer: URL): void {
     const auth = settingsOf("upstream.auth", upstream.auth, ["header", "prefix"]);
     const header = text("upstream.auth.header", auth.header);
     if (!HEADER_NAME.test(header)) fail("upstream.auth.header is not a valid header name.");
+    // The credential is set last, so it would replace what says who is calling.
+    if (upstream.callerHeaders && header.toLowerCase().startsWith(CALLER_HEADER_PREFIX)) {
+      fail(`upstream.auth.header is ${header}, and upstream.callerHeaders keeps every header that starts with "Valet-" for itself. Send the credential in another header.`);
+    }
     if (auth.prefix !== undefined && typeof auth.prefix !== "string") {
       fail(`upstream.auth.prefix must be text, such as "Bearer ". It was ${describe(auth.prefix)}.`);
     }
