@@ -276,6 +276,7 @@ describe("an API key the owner keeps", () => {
     expect(location(response).searchParams.get("code")).toBeTruthy();
     expect(given).toHaveLength(1);
     expect(given[0]).toMatchObject({ person: ALICE, key: KEY });
+    expect(given[0]!.agent).toEqual({ standard: "poppy", clientId: agent.clientId, name: "Example Agent" });
     expect(given[0]!.request.headers.get("x-test-person")).toBe(signedIn["x-test-person"]);
     // Valet keeps no copy.
     expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
@@ -295,6 +296,21 @@ describe("an API key the owner keeps", () => {
     const denied = await post(t, [["action", "deny"], ["grant_scope", "api.write"], ["api_key", KEY]]);
     expect(location(denied).searchParams.get("error")).toBe("access_denied");
     expect(given).toEqual([]);
+  });
+
+  it("is handed over with what was allowed, not what was asked for", async () => {
+    const { given, apiKeys } = keeper();
+    // The agent asks for both permissions. The person leaves viewing unticked.
+    expect(location(await allow(start({ apiKeys }), ["api.write"], KEY)).searchParams.get("code")).toBeTruthy();
+    expect(given.map(({ scopes }) => scopes)).toEqual([["api.write"]]);
+  });
+
+  it("names an agent that gives no name by its domain", async () => {
+    const { given, apiKeys } = keeper();
+    const documents = { ...agent.documents, [agent.clientId]: { ...(agent.documents[agent.clientId] as object), client_name: undefined } };
+    const t = start({ apiKeys, agentFetch: serveAgents({ documents }) });
+    expect(location(await allow(t, ["api.write"], KEY)).searchParams.get("code")).toBeTruthy();
+    expect(given[0]!.agent).toEqual({ standard: "poppy", clientId: agent.clientId, name: new URL(agent.clientId).hostname });
   });
 
   it("may be left blank", async () => {
