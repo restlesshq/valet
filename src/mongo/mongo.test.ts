@@ -85,6 +85,7 @@ describe("mongoStorage, scopes", () => {
       expect(await other.grants.findCode("same")).toBeNull();
       expect(await other.grants.takeCode("same")).toBeNull();
       expect(await other.grants.takeRefreshToken("same")).toBeNull();
+      expect(await other.grants.listRefreshTokens("p1")).toEqual([]);
       expect(await other.registrations.find("same")).toBeNull();
       expect(await other.registrations.findByClaimToken("claim")).toBeNull();
       expect(await other.registrations.findByAttemptToken("attempt")).toBeNull();
@@ -98,6 +99,7 @@ describe("mongoStorage, scopes", () => {
       expect(await other.counters.increment("same", at(1e9))).toBe(1);
     }
     expect(await a.grants.takeCode("same")).toEqual(code("same"));
+    expect((await a.grants.listRefreshTokens("p1")).map((token) => token.tokenHash)).toEqual(["same"]);
     expect((await a.credentials.find("p1"))?.sealed).toBe("secret-of-a");
     expect(await a.counters.read("same")).toBe(2);
   });
@@ -116,6 +118,23 @@ describe("mongoStorage, scopes", () => {
     }
     const held = await mongo.client.db("spelling").collection(collection).distinct("scope");
     expect(held).toContain("$scope");
+  });
+
+  it("lists no token of another scope, whatever the scope or the person's ID is made of", async () => {
+    const plain = make("listing", { scope: "a" });
+    await plain.grants.createRefreshToken({ ...code("t"), tokenHash: "t" });
+    for (const scope of ['a","person', '["a"', "a ", "A", "$scope", "a\u0000"]) {
+      expect(await make("listing", { scope }).grants.listRefreshTokens("p1")).toEqual([]);
+    }
+    const none = make("listing");
+    for (const person of ['a","person","p1', '["a","person","p1"]', "$person", ".*", "p1 "]) {
+      expect(await none.grants.listRefreshTokens(person)).toEqual([]);
+      expect(await plain.grants.listRefreshTokens(person)).toEqual([]);
+    }
+    // A query, where an ID was expected, matches nothing. It is never handed to the database as one.
+    expect(await plain.grants.listRefreshTokens({ $ne: "" } as never)).toEqual([]);
+    expect(await plain.grants.listRefreshTokens({ $regex: ".*" } as never)).toEqual([]);
+    expect(await plain.grants.listRefreshTokens("p1")).toHaveLength(1);
   });
 
   it("deletes everything under one scope by its field, and nothing else", async () => {
@@ -270,6 +289,36 @@ describe("mongoStorage, on its own", () => {
     expect(JSON.stringify(plan)).toContain("valet_keys");
   });
 
+  it("finds a person's tokens by the same index, with nothing new to create", async () => {
+    const db = mongo.client.db("listed");
+    await createMongoIndexes({ db, collection });
+    const storage = make("listed", { scope: "a" });
+    await storage.grants.createRefreshToken({ ...code("t"), tokenHash: "t" });
+    const [stored] = await db.collection(collection).find({ keys: { $exists: true } }).toArray();
+    // The key names the scope and a digest of the person, never the person's ID as it was given.
+    expect(stored!.keys).toHaveLength(1);
+    expect(stored!.keys[0]).toMatch(/^\["a","person","[0-9a-f]{64}"\]$/);
+    const plan = await db.collection(collection).find({ keys: stored!.keys[0] }).explain("queryPlanner");
+    expect(JSON.stringify(plan)).toContain("valet_keys");
+    expect((await db.collection(collection).indexes()).map((index) => index.name).sort()).toEqual(["_id_", "valet_expires", "valet_keys", "valet_scope"]);
+  });
+
+  it("does not list a token stored by an earlier version until the agent uses it again", async () => {
+    const db = mongo.client.db("earlier");
+    const storage = make("earlier");
+    const token = { ...code("old"), tokenHash: "old" };
+    await storage.grants.createRefreshToken(token);
+    // As it was written before tokens were listed: the same document, with no key.
+    await db.collection(collection).updateMany({}, { $unset: { keys: "" } });
+    expect(await storage.grants.listRefreshTokens("p1")).toEqual([]);
+    expect(await storage.grants.findRefreshToken("old")).toEqual(token);
+
+    // A use takes the old token and stores the next one, which is written with its key.
+    expect(await storage.grants.takeRefreshToken("old")).toEqual(token);
+    await storage.grants.createRefreshToken({ ...token, tokenHash: "next" });
+    expect((await storage.grants.listRefreshTokens("p1")).map((found) => found.tokenHash)).toEqual(["next"]);
+  });
+
   it("says which setting is wrong", () => {
     const db = mongo.client.db("settings");
     expect(() => mongoStorage({ db } as never)).toThrow(/mongoStorage\.collection must be text/);
@@ -336,7 +385,14 @@ describe("Valet on mongoStorage", () => {
     expect(third.status).toBe(200);
     expect((await two.token(once)).status).toBe(401);
 
+    // Listed on either server, once however often it was refreshed, and not in the other scope.
+    const [connected] = await two.valet.signIns({ person: ALICE.id });
+    expect(await one.valet.signIns({ person: ALICE.id })).toEqual([{ ...connected!, clientId: agent.clientId, scopes: ["api.read"] }]);
+    expect(await stranger.valet.signIns({ person: ALICE.id })).toEqual([]);
+    expect(await stranger.valet.endSignIn({ person: ALICE.id, signIn: connected!.id })).toBe(false);
+
     await one.valet.signOut({ person: ALICE.id });
+    expect(await one.valet.signIns({ person: ALICE.id })).toEqual([]);
     expect(await two.valet.verifyAccessToken(second.access_token)).toBeNull();
     expect((await refresh(two, (await body(third)).refresh_token)).status).toBe(400);
     expect([...one.errors, ...two.errors, ...stranger.errors]).toEqual([]);

@@ -85,7 +85,7 @@ From there you can:
 - **Bring your own sign-in** by passing `identity`. That also turns on the auth.md flows that need a verified email. People then have accounts, so a pasted key is kept, encrypted, in storage.
 - **Let agents sign people up** by adding `findByEmail` and `create` to your sign-in. An agent whose provider vouches for an email nobody has yet then gets a new account with no one confirming. An email that already has an account always needs its owner to confirm.
 - **Supply the credential yourself** by passing `credential`, a function that is told who is calling and returns the key to use. Nobody pastes anything.
-- **Keep the keys yourself** by passing `apiKeys`, when Valet only signs agents in and your own code makes the calls (no `upstream`). The consent page then offers a field for the key and hands it to your `connect` function, or says that you connect one automatically. It is offered only when the agent asks for a permission that uses the key, and handed over only when the person allows one. A key pasted with none of those allowed is not dropped quietly: the person is asked to allow one or clear the field. `connect` runs before the approval is saved, so make it safe to call twice.
+- **Keep the keys yourself** by passing `apiKeys`, when Valet only signs agents in and your own code makes the calls (no `upstream`). The consent page then offers a field for the key and hands it to your `connect` function, or says that you connect one automatically. It is offered only when the agent asks for a permission that uses the key, and handed over only when the person allows one. A key pasted with none of those allowed is not dropped quietly: the person is asked to allow one or clear the field. `connect` is also told which permissions the person allowed and which agent the key is for, so you can keep a key per agent or write an audit line: `agent` holds the client ID and name from the consent page, or the registration ID (and the provider's issuer, if one vouched for the person) from the auth.md claim page. `connect` runs before the approval is saved, so make it safe to call twice.
 - **Check a pasted key** by passing `verifyKey`, a function that is given `{ person, key, request }` and resolves to `true` when the key works and `false` when it does not. It works wherever a person pastes a key: with no sign-in, with `identity`, and with `apiKeys`. A key that fails is asked for again on the same page, and nothing is approved or kept. Without it, a mistyped key is only found out on the agent's first call. It runs only for a key that was just pasted and would be kept, so not on Deny and not when the field is left blank. If it throws, nothing is approved and `onError` gets the reason. On the page with a six-digit code it runs after the code is checked, so a key that fails there uses one of the tries. It calls your API on behalf of whoever submits the page, so keep it to one cheap call with a timeout. One address may have 10 keys checked a minute (`limits.keyChecksPerMinutePerIp`), so the page cannot be used to try keys against your API.
 
   ```ts
@@ -101,6 +101,7 @@ From there you can:
   },
   ```
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
+- **Tell your API who is calling** by setting `upstream.callerHeaders`, described [below](#telling-your-api-who-is-calling).
 
 To put it on the network, wrap it for where it runs:
 
@@ -119,6 +120,29 @@ import { lambdaHandler } from "@restlessai/valet/lambda";
 export const handler = lambdaHandler(valet);
 ```
 
+### Telling your API who is calling
+
+Your API sees its own key on every forwarded call, so by itself it cannot tell one agent from another, or an agent from you. Set `callerHeaders` and Valet adds what it knows to each call it forwards, for your API and its logs to record:
+
+```ts
+upstream: { url: "https://api.example.com/v1", callerHeaders: true },
+```
+
+| Header | Value | Sent |
+|---|---|---|
+| `Valet-Standard` | `poppy`, `auth.md` or `wag` | Always |
+| `Valet-Agent` | Poppy: the agent's `client_id`, a URL. auth.md: the registration's ID. WAG: the platform's `id`, a `:`, and the agent's subject, such as `acme:agent-1` | Always |
+| `Valet-Person` | The ID your sign-in gave the person the agent acts for | Only when there is a person: never for WAG, nor for an auth.md agent nobody has claimed |
+| `Valet-Scopes` | The permissions on the pass, with a space between them, such as `api.read api.write` | Always |
+
+It is off unless you set it, and a call forwarded without it is unchanged. The person's email is never sent: the ID is enough to find them, and an address would end up in every log along the way.
+
+- **Values are percent-encoded.** Every byte that is not a visible ASCII character becomes `%XX` over the value's UTF-8, and so do spaces and `%` itself. An ID of `Zoë Smith` arrives as `Zo%C3%AB%20Smith`, and one holding a line break cannot start a header of its own. Percent-decode a value once to get it back exactly. In `Valet-Agent` for WAG, split at the first `:` and then decode each half. In `Valet-Scopes`, split at the spaces and then decode each name. Most IDs and scope names are plain enough to arrive as they are.
+- **An agent cannot set them.** Valet drops every header an agent sends whose name starts with `Valet-`, in any casing, and every header spelled with an underscore. It does so whether or not `callerHeaders` is on, so if you turn it on later, your API was never sent a forged one.
+- **Only believe them on a call that came through Valet.** Anyone who can reach your API directly can write these headers themselves. They mean something only if your API can be reached through Valet alone, or if it checks the credential Valet sends before it reads them. With one key shared by Valet and other callers, the headers prove nothing.
+- If Valet cannot write the headers, the call is not sent, and the agent gets a 500. A call you asked to have named never arrives unnamed.
+- With `callerHeaders` on, `upstream.auth.header` may not start with `Valet-`.
+
 ### When something is set up wrong
 
 Valet would sooner refuse to start than run in a way you did not mean.
@@ -136,6 +160,25 @@ Two more things end access without you doing anything:
 
 - **An agent ends its own pass** by posting it to `/oauth/revoke` (RFC 7009). Only that pass stops. The agent can ask for another the way it got the first.
 - **A provider you trust reports that a person's sign-in there has ended,** by posting a signed event to `/agent/event/notify` (RFC 8935). Everything Valet issued on that provider's word for that person stops. The agent is let back in, with nobody asked again, once the provider vouches for the person afresh.
+
+### Seeing what a person has connected
+
+With `identity` set, Valet serves a page at `<issuer>/connected`. It shows the signed-in person each agent they approved through Poppy: its name and the domain its identity came from, what it may do, and a Disconnect button. Disconnecting ends that one agent's sign-in, passes already issued included, and leaves the person's other agents alone. Link to the page from your own account settings. Without `identity` there are no accounts, so the page does not exist.
+
+For a screen of your own, the same two things are on the object `createValet` returns:
+
+```ts
+const signIns = await valet.signIns({ person: user.id });
+// [{ id, clientId, scopes, expiresAt }], one for each approval that still stands
+
+const ended = await valet.endSignIn({ person: user.id, signIn: signIns[0].id });
+```
+
+`endSignIn` only ends a sign-in that belongs to the person named, and resolves to `false` when they have none with that ID. Check that the person asking is that person before you call it. Each disconnect is reported to `onEvent` as `signin.ended`.
+
+- An approval is listed once the agent has collected its first pass.
+- The agent's name comes from the agent's own document, and the page never fetches one. When Valet is not holding that document, the page shows the domain alone.
+- Agents claimed through auth.md are not shown yet. `valet.signOut({ person })` still ends them.
 
 All of this takes effect at once for calls that go through Valet. A gateway that checks passes by their signature alone sees none of it, so there a pass lasts until it expires: five minutes unless you changed it.
 
@@ -158,6 +201,18 @@ const storage = mongoStorage({ db, collection: "valet", scope: customer.id });
 - **To delete a customer,** delete the documents with their `scope`. Passes already given out are checked by signature and stay good until they expire, so stop serving that Valet first.
 - **Expired records** are removed by MongoDB about an hour after they end, which is what one of the indexes is for.
 - Reads go to the primary and writes wait for a majority, whatever your connection is set to. A code or token is used up in one such write, so it can never be used twice, and a sign-out that was recorded is never undone. When MongoDB changes primary, the old one can answer reads for a few seconds more, so a sign-out made in that moment can take that long to be seen.
+
+### Writing your own storage
+
+Storage is a plain object, and `memoryStorage` is the shortest example of one. The tests every built-in adapter passes are in `src/testing/storageContract.ts`.
+
+An adapter written before a person's agents could be listed needs one more method, `grants.listRefreshTokens(personId)`. It returns every refresh token on file whose `person.id` is that ID, and none that was taken. Expired ones may be among them. Valet refuses to start with an adapter that lacks it, and says so.
+
+### Upgrading from before agents could be listed
+
+- **SQLite:** nothing to do. The file is brought up to date the first time the new version opens it, and sign-ins already in it are listed. An earlier version of Valet will then refuse to open the file, so copy it first if you may need to go back.
+- **MongoDB:** nothing to do, and no new index. A sign-in made before the upgrade is listed after the agent next asks for a pass, which an agent in use does every five minutes unless you changed how long a pass lasts. Until then it works as before, is not shown, and is still ended by `valet.signOut({ person })`.
+- **DynamoDB:** no change to the table or to the function's permissions. As with MongoDB, a sign-in made before the upgrade is listed after the agent next asks for a pass.
 
 ## Development
 

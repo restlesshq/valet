@@ -1,4 +1,4 @@
-import type { Context } from "../config.js";
+import type { ApprovedAgent, Context } from "../config.js";
 import { safeEqual, sha256Hex } from "../encoding.js";
 import { BadRequest, json, readForm, readJson } from "../http.js";
 import type { Person } from "../identity.js";
@@ -77,6 +77,15 @@ const wrongAccount = (person: Person) =>
 function isIntendedPerson(person: Person, registration: Registration): boolean {
   if (!person.email || person.emailVerified !== true) return false;
   return normalizeEmail(person.email) === registration.claimEmail;
+}
+
+/** What the owner's `connect` is told about the agent. There is no client ID here, only the registration. */
+function approvedAgent(registration: Registration): ApprovedAgent {
+  return {
+    standard: "auth.md",
+    registrationId: registration.id,
+    ...(registration.provider ? { providerIssuer: registration.provider.issuer } : {}),
+  };
 }
 
 /** Built from our own issuer, so a forged Host header cannot steer the return. */
@@ -194,7 +203,7 @@ export async function completeClaim(ctx: Context, request: Request): Promise<Res
   // the owner's API with whatever was typed, so it waits until the code shows this is the person the
   // agent spoke to, and the lockout caps how many calls one link can cause. The price is that a key
   // that does not work costs one of the tries.
-  const connected = await connectKey(ctx, { person, pasted: pastedKey, scopes, request });
+  const connected = await connectKey(ctx, { person, pasted: pastedKey, scopes, request, agent: approvedAgent(registration) });
   if (connected === "rejected") return claimForm(ctx, open, person, token!, KEY_REJECTED);
   if (connected === "limited") return notice(429, "Nothing was approved", KEY_CHECKS_LIMITED);
   if (connected === "unchecked") return notice(500, "Nothing was approved", KEY_NOT_CHECKED);

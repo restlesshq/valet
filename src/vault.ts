@@ -1,4 +1,4 @@
-import type { ApiKeys, Context } from "./config.js";
+import type { ApiKeys, ApprovedAgent, Context } from "./config.js";
 import type { Person } from "./identity.js";
 import { overLimit } from "./limit.js";
 import { escapeHtml, keyField } from "./page.js";
@@ -116,7 +116,7 @@ export async function keySection(ctx: Context, person: Person, scopes: string[])
 
 /** On approval: hand a pasted key to the owner, or let the owner find one, if a permission that uses it was allowed. */
 async function connectOwnersKey(ctx: Context, apiKeys: ApiKeys, approval: Approval): Promise<"ok" | "invalid" | KeyRefusal> {
-  const { person, scopes, request } = approval;
+  const { person, scopes, request, agent } = approval;
   if (!scopes.some((name) => apiKeys.scopes.includes(name))) return "ok";
   const pasted = apiKeys.automatic ? "" : (approval.pasted ?? "").trim();
   if (!pasted && !apiKeys.automatic) return "ok";
@@ -126,7 +126,7 @@ async function connectOwnersKey(ctx: Context, apiKeys: ApiKeys, approval: Approv
     if (verified !== "ok") return verified;
   }
   try {
-    await apiKeys.connect({ person, key: pasted ? clean(pasted) : null, request });
+    await apiKeys.connect({ person, key: pasted ? clean(pasted) : null, request, scopes: [...scopes], agent });
     return "ok";
   } catch (error) {
     ctx.onError(error);
@@ -152,6 +152,7 @@ export interface Approval {
   /** What the person allowed, not what the agent asked for. */
   scopes: string[];
   request: Request;
+  agent: ApprovedAgent;
 }
 
 /** On approval: keep a pasted key, or make sure one is already there. Nothing to do when the owner supplies it. */

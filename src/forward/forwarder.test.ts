@@ -15,6 +15,7 @@ import {
   type Signer,
 } from "../testing/harness.js";
 import { makeTestAgent, serveAgents, type TestAgent } from "../testing/testAgent.js";
+import { callerHeaders } from "./callerHeaders.js";
 
 const PLATFORM = "https://acme.agents.platform.example";
 const UPSTREAM = "https://api.internal.example/v1";
@@ -76,9 +77,9 @@ function start(options: Parameters<typeof setup>[0] = {}, respond?: Parameters<t
     );
 
   /** A token for a WAG agent with the given scopes. */
-  const workloadToken = async (scope = "api.read api.write") => {
+  const workloadToken = async (scope = "api.read api.write", sub = "agent-1") => {
     const now = t.clock.seconds();
-    const assertion = await acme.sign({ iss: PLATFORM, sub: "agent-1", aud: ISSUER, iat: now, exp: now + 300, jti: crypto.randomUUID(), scope });
+    const assertion = await acme.sign({ iss: PLATFORM, sub, aud: ISSUER, iat: now, exp: now + 300, jti: crypto.randomUUID(), scope });
     return (await body(await t.token({ grant_type: JWT_BEARER, assertion }))).access_token as string;
   };
 
@@ -370,6 +371,85 @@ describe("what is sent on", () => {
     expect(Object.keys(t.calls[0]!.headers).sort()).toEqual(["authorization", "x-trace"]);
   });
 
+  it("says nothing of the caller unless the owner asks", async () => {
+    const t = start();
+    await t.call("GET", "/projects", { token: await t.workloadToken() });
+    expect(Object.keys(t.calls[0]!.headers)).toEqual(["authorization"]);
+  });
+
+  it("names the standard, the agent and its scopes when the owner asks", async () => {
+    const t = start({ upstream: { url: UPSTREAM, callerHeaders: true } });
+    await t.call("GET", "/projects", { token: await t.workloadToken("api.read") });
+    expect(t.calls[0]!.headers).toEqual({
+      authorization: "Bearer sk_owner_key",
+      "valet-standard": "wag",
+      "valet-agent": "acme:agent-1",
+      "valet-scopes": "api.read",
+    });
+    await t.call("GET", "/projects", { token: await t.workloadToken() });
+    expect(t.calls[1]!.headers["valet-scopes"]).toBe("api.read api.write");
+  });
+
+  it("never passes on an agent's own word for who is calling, asked or not", async () => {
+    const forged = {
+      "Valet-Agent": "acme:the-admin",
+      "VALET-PERSON": "user_admin",
+      "valet-scopes": "api.read api.write",
+      "vAlEt-StAnDaRd": "poppy",
+      // Not one Valet writes today. An API may come to trust it once it is.
+      "Valet-Anything-Else": "1",
+      // Servers that read "_" as "-" would take these for the real ones.
+      Valet_Person: "user_admin",
+      VALET_AGENT: "acme:the-admin",
+      "x-trace": "kept",
+    };
+    const off = start();
+    await off.call("GET", "/projects", { token: await off.workloadToken("api.read"), headers: forged });
+    expect(Object.keys(off.calls[0]!.headers).sort()).toEqual(["authorization", "x-trace"]);
+
+    const on = start({ upstream: { url: UPSTREAM, callerHeaders: true } });
+    await on.call("GET", "/projects", { token: await on.workloadToken("api.read"), headers: forged });
+    expect(on.calls[0]!.headers).toEqual({
+      authorization: "Bearer sk_owner_key",
+      "valet-standard": "wag",
+      "valet-agent": "acme:agent-1",
+      "valet-scopes": "api.read",
+      "x-trace": "kept",
+    });
+  });
+
+  it("encodes an ID that could not be a header, so it cannot start a header of its own", async () => {
+    const t = start({ upstream: { url: UPSTREAM, callerHeaders: true } });
+    const subject = " spiffe://a/b:c\r\nValet-Person: user_admin\0 100% caf\u00e9 \u{1F600} ";
+    const response = await t.call("GET", "/projects", { token: await t.workloadToken("api.read", subject) });
+    expect(response.status).toBe(200);
+    const sent = t.calls[0]!.headers;
+    expect(sent["valet-person"]).toBeUndefined();
+    expect(sent["valet-agent"]).toBe(
+      "acme:%20spiffe://a/b:c%0D%0AValet-Person:%20user_admin%00%20100%25%20caf%C3%A9%20%F0%9F%98%80%20",
+    );
+    // The first ":" divides the platform from the agent, and each half decodes to what it was.
+    const [platform, ...rest] = sent["valet-agent"]!.split(":");
+    expect(platform).toBe("acme");
+    expect(decodeURIComponent(rest.join(":"))).toBe(subject);
+    // The built-in storage allows no ":" in a platform's ID. Another adapter might.
+    const principal = { standard: "wag" as const, platform: "ac:me", agent: "a:b" };
+    expect(callerHeaders({ principal, scopes: ["a%b", "c"] })).toEqual([
+      ["valet-standard", "wag"],
+      ["valet-agent", "ac%3Ame:a:b"],
+      ["valet-scopes", "a%25b c"],
+    ]);
+  });
+
+  it("keeps the credential's header to itself", async () => {
+    const auth = { header: "Valet-Agent" };
+    expect(() => start({ upstream: { url: UPSTREAM, auth, callerHeaders: true } })).toThrow(/upstream\.auth\.header is Valet-Agent/);
+    // With nothing of Valet's to collide with, the owner's choice stands, and the agent's copy is still dropped.
+    const t = start({ upstream: { url: UPSTREAM, auth } });
+    await t.call("GET", "/projects", { token: await t.workloadToken(), headers: { "valet-agent": "theirs" } });
+    expect(t.calls[0]!.headers).toEqual({ "valet-agent": "sk_owner_key" });
+  });
+
   it("refuses a credential that cannot be a header, without repeating it", async () => {
     const t = start({ credential: async () => "sk_a\nb" });
     const response = await t.call("GET", "/projects", { token: await t.workloadToken() });
@@ -564,6 +644,25 @@ describe("a signed-in Personal Agent", () => {
     const stored = await t.storage.credentials.find("user_alice");
     expect(stored).toMatchObject({ owner: "user_alice", hint: "_key" });
     expect(JSON.stringify(stored)).not.toContain("sk_alice");
+  });
+
+  it("is named to the API, with its person, when the owner asks", async () => {
+    const t = pasted({ upstream: { url: UPSTREAM, callerHeaders: true } });
+    const { token } = await signIn(t, "sk_alice_key", ["api.read"]);
+    const session = await agent.sessionJwt({ method: "GET", url: `${ISSUER}/api/projects`, accessToken: token });
+    const response = await t.call("GET", "/projects", {
+      token,
+      headers: { "poppy-session": session, "poppy-version": "1.0", "Valet-Person": "user_mallory", "Valet-Agent": "https://other.example" },
+    });
+    expect(response.status).toBe(200);
+    expect(t.calls[0]!.headers).toEqual({
+      authorization: "Bearer sk_alice_key",
+      "valet-standard": "poppy",
+      "valet-agent": agent.clientId,
+      "valet-person": "user_alice",
+      "valet-scopes": "api.read",
+    });
+    expect(JSON.stringify(t.calls[0]!.headers)).not.toContain(ALICE.email);
   });
 
   it("asks for a key before approving, and keeps one that is already connected", async () => {
@@ -803,6 +902,46 @@ describe("an auth.md agent", () => {
     const later = (await body(await t.token({ grant_type: CLAIM_GRANT, claim_token: registration.claim_token }))).access_token;
     expect((await t.call("GET", "/projects", { token: later })).status).toBe(200);
     expect(asked.at(-1)!.person).toEqual({ id: "user_alice", email: "alice@example.com" });
+  });
+});
+
+describe("an auth.md agent the API is told about", () => {
+  const named = () =>
+    start({
+      upstream: { url: UPSTREAM, callerHeaders: true },
+      identity: testIdentity,
+      anonymous: { scopes: ["api.read"] },
+      credential: async () => "sk_shared_read_key",
+    });
+
+  it("is named by its registration, with no person until someone claims it", async () => {
+    const t = named();
+    const registration = await body(await t.postJson("/agent/identity", { type: "anonymous" }));
+    const early = (await body(await t.token({ grant_type: JWT_BEARER, assertion: registration.identity_assertion }))).access_token;
+    expect((await t.call("GET", "/projects", { token: early, headers: { "Valet-Person": "user_alice" } })).status).toBe(200);
+    const { "valet-agent": id, ...rest } = t.calls[0]!.headers;
+    expect(rest).toEqual({ authorization: "Bearer sk_shared_read_key", "valet-standard": "auth.md", "valet-scopes": "api.read" });
+    expect(id).toBeTruthy();
+    expect(t.events).toContainEqual({ type: "call.forwarded", subject: id, method: "GET", path: "/projects", status: 200 });
+
+    const claim = await body(await t.postJson("/agent/identity/claim", { claim_token: registration.claim_token, email: ALICE.email }));
+    await t.approve(claim.claim_attempt, ALICE);
+    const later = (await body(await t.token({ grant_type: CLAIM_GRANT, claim_token: registration.claim_token }))).access_token;
+    expect((await t.call("GET", "/projects", { token: later })).status).toBe(200);
+    expect(t.calls[1]!.headers).toMatchObject({ "valet-standard": "auth.md", "valet-agent": id, "valet-person": "user_alice" });
+    expect(JSON.stringify(t.calls[1]!.headers)).not.toContain(ALICE.email);
+  });
+
+  it("has its person's ID encoded when a sign-in system uses one that is not plain text", async () => {
+    const t = named();
+    const person = { ...ALICE, id: "acme\\Zo\u00eb Smith\n" };
+    const registration = await body(await t.postJson("/agent/identity", { type: "anonymous" }));
+    const claim = await body(await t.postJson("/agent/identity/claim", { claim_token: registration.claim_token, email: ALICE.email }));
+    await t.approve(claim.claim_attempt, person);
+    const token = (await body(await t.token({ grant_type: CLAIM_GRANT, claim_token: registration.claim_token }))).access_token;
+    expect((await t.call("GET", "/projects", { token })).status).toBe(200);
+    expect(t.calls[0]!.headers["valet-person"]).toBe("acme\\Zo%C3%AB%20Smith%0A");
+    expect(decodeURIComponent(t.calls[0]!.headers["valet-person"]!)).toBe(person.id);
   });
 });
 

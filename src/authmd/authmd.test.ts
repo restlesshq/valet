@@ -1,7 +1,7 @@
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 
-import type { CredentialRequest } from "../config.js";
+import type { CredentialRequest, KeyApproval } from "../config.js";
 import type { Identity, NewPerson } from "../identity.js";
 import { StaleWrite, type Platform, type Provider } from "../storage.js";
 import {
@@ -173,13 +173,20 @@ describe("claiming an anonymous registration", () => {
 
   it("connects a key the owner keeps, only when a permission that uses it is ticked and the code is right", async () => {
     const given: (string | null)[] = [];
+    const approvals: KeyApproval[] = [];
     let down = false;
-    const connect = async ({ key }: { key: string | null }) => {
+    const connect = async (approval: KeyApproval) => {
       if (down) throw new Error("vault is down");
-      given.push(key);
+      given.push(approval.key);
+      approvals.push(approval);
     };
     const t = setup({ identity: testIdentity, apiKeys: { scopes: ["api.write"], connect } });
-    const claim = async () => (await body(await register(t, { type: "service_auth", login_hint: ALICE.email }))).claim as ClaimBlock;
+    let registrationId = "";
+    const claim = async () => {
+      const registered = await body(await register(t, { type: "service_auth", login_hint: ALICE.email }));
+      registrationId = registered.registration_id;
+      return registered.claim as ClaimBlock;
+    };
     const submit = (block: ClaimBlock, fields: Record<string, string>) =>
       t.valet.handle(
         new Request(`${ISSUER}/agent/identity/claim/complete`, {
@@ -210,6 +217,9 @@ describe("claiming an anonymous registration", () => {
     down = false;
     expect((await submit(second, { scope: "api.write" })).status).toBe(200);
     expect(given).toEqual(["sk_live_1234"]);
+    // It is told what was allowed, and which registration for. Nobody vouched, so no provider is named.
+    expect(approvals[0]).toMatchObject({ person: ALICE, scopes: ["api.read", "api.write"] });
+    expect(approvals[0]!.agent).toEqual({ standard: "auth.md", registrationId });
   });
 
   describe("with a check of the pasted key", () => {
@@ -557,6 +567,17 @@ describe("ID-JAG registration", () => {
       scopes: ["api.read", "api.write"],
     });
     expect((await body(await exchange(t, linked.identity_assertion))).scope).toBe("api.read api.write");
+  });
+
+  it("tells an owner who keeps the keys which provider the registration came through", async () => {
+    const approvals: KeyApproval[] = [];
+    const connect = async (approval: KeyApproval) => void approvals.push(approval);
+    const t = setup({ identity: testIdentity, providers: trusted(), apiKeys: { scopes: ["api.write"], automatic: "A key is made for you.", connect } });
+    const stepUp = await refused(await present(t, await idJag(t)), 401, "interaction_required");
+    expect((await t.approve(stepUp.claim, ALICE, { scopes: ["api.write"] })).status).toBe(200);
+    expect(approvals.map(({ agent }) => agent)).toEqual([
+      { standard: "auth.md", registrationId: stepUp.registration_id, providerIssuer: PROVIDER },
+    ]);
   });
 
   it("reuses one registration while the link is unconfirmed", async () => {

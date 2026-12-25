@@ -107,6 +107,11 @@ async function validate(ctx: Context, request: Request, params: AuthParams): Pro
   return { ok: true, agent, scopes };
 }
 
+/** What the agent calls itself, or its domain when it gives no name. */
+function agentName(agent: AgentClient): string {
+  return agent.clientName || new URL(agent.clientId).hostname;
+}
+
 async function consentPage(
   ctx: Context,
   params: AuthParams,
@@ -119,7 +124,7 @@ async function consentPage(
   // Under key sign-in the browser's cookie remembers the key. Otherwise it is looked up.
   const key = ctx.keySignIn ? keyField(ctx.name, who.key?.hint ?? null, "carried") : await keySection(ctx, person, scopes);
   const domain = new URL(agent.clientId).hostname;
-  const name = agent.clientName || domain;
+  const name = agentName(agent);
   const hidden = Object.entries(params)
     .filter(([, value]) => value !== "")
     .map(([key, value]) => `<input type="hidden" name="${escapeHtml(key)}" value="${escapeHtml(value)}">`)
@@ -233,7 +238,8 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
     // Said now, or the person would be told the agent was connected and their key would be nowhere.
     if (keyGoesUnused(ctx, pasted, checked.scopes, scopes)) return again(KEY_UNUSED);
     // The key is stored before the code exists, so no grant ever implies a key we failed to keep.
-    const connected = await connectKey(ctx, { person, pasted, scopes, request });
+    const agent = { standard: "poppy" as const, clientId: checked.agent.clientId, name: agentName(checked.agent) };
+    const connected = await connectKey(ctx, { person, pasted, scopes, request, agent });
     if (connected === "missing") return again(KEY_MISSING);
     if (connected === "invalid") return again(KEY_INVALID);
     if (connected === "rejected") return again(KEY_REJECTED);

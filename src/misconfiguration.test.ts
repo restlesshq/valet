@@ -44,6 +44,10 @@ describe("a config that is wrong is refused when Valet is created", () => {
     ["a timeout that is not a number", { upstream: { ...UPSTREAM, timeoutSeconds: NaN } }, /timeoutSeconds must be a positive number. It was NaN/],
     ["header at the wrong level", { upstream: { ...UPSTREAM, header: "x-api-key" } }, /upstream\.header is not a setting/],
     ["a prefix that is not text", { upstream: { ...UPSTREAM, auth: { header: "x", prefix: 5 } } }, /prefix must be text/],
+    ["callerHeaders given as the text false", { upstream: { ...UPSTREAM, callerHeaders: "false" } }, /upstream\.callerHeaders must be true or false. It was a string/],
+    ["callerHeaders given as a list of headers", { upstream: { ...UPSTREAM, callerHeaders: ["Valet-Agent"] } }, /upstream\.callerHeaders must be true or false/],
+    ["a misspelled callerHeaders", { upstream: { ...UPSTREAM, callerHeader: true } }, /upstream\.callerHeader is not a setting. Did you mean callerHeaders\?/],
+    ["the credential in a header that names the caller", { upstream: { ...UPSTREAM, callerHeaders: true, auth: { header: "VALET-Person" } } }, /upstream\.auth\.header is VALET-Person, and upstream\.callerHeaders keeps/],
     ["an http upstream on a name under localhost", { upstream: { url: "http://api.localhost:3000" } }, /Not every system keeps a name under localhost on this machine/],
     ["upstream pointed at Valet's own forwarder", { upstream: { url: `${ISSUER}/api` } }, /Valet's own address/],
     ["upstream pointed below Valet's own forwarder", { upstream: { url: `${ISSUER}/api/v1` } }, /Valet's own address/],
@@ -102,6 +106,10 @@ describe("a config that is wrong is refused when Valet is created", () => {
     const older = memoryStorage() as unknown as Record<string, Record<string, unknown>>;
     delete older.agents!.admit;
     expect(broken({ storage: older })).toThrow(/storage\.agents\.admit/);
+    // Written before a person's sign-ins could be listed.
+    const oldest = memoryStorage() as unknown as Record<string, Record<string, unknown>>;
+    delete oldest.grants!.listRefreshTokens;
+    expect(broken({ storage: oldest })).toThrow(/storage\.grants\.listRefreshTokens must be a function.*earlier version/);
   });
 
   it("takes an API on the same host as Valet, which is a loop only under Valet's own forwarder", () => {
