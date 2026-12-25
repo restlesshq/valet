@@ -1,5 +1,6 @@
 import type { ApiKeys, Context } from "./config.js";
 import type { Person } from "./identity.js";
+import { overLimit } from "./limit.js";
 import { escapeHtml, keyField } from "./page.js";
 
 /** A pasted "Bearer xyz" is stored as "xyz", so the scheme word is never doubled. */
@@ -39,6 +40,26 @@ export async function openCarriedKey(ctx: Context, owner: string, sealed: string
     // which may be an outage or a missing permission and not a tampered value.
     ctx.onError(error);
     return null;
+  }
+}
+
+/** Ask the owner whether a pasted key works, when they gave a way to ask. The key goes nowhere else. */
+export async function verifyPastedKey(
+  ctx: Context,
+  person: Person,
+  key: string,
+  request: Request,
+): Promise<"ok" | "rejected" | "unchecked" | "limited"> {
+  if (!ctx.verifyKey) return "ok";
+  // Each check is a call to the owner's API with a key somebody typed. Unlimited, the page would
+  // let anyone try keys against that API from Valet's address.
+  if (await overLimit(ctx, request, "key-check", { windowSeconds: 60, perIp: ctx.limits.keyChecksPerMinutePerIp })) return "limited";
+  try {
+    return (await ctx.verifyKey({ person, key: clean(key), request })) ? "ok" : "rejected";
+  } catch (error) {
+    // An outage is not a wrong key. The person is not told to paste another, and the owner gets the reason.
+    ctx.onError(error);
+    return "unchecked";
   }
 }
 
@@ -94,12 +115,16 @@ export async function keySection(ctx: Context, person: Person, scopes: string[])
 }
 
 /** On approval: hand a pasted key to the owner, or let the owner find one, if a permission that uses it was allowed. */
-async function connectOwnersKey(ctx: Context, apiKeys: ApiKeys, approval: Approval): Promise<"ok" | "invalid" | "failed"> {
+async function connectOwnersKey(ctx: Context, apiKeys: ApiKeys, approval: Approval): Promise<"ok" | "invalid" | KeyRefusal> {
   const { person, scopes, request } = approval;
   if (!scopes.some((name) => apiKeys.scopes.includes(name))) return "ok";
   const pasted = apiKeys.automatic ? "" : (approval.pasted ?? "").trim();
   if (!pasted && !apiKeys.automatic) return "ok";
   if (pasted && !isSendable(pasted)) return "invalid";
+  if (pasted) {
+    const verified = await verifyPastedKey(ctx, person, pasted, request);
+    if (verified !== "ok") return verified;
+  }
   try {
     await apiKeys.connect({ person, key: pasted ? clean(pasted) : null, request });
     return "ok";
@@ -118,6 +143,9 @@ export function keyGoesUnused(ctx: Pick<Context, "apiKeys">, pasted: string, off
   return uses(offered) && !uses(allowed);
 }
 
+/** Why a sendable key was not kept: the owner's check said no, could not be asked, or keeping it failed. */
+type KeyRefusal = "rejected" | "unchecked" | "limited" | "failed";
+
 export interface Approval {
   person: Person;
   pasted: string | null;
@@ -130,13 +158,16 @@ export interface Approval {
 export async function connectKey(
   ctx: Context,
   approval: Approval,
-): Promise<"ok" | "missing" | "invalid" | "failed"> {
+): Promise<"ok" | "missing" | "invalid" | KeyRefusal> {
   if (ctx.apiKeys) return connectOwnersKey(ctx, ctx.apiKeys, approval);
   if (!usesPastedKeys(ctx)) return "ok";
   const owner = approval.person.id;
   const key = (approval.pasted ?? "").trim();
   if (!key) return (await keyHint(ctx, owner)) ? "ok" : "missing";
   if (!isSendable(key)) return "invalid";
+  // Checked before it is stored, so a key that does not work never replaces one that does.
+  const verified = await verifyPastedKey(ctx, approval.person, key, approval.request);
+  if (verified !== "ok") return verified;
   try {
     await storeKey(ctx, owner, key);
     return "ok";
@@ -149,5 +180,8 @@ export async function connectKey(
 export const KEY_MISSING = "Paste your API key to continue.";
 export const KEY_INVALID = "That does not look like an API key. Copy it again, with nothing before or after it.";
 export const KEY_UNUSED = "You pasted an API key, but allowed nothing that uses it. Allow something that uses the key, or clear the field.";
+export const KEY_REJECTED = "That API key did not work. Check that it is the right key and still active, then paste it again.";
+export const KEY_CHECKS_LIMITED = "Too many API keys have been tried from here. Wait a minute, then try again.";
+export const KEY_NOT_CHECKED = "Your API key could not be checked, so nothing was approved. Try again.";
 export const KEY_NOT_CONNECTED = "Your API key could not be connected, so nothing was approved. Try again.";
 export const KEY_NOT_STORED = "Your API key could not be protected, so nothing was approved. Try again.";

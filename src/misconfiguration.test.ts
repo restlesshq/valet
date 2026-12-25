@@ -59,6 +59,15 @@ describe("a config that is wrong is refused when Valet is created", () => {
     ["owner-kept keys for a permission that does not exist", { identity: testIdentity, apiKeys: { scopes: ["api.wirte"], connect: async () => {} } }, /apiKeys scope "api\.wirte" is not in scopes/],
     ["owner-kept keys for no permission", { identity: testIdentity, apiKeys: { scopes: [], connect: async () => {} } }, /apiKeys needs at least one scope/],
     ["owner-kept keys with nowhere to go", { identity: testIdentity, apiKeys: { scopes: ["api.write"] } }, /apiKeys\.connect must be a function/],
+    ["a key check that is not a function", { upstream: UPSTREAM, verifyKey: "https://api.acme.test/me" }, /verifyKey must be a function. It was a string/],
+    ["a misspelled key check", { upstream: UPSTREAM, verifyKeys: async () => true }, /config\.verifyKeys is not a setting. Did you mean verifyKey\?/],
+    ["a key check where nobody pastes a key", { identity: testIdentity, verifyKey: async () => true }, /verifyKey is set, but there is neither upstream nor apiKeys/],
+    ["a key check beside a credential the owner supplies", { upstream: UPSTREAM, credential: async () => "k", verifyKey: async () => true }, /verifyKey is set with credential/],
+    [
+      "a key check beside keys the owner finds without the person",
+      { identity: testIdentity, apiKeys: { scopes: ["api.write"], automatic: "A key is made for you.", connect: async () => {} }, verifyKey: async () => true },
+      /verifyKey is set with apiKeys\.automatic/,
+    ],
     ["anonymous agents with no way to get a key", { upstream: UPSTREAM, anonymous: { scopes: ["api.read"] } }, /neither credential nor identity/],
     ["a clock that returns a number", { now: () => Date.now() }, /now must return a Date/],
     ["onError that is not a function", { onError: "log" }, /onError must be a function/],
@@ -73,6 +82,13 @@ describe("a config that is wrong is refused when Valet is created", () => {
   ])("%s", (_name, wrong, message) => {
     expect(broken(wrong)).toThrow(message);
     expect(broken(wrong)).toThrow(/^Valet: /);
+  });
+
+  it("takes a key check wherever a person pastes a key", () => {
+    const verifyKey = async () => true;
+    expect(broken({ upstream: UPSTREAM, verifyKey })).not.toThrow();
+    expect(broken({ upstream: UPSTREAM, identity: testIdentity, verifyKey })).not.toThrow();
+    expect(broken({ identity: testIdentity, apiKeys: { scopes: ["api.write"], connect: async () => {} }, verifyKey })).not.toThrow();
   });
 
   it("with no config at all", () => {
@@ -319,6 +335,43 @@ describe("what the owner's own functions return is checked", () => {
       expect(sent).toEqual([]);
       expect(String(t.errors[0])).toMatch(/credential must return the credential as text/);
       expect(String(t.errors[0])).not.toContain("sk_live_secret");
+    }
+  });
+
+  it("refuses a key check that answers with anything but true or false, and stores nothing", async () => {
+    // Text such as "invalid" is truthy, and would have passed every key.
+    for (const returned of ["invalid", 1, undefined, null, { ok: true }, "sk_live_secret"]) {
+      const t = setup({
+        identity: testIdentity,
+        upstream: UPSTREAM,
+        verifyKey: (async () => returned) as never,
+        agentFetch: async () => ({
+          client_id: "https://agent.example/agent.json",
+          jwks_uri: "https://agent.example/jwks.json",
+          redirect_uris: ["https://agent.example/cb"],
+          token_endpoint_auth_method: "private_key_jwt",
+        }),
+      });
+      const form = new URLSearchParams({
+        response_type: "code",
+        client_id: "https://agent.example/agent.json",
+        redirect_uri: "https://agent.example/cb",
+        code_challenge: "a".repeat(43),
+        code_challenge_method: "S256",
+        scope: "api.read",
+        action: "allow",
+        grant_scope: "api.read",
+        api_key: "sk_live_secret",
+      });
+      const response = await t.valet.handle(
+        new Request(`${ISSUER}/oauth/authorize`, { method: "POST", headers: { origin: ISSUER, "x-test-person": JSON.stringify(ALICE) }, body: form }),
+      );
+      expect(response.status).toBe(500);
+      expect(response.headers.get("location")).toBeNull();
+      expect(await response.text()).not.toMatch(/verifyKey|sk_live/);
+      expect(String(t.errors[0])).toMatch(/verifyKey must return true or false/);
+      expect(String(t.errors[0])).not.toContain("sk_live_secret");
+      expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
     }
   });
 

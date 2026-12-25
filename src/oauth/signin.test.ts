@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 
-import type { ApiKeys, KeyApproval } from "../config.js";
+import type { ApiKeys, KeyApproval, KeyCheck } from "../config.js";
 import { sha256Base64url } from "../encoding.js";
 import { ALICE, ISSUER, RESOURCE, body, keys, setup, testIdentity, type Harness } from "../testing/harness.js";
 import { makeTestAgent, serveAgents, type TestAgent } from "../testing/testAgent.js";
@@ -354,6 +354,142 @@ describe("an API key the owner keeps", () => {
     expect(given.map(({ key }) => key)).toEqual([null]);
     await allow(t, ["api.read"]);
     expect(given).toHaveLength(1);
+  });
+});
+
+describe("a pasted API key the owner can check", () => {
+  const KEY = "sk_live_abcd1234";
+  const UPSTREAM = { url: "https://api.internal.example" };
+  const allow = (t: Started, scopes: string[], key?: string) =>
+    post(t, [["action", "allow"], ...scopes.map((name): [string, string] => ["grant_scope", name]), ...(key === undefined ? [] : [["api_key", key] as [string, string]])]);
+  /** A check that records what it was asked, and passes only the one good key. */
+  function checker() {
+    const asked: KeyCheck[] = [];
+    const verifyKey = async (check: KeyCheck) => (asked.push(check), check.key === KEY);
+    return { asked, verifyKey };
+  }
+  const approved = (t: Started) => t.events.filter((event) => event.type === "signin.approved");
+
+  it("is stored once the check passes, which sees the key as it will be sent", async () => {
+    const { asked, verifyKey } = checker();
+    const t = start({ upstream: UPSTREAM, verifyKey });
+    const response = await allow(t, ["api.read"], ` Bearer ${KEY} `);
+    expect(location(response).searchParams.get("code")).toBeTruthy();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject({ person: ALICE, key: KEY });
+    expect(asked[0]!.request.headers.get("x-test-person")).toBe(signedIn["x-test-person"]);
+    expect((await t.storage.credentials.find(ALICE.id))?.hint).toBe("1234");
+  });
+
+  it("is asked for again when the check says it does not work, and nothing is approved or stored", async () => {
+    const { asked, verifyKey } = checker();
+    const t = start({ upstream: UPSTREAM, verifyKey });
+    const response = await allow(t, ["api.read"], "sk_live_mistyped");
+    expect(response.status).toBe(400);
+    expect(response.headers.get("location")).toBeNull();
+    const html = await response.text();
+    expect(html).toContain("That API key did not work.");
+    expect(html).toContain('name="api_key"');
+    expect(html).not.toContain("sk_live");
+    expect(asked).toHaveLength(1);
+    expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
+    expect(approved(t)).toEqual([]);
+    expect(t.errors).toEqual([]);
+  });
+
+  it("checks only so many keys a minute from one address, and approves nothing past that", async () => {
+    const { asked, verifyKey } = checker();
+    const t = start({ upstream: UPSTREAM, verifyKey, clientIp: () => "203.0.113.9", limits: { keyChecksPerMinutePerIp: 2 } });
+    expect((await allow(t, ["api.read"], "sk_live_guess_1")).status).toBe(400);
+    expect((await allow(t, ["api.read"], "sk_live_guess_2")).status).toBe(400);
+    // Even the right key is not tried, or the limit would only slow a search down.
+    const limited = await allow(t, ["api.read"], KEY);
+    expect(limited.status).toBe(429);
+    expect(await limited.text()).toContain("Too many API keys have been tried");
+    expect(asked).toHaveLength(2);
+    expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
+    expect(approved(t)).toEqual([]);
+    t.clock.advance(60);
+    expect(location(await allow(t, ["api.read"], KEY)).searchParams.get("code")).toBeTruthy();
+  });
+
+  it("keeps the key already stored when a new one does not work", async () => {
+    const { verifyKey } = checker();
+    const t = start({ upstream: UPSTREAM, verifyKey });
+    await allow(t, ["api.read"], KEY);
+    expect((await allow(t, ["api.read"], "sk_live_mistyped")).status).toBe(400);
+    expect((await t.storage.credentials.find(ALICE.id))?.hint).toBe("1234");
+  });
+
+  it("stops the approval when the check fails, and keeps the reason and the key off the page", async () => {
+    const t = start({ upstream: UPSTREAM, verifyKey: async ({ key }) => Promise.reject(new Error(`api is down for ${key.length}`)) });
+    const response = await allow(t, ["api.read"], KEY);
+    expect(response.status).toBe(500);
+    expect(response.headers.get("location")).toBeNull();
+    const html = await response.text();
+    expect(html).toContain("could not be checked, so nothing was approved");
+    expect(html).not.toMatch(/api is down|sk_live/);
+    expect(String(t.errors[0])).toContain("api is down");
+    expect(await t.storage.credentials.find(ALICE.id)).toBeNull();
+    expect(approved(t)).toEqual([]);
+  });
+
+  it("is not checked on Deny, or when the field is left blank to keep the stored key", async () => {
+    const { asked, verifyKey } = checker();
+    const t = start({ upstream: UPSTREAM, verifyKey });
+    const denied = await post(t, [["action", "deny"], ["grant_scope", "api.read"], ["api_key", KEY]]);
+    expect(location(denied).searchParams.get("error")).toBe("access_denied");
+    // Nothing ticked is a decline too.
+    await allow(t, [], KEY);
+    // A value that could never be sent is turned away before anyone is asked about it.
+    expect((await allow(t, ["api.read"], "sk_live\u20261234")).status).toBe(400);
+    expect(asked).toEqual([]);
+
+    await allow(t, ["api.read"], KEY);
+    expect(location(await allow(t, ["api.read"], "")).searchParams.get("code")).toBeTruthy();
+    expect(location(await allow(t, ["api.read"])).searchParams.get("code")).toBeTruthy();
+    expect(asked).toHaveLength(1);
+  });
+
+  it("is checked before a key the owner keeps is handed over", async () => {
+    const { asked, verifyKey } = checker();
+    const given: KeyApproval[] = [];
+    const apiKeys: ApiKeys = { scopes: ["api.write"], connect: async (approval) => void given.push(approval) };
+    const t = start({ apiKeys, verifyKey });
+
+    const rejected = await allow(t, ["api.write"], "sk_live_mistyped");
+    expect(rejected.status).toBe(400);
+    expect(await rejected.text()).toContain("That API key did not work.");
+    expect(given).toEqual([]);
+    expect(approved(t)).toEqual([]);
+
+    expect(location(await allow(t, ["api.write"], KEY)).searchParams.get("code")).toBeTruthy();
+    expect(given.map(({ key }) => key)).toEqual([KEY]);
+    expect(asked).toHaveLength(2);
+  });
+
+  it("is not checked when the owner's key would go unused, was left blank, or the person denied", async () => {
+    const { asked, verifyKey } = checker();
+    const apiKeys: ApiKeys = { scopes: ["api.write"], connect: async () => {} };
+    const t = start({ apiKeys, verifyKey });
+    expect((await allow(t, ["api.read"], KEY)).status).toBe(400);
+    expect(location(await allow(t, ["api.write"], "")).searchParams.get("code")).toBeTruthy();
+    // The agent asked for nothing that uses the key, so no field was offered.
+    await post(t, [["action", "allow"], ["grant_scope", "api.read"], ["api_key", KEY]], { scope: "api.read" });
+    await post(t, [["action", "deny"], ["grant_scope", "api.write"], ["api_key", KEY]]);
+    expect(asked).toEqual([]);
+  });
+
+  it("stops the approval, and hands nothing over, when the check of an owner-kept key fails", async () => {
+    const given: KeyApproval[] = [];
+    const apiKeys: ApiKeys = { scopes: ["api.write"], connect: async (approval) => void given.push(approval) };
+    const t = start({ apiKeys, verifyKey: async () => Promise.reject(new Error("api is down")) });
+    const response = await allow(t, ["api.write"], KEY);
+    expect(response.status).toBe(500);
+    expect(await response.text()).not.toMatch(/api is down|sk_live/);
+    expect(String(t.errors[0])).toContain("api is down");
+    expect(given).toEqual([]);
+    expect(approved(t)).toEqual([]);
   });
 });
 

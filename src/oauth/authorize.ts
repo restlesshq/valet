@@ -9,14 +9,18 @@ import { resources } from "../token/accessToken.js";
 import {
   KEY_INVALID,
   KEY_MISSING,
+  KEY_CHECKS_LIMITED,
+  KEY_NOT_CHECKED,
   KEY_NOT_CONNECTED,
   KEY_NOT_STORED,
+  KEY_REJECTED,
   KEY_UNUSED,
   carryKey,
   connectKey,
   isSendable,
   keyGoesUnused,
   keySection,
+  verifyPastedKey,
   type CarriedKey,
 } from "../vault.js";
 import { isAgentClientId, redirectUriAllowed, resolveAgentClient, type AgentClient } from "./agentClient.js";
@@ -212,6 +216,11 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
   if (ctx.keySignIn) {
     // Nothing is stored: the key is locked and handed to the agent to carry.
     if (pasted && !isSendable(pasted)) return again(KEY_INVALID);
+    // Only a key pasted now is checked. One the browser remembers was checked when it was pasted.
+    const verified = pasted ? await verifyPastedKey(ctx, person, pasted, request) : "ok";
+    if (verified === "rejected") return again(KEY_REJECTED);
+    if (verified === "limited") return notice(429, "Nothing was approved", KEY_CHECKS_LIMITED);
+    if (verified === "unchecked") return notice(500, "Nothing was approved", KEY_NOT_CHECKED);
     try {
       carried = pasted ? await carryKey(ctx, person.id, pasted) : who.key;
     } catch (error) {
@@ -227,6 +236,9 @@ export async function authorizeDecision(ctx: Context, request: Request): Promise
     const connected = await connectKey(ctx, { person, pasted, scopes, request });
     if (connected === "missing") return again(KEY_MISSING);
     if (connected === "invalid") return again(KEY_INVALID);
+    if (connected === "rejected") return again(KEY_REJECTED);
+    if (connected === "limited") return notice(429, "Nothing was approved", KEY_CHECKS_LIMITED);
+    if (connected === "unchecked") return notice(500, "Nothing was approved", KEY_NOT_CHECKED);
     if (connected === "failed") return notice(500, "Nothing was approved", ctx.apiKeys ? KEY_NOT_CONNECTED : KEY_NOT_STORED);
   }
 

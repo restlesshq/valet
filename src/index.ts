@@ -4,6 +4,8 @@ export type {
   CredentialRequest,
   CredentialSource,
   KeyApproval,
+  KeyCheck,
+  KeyVerifier,
   Lifetimes,
   Limits,
   OpenApiDocument,

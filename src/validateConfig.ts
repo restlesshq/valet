@@ -18,7 +18,7 @@ import {
 
 const CONFIG = [
   "issuer", "resource", "name", "scopes", "storage", "keys", "identity", "anonymous", "upstream", "credential", "apiKeys",
-  "openapi", "upstreamFetch", "lifetimes", "limits", "clientIp", "onEvent", "onError", "fetch", "agentFetch",
+  "verifyKey", "openapi", "upstreamFetch", "lifetimes", "limits", "clientIp", "onEvent", "onError", "fetch", "agentFetch",
   "keyCache", "now", "selfCheck",
 ] as const;
 const SCOPE = ["name", "description", "write", "paths", "changes", "personalData"] as const;
@@ -192,6 +192,22 @@ function checkApiKeys(config: Record<string, unknown>): void {
   if (!config.identity) fail("apiKeys is set, but there is no identity. A key is kept for a person, so someone has to be signed in.");
 }
 
+// The check runs on a key a person pastes. Where nobody pastes one it would sit there unused,
+// and whoever set it would believe keys were being checked.
+function checkVerifyKey(config: Record<string, unknown>): void {
+  optionalFunc("verifyKey", config.verifyKey);
+  if (config.verifyKey === undefined) return;
+  if (config.credential !== undefined) {
+    fail("verifyKey is set with credential. You supply the key yourself, so nobody pastes one to check.");
+  }
+  if (!config.upstream && !config.apiKeys) {
+    fail("verifyKey is set, but there is neither upstream nor apiKeys. Nobody is asked for a key, so it would never be called.");
+  }
+  if (isRecord(config.apiKeys) && config.apiKeys.automatic !== undefined) {
+    fail("verifyKey is set with apiKeys.automatic. Your connect finds the key by itself, so nobody pastes one to check.");
+  }
+}
+
 /** Refuse any configuration that would fail later, or quietly do something other than what was meant. */
 export function validateConfig(given: ValetConfig): void {
   const config = settingsOf("config", given, CONFIG);
@@ -220,6 +236,7 @@ export function validateConfig(given: ValetConfig): void {
     const unused = ["credential", "openapi", "upstreamFetch"].find((name) => config[name] !== undefined);
     if (unused) fail(`${unused} is set, but there is no upstream. Without an API to forward to it would never be used.`);
   }
+  checkVerifyKey(config);
   if (config.anonymous !== undefined) {
     const anonymous = settingsOf("anonymous", config.anonymous, ["scopes"]);
     const names = textList("anonymous.scopes", anonymous.scopes);

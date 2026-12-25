@@ -5,7 +5,7 @@ import { createKeyCache, guardedKeyFetch } from "./jwt/issuerKeys.js";
 import type { Keys } from "./keys.js";
 import type { FetchAgentJson } from "./poppy/agentIdentity.js";
 import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
-import { checkedApiKeys, checkedCredential, checkedIdentity, checkedOpenApi } from "./plugins.js";
+import { checkedApiKeys, checkedCredential, checkedIdentity, checkedOpenApi, checkedVerifyKey } from "./plugins.js";
 import { scopedStorage } from "./scopedStorage.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import type { Principal } from "./token/accessToken.js";
@@ -81,6 +81,9 @@ export interface Limits {
   userCodeAttempts: number;
   /** Failed checks of an agent's documents or signature, a minute from one address, before it is cut off. */
   agentFetchesPerMinutePerIp: number;
+  /** Keys one address may have checked by `verifyKey` in a minute. Past it, a pasted key is not
+   *  checked and nothing is approved, so the page cannot be used to try keys against your API. */
+  keyChecksPerMinutePerIp: number;
 }
 
 export type ValetEvent =
@@ -124,6 +127,23 @@ export interface KeyApproval {
   request: Request;
 }
 
+/** A key a person just pasted, handed to `verifyKey` before anything is approved. */
+export interface KeyCheck {
+  /** Who pasted it. With no `identity` this is only an ID for their browser, with no email. */
+  person: Person;
+  /** The key as it would be sent: trimmed, with any leading "Bearer " removed. */
+  key: string;
+  /** The form post, for reading your own session. Its body has been read already. */
+  request: Request;
+}
+
+/** Resolves to true when the key works and false when it does not. The person is asked for another
+ *  key on false. If this throws, nothing is approved and the reason goes to `onError`.
+ *
+ *  Anyone who can submit the approval page can make this run, so keep it to one cheap call to
+ *  your API, and give that call a timeout: the person waits on the page until it answers. */
+export type KeyVerifier = (check: KeyCheck) => Promise<boolean>;
+
 export interface ValetConfig {
   /** Where Valet is served, and its issuer identifier. No trailing slash. */
   issuer: string;
@@ -146,6 +166,10 @@ export interface ValetConfig {
   /** Lets a person connect an API key you keep yourself while they approve an agent. For a Valet with
    *  no `upstream`: with one, Valet asks for the key and keeps it. Leaving the field blank is allowed. */
   apiKeys?: ApiKeys;
+  /** Checks a key a person pastes while they are still on the page, so a mistyped one is caught
+   *  there and not on the agent's first call. It is a setting of its own, not part of `upstream`
+   *  or `apiKeys`, because a key is pasted under either. Not called when the field is left blank. */
+  verifyKey?: KeyVerifier;
   /** Your OpenAPI document. Agents are given a copy whose `servers` is Valet. */
   openapi?: OpenApiDocument | (() => Promise<OpenApiDocument>);
   /** Sends the forwarded call. Pass a guarded fetch when you do not choose the upstream yourself. */
@@ -198,6 +222,7 @@ const DEFAULT_LIMITS: Limits = {
   providerRegistrationsPerHourPerIp: 60,
   userCodeAttempts: 5,
   agentFetchesPerMinutePerIp: 30,
+  keyChecksPerMinutePerIp: 10,
 };
 
 /** A checked config with every default filled in. */
@@ -220,6 +245,7 @@ export interface Context {
   upstream: Upstream | null;
   credential: CredentialSource | null;
   apiKeys: ApiKeys | null;
+  verifyKey: KeyVerifier | null;
   openapi: (() => Promise<OpenApiDocument>) | null;
   upstreamFetch: typeof fetch;
   lifetimes: Lifetimes;
@@ -294,6 +320,7 @@ export function createContext(config: ValetConfig): Context {
     upstream: config.upstream ?? null,
     credential: config.credential ? checkedCredential(config.credential) : null,
     apiKeys: config.apiKeys ? checkedApiKeys(config.apiKeys) : null,
+    verifyKey: config.verifyKey ? checkedVerifyKey(config.verifyKey) : null,
     openapi: openapi ? checkedOpenApi(openapi) : null,
     upstreamFetch: config.upstreamFetch ?? ((input, init) => fetch(input, init)),
     lifetimes,
