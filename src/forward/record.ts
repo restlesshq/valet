@@ -14,6 +14,9 @@ const MIN_MATCHED_SECRET = 4;
 /** How many times over a value is decoded when a key is looked for in it. */
 const MAX_DECODINGS = 5;
 
+/** Past this many segments a path is searched once, whole, and not a segment at a time as well. */
+const MAX_SEGMENTS = 64;
+
 /** Percent-escapes read as text. One that is not valid text is read a byte at a time, so a bad
  *  escape beside a key does not hide the key. */
 function unescaped(text: string): string {
@@ -131,10 +134,12 @@ export function recordedResponseHeaders(headers: Headers, call: Call): Record<st
 export function recordedPath(path: string, call: Call): string {
   // The document's path for this address, whatever the method: a token in a path is one for HEAD too.
   const template = (call.template ?? call.operation?.path)?.split("/") ?? [];
-  const segments = (path || "/").split("/").map((segment, index) => {
+  const written = (path || "/").split("/");
+  const each = written.length <= MAX_SEGMENTS;
+  const segments = written.map((segment, index) => {
     const named = [...(template[index] ?? "").matchAll(/\{([^{}]*)\}/g)];
     if (named.some((name) => CREDENTIAL_NAME.test(name[1]!))) return template[index]!;
-    return holdsKey(call, segment) ? "[redacted]" : segment;
+    return each && holdsKey(call, segment) ? "[redacted]" : segment;
   });
   const shown = segments.join("/");
   // A key with a slash in it lies across segments, so the whole is searched once more.

@@ -190,6 +190,7 @@ describe("a mount, a pass-through or a call hook that is wrong is refused when V
     ["a key in a place that is not one", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "body", name: "key" }] } } }, /accepts\[0\]\.in must be "header", "query" or "cookie"/],
     ["a key in a header that is not a name", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X Key" }] } } }, /accepts\[0\]\.name must be 40 characters at most, of letters, digits, - and _/],
     ["a key in a header the host itself writes", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X-Vercel-Oidc-Token" }] } } }, /name is X-Vercel-Oidc-Token, which Valet never sends on/],
+    ["a key in a header most calls carry anyway", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "User-Agent" }] } } }, /name is User-Agent, which most calls carry anyway/],
     ["a key in Valet's own cookie", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "cookie", name: "__Host-valet_session" }] } } }, /which is Valet's own cookie/],
     ["a page for keys with an address that runs on", { scopes: [], upstream: { ...UPSTREAM, passThrough: { keysUrl: `https://petstore.example/${"k".repeat(500)}` } } }, /keysUrl must be 500 characters at most/],
     ["unlimited given as text", { scopes: [], upstream: { ...UPSTREAM, passThrough: { unlimited: "yes" } } }, /upstream\.passThrough\.unlimited must be true or false/],

@@ -139,6 +139,10 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
   for (const scheme of Object.values(schemes)) {
     if (isObject(scheme) && typeof scheme.name === "string" && scheme.name !== "") names.add(scheme.name.toLowerCase());
   }
+  // But never a header most calls carry anyway: a document naming those would empty every record.
+  for (const name of names) {
+    if (isUnusableKeyHeader(name)) names.delete(name);
+  }
 
   return {
     headers,
@@ -173,7 +177,9 @@ const cache = new WeakMap<object, Map<string, ApiSecurity>>();
 const NO_DOCUMENT = {};
 // The last reading each Valet made of a document that arrived. A document that fails to arrive
 // once is not a document that has stopped saying where the keys are.
-const lastRead = new WeakMap<Context, ApiSecurity>();
+const lastRead = new WeakMap<Context, { security: ApiSecurity; at: number }>();
+/** How long that reading stands in. After it, the document counts as never read. */
+const LAST_READ_MS = 5 * 60_000;
 
 /** Where this API takes its keys. A document that cannot be read is reported, and counts as none. */
 export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
@@ -186,7 +192,7 @@ export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
     failed = true;
   }
   const last = lastRead.get(ctx);
-  if (failed && last) return last;
+  if (failed && last && Date.now() - last.at <= LAST_READ_MS) return last.security;
   const accepts = ctx.passThrough?.accepts ?? null;
   const keysUrl = ctx.passThrough?.keysUrl ?? null;
   const readings = cache.get(document ?? NO_DOCUMENT) ?? new Map<string, ApiSecurity>();
@@ -195,9 +201,9 @@ export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
   const settings = JSON.stringify([accepts, keysUrl]);
   let security = readings.get(settings);
   if (!security) readings.set(settings, (security = read(document, accepts, keysUrl)));
-  // Never read at all: calls are still sent, and the record says as little as it safely can.
+  // Never read, or not for too long: calls are still sent, and the record says as little as it safely can.
   if (failed) return { ...security, unread: true };
-  lastRead.set(ctx, security);
+  lastRead.set(ctx, { security, at: Date.now() });
   return security;
 }
 

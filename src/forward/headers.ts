@@ -34,14 +34,30 @@ export function isDroppedRequestHeader(name: string): boolean {
   return DROPPED_REQUEST_HEADERS.has(name) || name.startsWith("x-forwarded-");
 }
 
+// Sent with nearly every call for a reason of its own, or written by Valet. None says who is calling.
+const ORDINARY_REQUEST_HEADERS = new Set([
+  "accept", "accept-charset", "accept-language", "cache-control", "content-encoding", "content-language",
+  "content-location", "content-type", "date", "dnt", "from", "if-match", "if-modified-since", "if-none-match",
+  "if-range", "if-unmodified-since", "max-forwards", "origin", "pragma", "priority", "range", "referer",
+  "user-agent", "via", "x-request-id", "x-requested-with", "traceparent", "tracestate", "baggage",
+]);
+
+/** True for a name that is never a key's: a header most calls carry anyway. Taken for one, it
+ *  would have every call found with a key, and what it holds cleaned out of every record. */
+export function isOrdinaryRequestHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  return ORDINARY_REQUEST_HEADERS.has(lower) || lower.startsWith("sec-");
+}
+
 /** True for a header that may never be named as the place an API takes its key: one that is
  *  dropped for what it does to the request, and not merely because a pass arrives in it. */
 export function isUnusableKeyHeader(name: string): boolean {
   const lower = name.toLowerCase();
   // An API may spell its own header with an underscore. Whatever it stands in for is still refused.
   const spelled = lower.replaceAll("_", "-");
+  if (lower === "authorization") return false;
   // A header the host writes is the host's credential, and never a caller's key.
-  return lower !== "authorization" && (isDroppedRequestHeader(spelled) || isPlatformIdentityHeader(spelled));
+  return isDroppedRequestHeader(spelled) || isPlatformIdentityHeader(spelled) || isOrdinaryRequestHeader(spelled);
 }
 
 /** The lower-cased names a request's `Connection` header lists. Each is for this hop alone

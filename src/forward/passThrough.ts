@@ -4,6 +4,7 @@ import { isSessionCookie } from "../keySession.js";
 import { encodeHeaderValue } from "./callerHeaders.js";
 import { LOOP_HEADER, RELAYED_RESPONSE_HEADERS, isDroppedRequestHeader, isDroppedResponseHeader, isPlatformIdentityHeader, namedByConnection } from "./headers.js";
 import { isRecordableId, recordedPath, recordedUserAgent } from "./record.js";
+import { isRedactable } from "./redact.js";
 import { answerBody, leavesApi, sendUpstream, targetFor, type Call } from "./relay.js";
 import { apiSecurity, authorizationKey, cookiesOf, describeKey, findKey, type ApiSecurity, type KeyWay } from "./security.js";
 import { HOOK_SECONDS, within } from "./within.js";
@@ -11,6 +12,12 @@ import { HOOK_SECONDS, within } from "./within.js";
 const MAX_NAME_LENGTH = 40;
 /** The longest a caller is ever told to wait, whatever the owner's limit says. */
 const MAX_RETRY_SECONDS = 86_400;
+/** How many parts of a key sent as several header values are looked for, beside the whole of it. */
+const MAX_KEY_PARTS = 8;
+/** The most values a call is searched for. Cleaning a record costs each of them, over all of it. */
+const MAX_SECRETS = 32;
+// To a browser showing a page, these are an order to put up its own sign-in box, under Valet's address.
+const BROWSER_SCHEMES = new Set(["basic", "digest", "negotiate", "ntlm"]);
 
 /** One place a key goes, as a caller is told of it. */
 function placeToTell(place: KeyPlace): { in: string; name: string; format?: string } {
@@ -52,8 +59,8 @@ function keyRequired(ctx: Context, ways: KeyWay[], security: ApiSecurity, page: 
   });
   const challenges = new Set(ways.flat().map((place) => challengeFor(place, host)));
   for (const challenge of challenges) {
-    // To a browser showing a page, `Basic` is an order to put up its own sign-in box, here under Valet's address.
-    if (!(page && challenge.startsWith("Basic "))) response.headers.append("www-authenticate", challenge);
+    const scheme = challenge.slice(0, challenge.indexOf(" ")).toLowerCase();
+    if (!(page && BROWSER_SCHEMES.has(scheme))) response.headers.append("www-authenticate", challenge);
   }
   return response;
 }
@@ -170,10 +177,11 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
   call.blind = security.unread === true;
   if (template) call.template = template;
   call.keys = found?.map((part) => part.value) ?? [];
-  // A header sent twice arrives as one value joined by commas, so each part is looked for as well.
-  // So is whatever sits in any other place the document names, asked for on this call or not.
-  const values = [...call.keys, ...declaredValues(request, security.names)];
-  call.secrets = [...new Set(values.flatMap((value) => [value, ...value.split(",").map((piece) => piece.trim())]))].filter(Boolean);
+  // A header sent twice arrives as one value joined by commas, so the key's first parts are looked for too.
+  const parts = call.keys.flatMap((key) => key.split(",", MAX_KEY_PARTS).map((part) => part.trim()));
+  // So is whatever sits whole in another place the document names, when it is long enough to be a key.
+  const others = declaredValues(request, security.names).filter(isRedactable);
+  call.secrets = [...new Set([...call.keys, ...parts, ...others])].filter(Boolean).slice(0, MAX_SECRETS);
   // An ID is written down and sent on, so one that is the key, or is not a plain ID, is replaced.
   // So is any ID at all when nothing says what the key would be.
   if (call.blind || !isRecordableId(call.requestId, call)) call.requestId = crypto.randomUUID();
