@@ -1486,6 +1486,16 @@ describe("a document that names what most calls carry as the place of a key", ()
     expect(t.said()).not.toContain(KEY);
   });
 
+  it("still has a query parameter of such a name left out, and what it holds looked for", async () => {
+    const other = "othersecret_0a1b2c3d4e5f6a7b";
+    const document = { ...openapi, components: { securitySchemes: { ...openapi.components.securitySchemes, since: { type: "apiKey", in: "query", name: "from" }, agent: { type: "apiKey", in: "query", name: "User-Agent" } } } };
+    const t = start({ openapi: document as never });
+    await t.finished("GET", `/pets/${other}?from=${other}&page=2`, { key: KEY, headers: { "user-agent": "agent/1.0", from: "someone@example.com" } });
+    // "From" is a header most calls may carry. In the query it is whatever this API says it is.
+    expect(t.records[0]).toMatchObject({ path: "/pets/[redacted]", query: "page=2", userAgent: "agent/1.0", requestHeaders: { "user-agent": "agent/1.0", from: "someone@example.com" } });
+    expect(t.said()).not.toContain(other);
+  });
+
   it("is not taken at its word that a key arrives in one", async () => {
     const t = start({ openapi: naming({ security: [{ s0: [] }] }) as never });
     // Every call has a User-Agent. Found there, a key would be found on every call.
@@ -1528,12 +1538,13 @@ describe("what a record is searched for", () => {
     expect(t.records[0]).toMatchObject({ path: `/pets/[redacted]/[redacted]/${grants[39]}`, query: "page=2" });
   });
 
-  it("is a long path once, as a whole, and not a segment at a time", async () => {
-    const long = Array.from({ length: 80 }, (_, index) => `s${index}`).join("/");
+  it("is a path of more than 64 segments once, as a whole, and not a segment at a time", async () => {
+    const before = (count: number) => Array.from({ length: count }, (_, index) => `s${index}`).join("/");
     const t = start();
-    await t.finished("GET", `/${long}/${KEY}/end`, { key: KEY });
-    await t.finished("GET", `/${long}/end`, { key: KEY });
-    expect(t.records.map((record) => record.path)).toEqual(["/[redacted]", `/${long}/end`]);
+    await t.finished("GET", `/${before(63)}/${KEY}`, { key: KEY });
+    await t.finished("GET", `/${before(64)}/${KEY}`, { key: KEY });
+    await t.finished("GET", `/${before(65)}`, { key: KEY });
+    expect(t.records.map((record) => record.path)).toEqual([`/${before(63)}/[redacted]`, "/[redacted]", `/${before(65)}`]);
     expect(t.said()).not.toContain(KEY);
   });
 
@@ -1572,15 +1583,16 @@ describe("Valet's own answer to a page, for a scheme the owner named", () => {
 describe("the last document that arrived, when the next one does not", () => {
   afterEach(() => void vi.restoreAllMocks());
 
-  it("stands in for five minutes, and after that the document counts as never read", async () => {
+  it("stands in for five minutes, and after that says only where a key was written", async () => {
     let fails = false;
     let ahead = 0;
     const now = Date.now;
     vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+    const document = { ...openapi, paths: { ...openapi.paths, "/bot{token}/getMe": { get: { security: [], responses: {} } } } };
     const t = start({
       openapi: async () => {
         if (fails) throw new Error("database blip");
-        return openapi as never;
+        return document as never;
       },
     });
     const sent = { headers: { "x-api-key": KEY, "user-agent": "agent/1.0", accept: "application/json" } };
@@ -1594,6 +1606,11 @@ describe("the last document that arrived, when the next one does not", () => {
     expect((await t.finished("GET", "/by-header?page=2", sent)).status).toBe(200);
     expect(t.records[2]).toMatchObject({ status: 200, key: null, query: "" });
     expect(t.records[2]!.requestHeaders).toEqual({ "user-agent": "agent/1.0" });
+    // It no longer says what a call needs. It is still the best there is on where a key was written.
+    await t.finished("GET", `/pets/${KEY}`, sent);
+    await t.finished("HEAD", "/bot123456:telegramsecret/getMe");
+    expect(t.records.slice(3).map((record) => record.path)).toEqual(["/pets/[redacted]", "/bot{token}/getMe"]);
+    expect(t.said()).not.toContain("telegramsecret");
     fails = false;
     // And the next one to arrive is read like any other.
     expect((await t.finished("GET", "/by-header")).status).toBe(401);

@@ -81,6 +81,8 @@ export interface Call {
   keys: string[];
   /** Lower-cased names of the headers and query parameters the API takes a key in. */
   keyNames: Set<string>;
+  /** The same for query parameters. */
+  queryNames: Set<string>;
   /** The document's path that the address matched, whatever the method. */
   template?: string;
   /** True when the owner's document could not be read, so nothing says where a key would be. */
@@ -88,7 +90,7 @@ export interface Call {
 }
 
 export function newCall(ctx: Context, request: Request): Call {
-  const call: Call = { requestId: requestIdFor(request), startedAt: Date.now(), key: null, upstreamMs: null, requestBytes: 0, secrets: [], keys: [], keyNames: new Set(), blind: false };
+  const call: Call = { requestId: requestIdFor(request), startedAt: Date.now(), key: null, upstreamMs: null, requestBytes: 0, secrets: [], keys: [], keyNames: new Set(), queryNames: new Set(), blind: false };
   if (ctx.onCall && ctx.captureBytes !== null) call.requestBody = new Capture(ctx.captureBytes, () => call.keys, () => call.secrets);
   return call;
 }

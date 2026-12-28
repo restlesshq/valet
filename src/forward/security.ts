@@ -25,6 +25,8 @@ export interface ApiSecurity {
   /** Lower-cased names of everything the document or the owner says holds a key, for what is
    *  logged. Wider than what Valet asks for: a name it will not ask for is still kept out of a log. */
   names: Set<string>;
+  /** The same for the query, where no name is one that most calls carry anyway. */
+  queryNames: Set<string>;
   /** True when the owner's document could not be read, and never has been by this Valet. */
   unread?: boolean;
   /** A page about getting a key, when the owner names one. Never taken from the document. */
@@ -139,7 +141,9 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
   for (const scheme of Object.values(schemes)) {
     if (isObject(scheme) && typeof scheme.name === "string" && scheme.name !== "") names.add(scheme.name.toLowerCase());
   }
-  // But never a header most calls carry anyway: a document naming those would empty every record.
+  // In the query every one of them counts. Among headers, never one most calls carry anyway:
+  // a document naming those would empty every record.
+  const queryNames = new Set(names);
   for (const name of names) {
     if (isUnusableKeyHeader(name)) names.delete(name);
   }
@@ -148,6 +152,7 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
     headers,
     cookies,
     names,
+    queryNames,
     // Parsed and written out again, so what a caller is told is an address and nothing else.
     keysUrl: keysUrl === null ? null : new URL(keysUrl).href,
     requirementFor(method, path) {
@@ -171,6 +176,21 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
   };
 }
 
+/** A reading too old to say what a call needs. It still says where a key was written, so the
+ *  record goes on being cleaned by it: its names, and the paths it names like a credential. */
+function cleanedBy(old: ApiSecurity, current: ApiSecurity): ApiSecurity {
+  return {
+    ...current,
+    unread: true,
+    names: new Set([...current.names, ...old.names]),
+    queryNames: new Set([...current.queryNames, ...old.queryNames]),
+    requirementFor(method, path) {
+      const { template } = old.requirementFor(method, path);
+      return { ...current.requirementFor(method, path), ...(template ? { template } : {}) };
+    },
+  };
+}
+
 // A document is read once for as long as it is the same object, whichever Valet asks. An owner
 // whose `openapi` function builds a new one for each call pays for the reading each time.
 const cache = new WeakMap<object, Map<string, ApiSecurity>>();
@@ -178,7 +198,7 @@ const NO_DOCUMENT = {};
 // The last reading each Valet made of a document that arrived. A document that fails to arrive
 // once is not a document that has stopped saying where the keys are.
 const lastRead = new WeakMap<Context, { security: ApiSecurity; at: number }>();
-/** How long that reading stands in. After it, the document counts as never read. */
+/** How long that reading stands in. After it, it no longer says which calls need a key. */
 const LAST_READ_MS = 5 * 60_000;
 
 /** Where this API takes its keys. A document that cannot be read is reported, and counts as none. */
@@ -202,7 +222,7 @@ export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
   let security = readings.get(settings);
   if (!security) readings.set(settings, (security = read(document, accepts, keysUrl)));
   // Never read, or not for too long: calls are still sent, and the record says as little as it safely can.
-  if (failed) return { ...security, unread: true };
+  if (failed) return last ? cleanedBy(last.security, security) : { ...security, unread: true };
   lastRead.set(ctx, { security, at: Date.now() });
   return security;
 }

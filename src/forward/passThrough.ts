@@ -72,13 +72,13 @@ function isPage(request: Request): boolean {
 
 /** What a call carries in `Authorization`, and in each header and query parameter the document
  *  names for a key. */
-function declaredValues(request: Request, names: Set<string>): string[] {
+function declaredValues(request: Request, security: ApiSecurity): string[] {
   const values = authorizationKey(request)?.map((part) => part.value) ?? [];
   request.headers.forEach((value, name) => {
-    if (names.has(name) && name !== "authorization") values.push(value);
+    if (security.names.has(name) && name !== "authorization") values.push(value);
   });
   for (const [name, value] of new URL(request.url).searchParams) {
-    if (names.has(name.toLowerCase())) values.push(value);
+    if (security.queryNames.has(name.toLowerCase())) values.push(value);
   }
   return values;
 }
@@ -174,13 +174,14 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
   const found = ways ? findKey(ways, request) : authorizationKey(request);
   // Known before anything can be refused, so the record of a refused call is as clean as any other.
   call.keyNames = security.names;
+  call.queryNames = security.queryNames;
   call.blind = security.unread === true;
   if (template) call.template = template;
   call.keys = found?.map((part) => part.value) ?? [];
   // A header sent twice arrives as one value joined by commas, so the key's first parts are looked for too.
   const parts = call.keys.flatMap((key) => key.split(",", MAX_KEY_PARTS).map((part) => part.trim()));
   // So is whatever sits whole in another place the document names, when it is long enough to be a key.
-  const others = declaredValues(request, security.names).filter(isRedactable);
+  const others = declaredValues(request, security).filter(isRedactable);
   call.secrets = [...new Set([...call.keys, ...parts, ...others])].filter(Boolean).slice(0, MAX_SECRETS);
   // An ID is written down and sent on, so one that is the key, or is not a plain ID, is replaced.
   // So is any ID at all when nothing says what the key would be.

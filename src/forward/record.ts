@@ -41,8 +41,8 @@ function spellings(value: string): string[] {
 }
 
 /** True for a header or parameter whose name says it holds a key, here or in most APIs. */
-function namesKey(call: Call, name: string): boolean {
-  return CREDENTIAL_NAME.test(name) || call.keyNames.has(name.toLowerCase());
+function namesKey(names: Set<string>, name: string): boolean {
+  return CREDENTIAL_NAME.test(name) || names.has(name.toLowerCase());
 }
 
 /** True for a value with the caller's key somewhere in it, however many times it was encoded. */
@@ -62,7 +62,7 @@ export function recordedRequestHeaders(ctx: Context, request: Request, call: Cal
     if (hop.has(name) || ctx.isOwnerDroppedHeader(name) || isPlatformIdentityHeader(name) || isDroppedRequestHeader(name)) return;
     // An ID that was not fit to use is not fit to write down either. The one used is in `requestId`.
     if (name === "x-request-id" && value !== call.requestId) return;
-    if (!namesKey(call, name) && !holdsKey(call, value)) kept[name] = value;
+    if (!namesKey(call.keyNames, name) && !holdsKey(call, value)) kept[name] = value;
   });
   return kept;
 }
@@ -104,7 +104,7 @@ export function recordedQuery(request: Request, call: Call): string {
     // One that cannot be decoded cannot be checked, so it is left out.
     if (!part || name === null || value === null) continue;
     // The whole of it is searched, name and all: a key can be written as the name of a parameter.
-    const named = spellings(name).some((spelling) => namesKey(call, spelling));
+    const named = spellings(name).some((spelling) => namesKey(call.queryNames, spelling));
     if (!named && !holdsKey(call, part) && !holdsKey(call, part.replaceAll("+", " "))) kept.push(part);
   }
   return kept.join("&");
@@ -124,7 +124,7 @@ export function recordedResponseHeaders(headers: Headers, call: Call): Record<st
   headers.forEach((value, name) => {
     const shown = name === "location" || name === "content-location" ? withoutQuery(value) : value;
     // A challenge says how to sign in. It is named like a credential and is not one.
-    if (shown !== null && (name === "www-authenticate" || !namesKey(call, name)) && !holdsKey(call, shown)) kept[name] = shown;
+    if (shown !== null && (name === "www-authenticate" || !namesKey(call.keyNames, name)) && !holdsKey(call, shown)) kept[name] = shown;
   });
   return kept;
 }
@@ -135,7 +135,8 @@ export function recordedPath(path: string, call: Call): string {
   // The document's path for this address, whatever the method: a token in a path is one for HEAD too.
   const template = (call.template ?? call.operation?.path)?.split("/") ?? [];
   const written = (path || "/").split("/");
-  const each = written.length <= MAX_SEGMENTS;
+  // The first of them is the nothing before the leading slash.
+  const each = written.length - 1 <= MAX_SEGMENTS;
   const segments = written.map((segment, index) => {
     const named = [...(template[index] ?? "").matchAll(/\{([^{}]*)\}/g)];
     if (named.some((name) => CREDENTIAL_NAME.test(name[1]!))) return template[index]!;
