@@ -4,7 +4,7 @@ import { isSafeIpAddress } from "guarded-fetch";
 
 import type { ValetConfig } from "./config.js";
 import { CALLER_HEADER_PREFIX } from "./forward/callerHeaders.js";
-import { HEADER_NAME, isUnusableKeyHeader } from "./forward/headers.js";
+import { HEADER_NAME, isKeyName, isUnusableKeyHeader } from "./forward/headers.js";
 import { isIssuerIdentifier, isLocalhostName, isLoopbackHost } from "./trust.js";
 import {
   describe,
@@ -246,9 +246,11 @@ function checkPassThrough(given: unknown): void {
       const name = text(`${where}.name`, place.name);
       if (place.in !== "header") {
         if (place.prefix !== undefined) fail(`${where}.prefix is only for a key in a header.`);
+        // A caller with no key is told this name, so it is a short plain word.
+        if (!isKeyName(place.in as "query" | "cookie", name)) fail(`${where}.name must be 64 characters at most, of letters, digits and . _ ~ - [ ].`);
         return;
       }
-      if (!HEADER_NAME.test(name)) fail(`${where}.name is not a valid header name.`);
+      if (!isKeyName("header", name)) fail(`${where}.name is not a valid header name of 64 characters at most.`);
       // Named as the key's place, a header such as Host would be let through with whatever a caller wrote.
       if (isUnusableKeyHeader(name)) fail(`${where}.name is ${name}, which Valet never sends on. An API's key cannot arrive in it.`);
       if (place.prefix !== undefined && (typeof place.prefix !== "string" || !/^[A-Za-z0-9._~+-]+ $/.test(place.prefix))) {

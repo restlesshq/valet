@@ -1,5 +1,5 @@
 import type { CallerKey, Context, KeyPlace, OpenApiDocument } from "../config.js";
-import { HEADER_NAME, isUnusableKeyHeader } from "./headers.js";
+import { isKeyName, isUnusableKeyHeader } from "./headers.js";
 
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
@@ -28,19 +28,21 @@ export interface ApiSecurity {
 
 /** A header an API names for its key, unless it is one that is never sent on. */
 function headerPlace(name: unknown, prefix?: string): KeyPlace | null {
-  if (typeof name !== "string" || !HEADER_NAME.test(name) || isUnusableKeyHeader(name)) return null;
+  if (typeof name !== "string" || !isKeyName("header", name) || isUnusableKeyHeader(name)) return null;
   return prefix === undefined ? { in: "header", name } : { in: "header", name, prefix };
 }
 
-/** The place one security scheme puts its key, or null for a scheme with no key to look for. */
-function placeOf(scheme: unknown): KeyPlace | null {
+/** The place one security scheme puts its key, or null for a scheme with no key to look for.
+ *  `cookies` holds the names the owner's `accepts` gave: the only cookies a document may name. */
+function placeOf(scheme: unknown, cookies: Set<string>): KeyPlace | null {
   if (!isObject(scheme)) return null;
   const type = scheme.type;
   if (type === "apiKey") {
     if (scheme.in === "header") return headerPlace(scheme.name);
-    if ((scheme.in === "query" || scheme.in === "cookie") && typeof scheme.name === "string" && scheme.name !== "") {
-      return { in: scheme.in, name: scheme.name };
-    }
+    if (scheme.in === "query" && typeof scheme.name === "string" && isKeyName("query", scheme.name)) return { in: "query", name: scheme.name };
+    // A cookie is never taken on the document's word alone: a browser sends the ones it holds for
+    // this host unasked, and a document could name one of those. The owner's `accepts` must too.
+    if (scheme.in === "cookie" && typeof scheme.name === "string" && cookies.has(scheme.name)) return { in: "cookie", name: scheme.name };
     return null;
   }
   // OAuth and OpenID Connect tokens are sent as bearer tokens (RFC 6750). Swagger 2.0 has `basic`.
@@ -56,7 +58,7 @@ function placeOf(scheme: unknown): KeyPlace | null {
 
 /** The ways one `security` list allows. Null when any of them is nothing, or cannot be looked for:
  *  a call is only turned away for a key when it is certain that one is needed. */
-function waysOf(security: unknown, schemes: Json): KeyWay[] | null {
+function waysOf(security: unknown, schemes: Json, cookies: Set<string>): KeyWay[] | null {
   if (!Array.isArray(security) || security.length === 0) return null;
   const ways: KeyWay[] = [];
   for (const alternative of security) {
@@ -65,7 +67,7 @@ function waysOf(security: unknown, schemes: Json): KeyWay[] | null {
     if (names.length === 0) return null;
     const way: KeyWay = [];
     for (const name of names) {
-      const place = placeOf(schemes[name]);
+      const place = placeOf(schemes[name], cookies);
       if (!place) return null;
       way.push(place);
     }
@@ -113,13 +115,16 @@ function resolved(schemes: Json): Json {
 
 /** The first https address in the description of a scheme the whole document asks for. That is
  *  where a document says how to get a key, when it says so anywhere. */
+/** Longer than this, an address found in a description is not one a person is sent to. */
+const MAX_KEYS_URL = 200;
+
 function describedUrl(schemes: Json, document: Json): string | null {
   const first = Array.isArray(document.security) ? document.security[0] : undefined;
   for (const name of isObject(first) ? Object.keys(first) : []) {
     const scheme = schemes[name];
     const found = isObject(scheme) && typeof scheme.description === "string" ? /https:\/\/[^\s<>"'`)\]]+/.exec(scheme.description) : null;
     const url = found?.[0].replace(/[.,;:!?]+$/, "");
-    if (url && url.length <= 2048 && URL.canParse(url) && !new URL(url).username) return url;
+    if (url && url.length <= MAX_KEYS_URL && URL.canParse(url) && !new URL(url).username) return url;
   }
   return null;
 }
@@ -129,7 +134,8 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
   const components = document && isObject(document.components) ? document.components : {};
   const given = swagger ? document!.securityDefinitions : components.securitySchemes;
   const schemes = resolved(isObject(given) ? given : {});
-  const everywhere = document ? waysOf(document.security, schemes) : null;
+  const cookies = new Set((accepts ?? []).flatMap((place) => (place.in === "cookie" ? [place.name] : [])));
+  const everywhere = document ? waysOf(document.security, schemes, cookies) : null;
   const owners = accepts?.map((place) => [place]) ?? null;
   const templates = Object.entries(document && isObject(document.paths) ? document.paths : {})
     .filter((entry): entry is [string, Json] => isObject(entry[1]))
@@ -137,12 +143,10 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
     .sort((a, b) => b.exact - a.exact);
 
   const headers = new Set<string>();
-  const cookies = new Set<string>();
   const names = new Set<string>();
-  const places = [...Object.values(schemes).map(placeOf), ...(accepts ?? [])];
+  const places = [...Object.values(schemes).map((scheme) => placeOf(scheme, cookies)), ...(accepts ?? [])];
   for (const place of places) {
     if (place?.in === "header") headers.add(place.name.toLowerCase());
-    if (place?.in === "cookie") cookies.add(place.name);
     if (place && place.in !== "cookie") names.add(place.name.toLowerCase());
   }
 
@@ -163,9 +167,9 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
       };
       // An operation's own list replaces the document's, and an empty one means no key at all.
       const own = operation && "security" in operation;
-      if (own && waysOf(operation.security, schemes) === null) return { ...named, ways: null };
+      if (own && waysOf(operation.security, schemes, cookies) === null) return { ...named, ways: null };
       // The owner's word on where a key goes stands in for the document's, wherever one is needed.
-      const ways = owners ?? (own ? waysOf(operation.security, schemes) : everywhere);
+      const ways = owners ?? (own ? waysOf(operation.security, schemes, cookies) : everywhere);
       return { ...named, ways };
     },
   };

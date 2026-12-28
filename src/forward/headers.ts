@@ -72,3 +72,13 @@ export const RELAYED_RESPONSE_HEADERS = {
 
 /** A header name as HTTP allows one (RFC 9110 section 5.1). */
 export const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+
+// A caller with no key is told these names, and an agent reads what it is told. So a name is a
+// short plain word, and never room for a sentence of somebody else's.
+const KEY_NAME = /^[A-Za-z0-9._~[\]-]+$/;
+const MAX_KEY_NAME = 64;
+
+/** True for a name a key's place may have: a header's, or a query parameter's or cookie's. */
+export function isKeyName(place: "header" | "query" | "cookie", name: string): boolean {
+  return name.length <= MAX_KEY_NAME && (place === "header" ? HEADER_NAME : KEY_NAME).test(name);
+}

@@ -260,7 +260,7 @@ It is off unless you set it, and it is one mode or the other. A pass-through Val
 
 #### Where the key goes
 
-Valet reads where your API takes its key from the `securitySchemes` of your OpenAPI document (or `securityDefinitions` in Swagger 2.0): a bearer token, basic, an API key in a header, in the query or in a cookie, and OAuth or OpenID Connect tokens, which are bearer tokens. It follows the `security` each operation asks for, and the document's own where an operation asks for none.
+Valet reads where your API takes its key from the `securitySchemes` of your OpenAPI document (or `securityDefinitions` in Swagger 2.0): a bearer token, basic, an API key in a header or in the query, and OAuth or OpenID Connect tokens, which are bearer tokens. It follows the `security` each operation asks for, and the document's own where an operation asks for none.
 
 When the document does not say, say it yourself:
 
@@ -275,6 +275,10 @@ upstream: {
   },
 },
 ```
+
+A key in a cookie is only ever taken from `accepts`, never from the document. A browser sends every cookie it holds for Valet's address without being asked, and the document may be written by someone other than you: one that could name a cookie could have yours sent to its API. Name a cookie in `accepts` only when nothing of yours sets one of that name for Valet's address.
+
+A name, from either place, is 64 characters at most and one plain word, because a caller with no key is told it.
 
 With `accepts`, the document is still what says which calls need no key at all. With neither `accepts` nor a document that names a scheme, Valet cannot tell a call that lacks a key, so it sends every call on and your API answers for itself.
 
@@ -307,7 +311,7 @@ Cache-Control: no-store
 #### What is sent on, and what is not
 
 - **`Authorization` is sent on as it came,** and so is the query, and every header that is not listed below.
-- **Only a cookie your API takes its key in is sent on.** Every other cookie a browser holds for Valet's address is dropped, Valet's own among them.
+- **Only a cookie that `accepts` names is sent on.** Every other cookie a browser holds for Valet's address is dropped, and Valet's own is dropped even when named.
 - **Dropped, always:** `Host`, `Forwarded`, `X-Forwarded-*` and the other headers a server may trust for the caller's address or the real path; `Connection` and what it names, `Proxy-Authorization` and the rest that belong to one hop; method overrides; every `Valet-`, `Poppy-` and `DPoP` header; and any header spelled with an underscore, unless it is the one your API takes its key in.
 - **Dropped, because the host Valet runs on may have added them:** `X-Vercel-*`, `Cf-Access-Jwt-Assertion`, `X-Amzn-Oidc-*`, `X-Goog-Iap-*`, `X-Goog-Authenticated-User-*`, `X-Ms-Client-Principal*` and `X-Ms-Token-*`. Some of these are credentials of your own platform, and the API behind a pass-through Valet may be somebody else's.
 - **Add your own** with `upstream.dropHeaders`: a name, or the start of one followed by `*`, such as `["x-internal-*"]`. Look at what your host adds to a request and list it. This setting works without pass-through too.
@@ -392,11 +396,11 @@ onCall: (call) => log.write(call),
 | `key` | With pass-through: `{ in, name, masked, fingerprint? }`, or `null` for a call with no key |
 | `subject` | Without pass-through: who the pass was issued to |
 
-- **The key is never in it.** What is left out of the headers and the query, in either mode:
+- **The key is never in it.** Without pass-through the caller's credential is its pass, which arrives in `Authorization`. What is left out of the headers and the query:
   - `Authorization`, `Proxy-Authorization` and `Cookie`, always.
-  - Every header and query parameter that a security scheme in `openapi` or an entry in `passThrough.accepts` names, on every call and not only the ones that need it.
+  - With pass-through, every header and query parameter that a security scheme in `openapi` or an entry in `passThrough.accepts` names, on every call and not only the ones that need it.
   - Anything named like a credential, whatever your document says: a name with `auth`, `token`, `secret`, `password`, `credential`, `session`, `signature`, `cookie`, `jwt`, `bearer` or `apikey` in it, or one that is or ends in `key`. That takes in `X-API-Key`, `api_key`, `access_token` and `client_secret`. It also takes in `Idempotency-Key`, which is the price of not guessing.
-  - Any header or parameter whose value has the caller's key in it, wherever it was put.
+  - With pass-through, any header or parameter whose value has the caller's key in it, wherever it was put.
   - Every header Valet does not send on to your API in the first place, such as `X-Forwarded-For` and what your host adds.
 - **The answer's headers are held to the same.** One named like a credential, such as `X-Auth-Token`, is left out, and so is one that repeats the caller's key. `WWW-Authenticate` is kept: it says how to sign in and holds nothing. `Set-Cookie` was never passed back.
 - **A key Valet cannot recognise can still be written down.** With no `openapi` and no `accepts`, a key sent in a header with an unremarkable name, `X-Acme: ...`, looks like any other header. Say where your API takes its key and it is left out everywhere.
