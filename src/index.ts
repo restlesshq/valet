@@ -3,14 +3,21 @@ export type { SignIn } from "./oauth/signins.js";
 export type {
   ApiKeys,
   ApprovedAgent,
+  CallAttempt,
+  CallLimiter,
+  CallRecord,
+  CallerKey,
+  CapturedBody,
   CredentialRequest,
   CredentialSource,
   KeyApproval,
   KeyCheck,
+  KeyPlace,
   KeyVerifier,
   Lifetimes,
   Limits,
   OpenApiDocument,
+  PassThrough,
   Scope,
   Upstream,
   ValetConfig,
@@ -46,6 +53,8 @@ export { memoryStorage, type MemoryStorageOptions } from "./adapters/memoryStora
 export { generateSigningKey, localKeys, type LocalKeysOptions } from "./adapters/localKeys.js";
 
 export { checkPlatforms, checkProviders } from "./trust.js";
+export { guardedUpstreamFetch } from "./forward/upstreamFetch.js";
+export { maskKey } from "./forward/security.js";
 export { createKeyCache, type KeyCache } from "./jwt/issuerKeys.js";
 export { hasScope, subjectOf, type AccessTokenClaims, type Principal } from "./token/accessToken.js";
 

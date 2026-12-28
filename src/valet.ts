@@ -4,9 +4,10 @@ import { registerAgent } from "./authmd/register.js";
 import { selfCheck } from "./check.js";
 import { createContext, type Context, type ValetConfig } from "./config.js";
 import { json } from "./http.js";
-import { forward } from "./forward/forwarder.js";
+import { forwardCall } from "./forward/call.js";
 import { metadata, resourceMetadata } from "./metadata.js";
 import { StaleWrite } from "./storage.js";
+import type { OWN_PATHS } from "./validateConfig.js";
 import { forwardedOpenApi, poppyDocument, poppyUnavailable } from "./poppy/document.js";
 import { authorizeDecision, authorizePage } from "./oauth/authorize.js";
 import { connectedPage, disconnectAgent } from "./oauth/connected.js";
@@ -60,7 +61,10 @@ const publicJson = (body: unknown) =>
 
 const notFound = () => json(404, { error: "not_found" });
 
-const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
+type Route = Partial<Record<"GET" | "POST", Handler>>;
+
+// Keyed by the list a mount is checked against, so a path added here cannot be left off it.
+const ROUTES: Record<(typeof OWN_PATHS)[number], Route> = {
   "/.well-known/oauth-authorization-server": { GET: async (ctx) => publicJson(metadata(ctx)) },
   "/.well-known/oauth-protected-resource": { GET: async (ctx) => publicJson(resourceMetadata(ctx)) },
   // Host-root discovery: the document speaks for a whole host, so a path mount does not serve it.
@@ -88,6 +92,9 @@ const ROUTES: Record<string, Partial<Record<"GET" | "POST", Handler>>> = {
   "/claim": { GET: claimPage },
   "/connected": { GET: connectedPage, POST: disconnectAgent },
 };
+
+// What a pass-through Valet still answers itself: the document, and why there is no Poppy one.
+const PASS_THROUGH_PATHS = new Set<string>(["/openapi.json", "/.well-known/poppy.json"]);
 
 /** Build the request handler for one API. */
 export function createValet(config: ValetConfig): Valet {
@@ -123,17 +130,23 @@ export function createValet(config: ValetConfig): Valet {
       if (!pathname.startsWith(`${ctx.basePath}/`)) return notFound();
       const local = pathname.slice(ctx.basePath.length);
 
-      // Everything under /api is the owner's API, in any method.
-      if (local === "/api" || local.startsWith("/api/")) {
+      const found = Object.hasOwn(ROUTES, local) ? (ROUTES as Record<string, Route>)[local] : undefined;
+      // With pass-through nobody signs in, so the pages and endpoints of signing in are not here.
+      const route = found && (!ctx.passThrough || PASS_THROUGH_PATHS.has(local)) ? found : undefined;
+
+      // Everything under the mount is the owner's API, in any method. Mounted at the root, that
+      // is every path but Valet's own.
+      const { mount } = ctx;
+      const under = !ctx.upstream ? null : mount === "" ? (route ? null : local) : local === mount || local.startsWith(`${mount}/`) ? local.slice(mount.length) : null;
+      if (under !== null) {
         try {
-          return await forward(ctx, request, local.slice("/api".length));
+          return await forwardCall(ctx, request, under);
         } catch (error) {
           ctx.onError(error);
           return json(500, { error: "server_error" });
         }
       }
 
-      const route = ROUTES[local];
       if (!route) return notFound();
 
       // Own keys only, or a method named "constructor" would find a handler.

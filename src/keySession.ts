@@ -14,6 +14,11 @@ function cookieName(ctx: Pick<Context, "local">): string {
   return ctx.local ? "valet_session" : "__Host-valet_session";
 }
 
+/** True for the name of Valet's own cookie, under either spelling. It is never sent on to an API. */
+export function isSessionCookie(name: string): boolean {
+  return name === "valet_session" || name === "__Host-valet_session";
+}
+
 /** Addressed to the consent page alone, so the cookie is never taken for a pass anywhere else. */
 const sessionAudience = (ctx: Pick<Context, "issuer">) => `${ctx.issuer}/oauth/authorize`;
 

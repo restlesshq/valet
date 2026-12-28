@@ -110,6 +110,9 @@ From there you can:
 - **Trust an agent platform** by listing it under `platforms` in storage, so its agents can act on their own (WAG).
 - **Tell your API who is calling** by setting `upstream.callerHeaders`, described [below](#telling-your-api-who-is-calling).
 - **Be found by personal agents** by passing `openapi`, described [below](#being-found-by-a-personal-agent). Without it, none will find you.
+- **Pass the caller's own key through** by setting `upstream.passThrough`, for callers that already hold a key for your API and know nothing of passes. It is a different mode, described [below](#passing-the-callers-own-key-through).
+- **Mount your API somewhere other than `/api`** by setting `upstream.mount`, described [below](#mounting-your-api-somewhere-other-than-api).
+- **Keep a record of every call** by passing `onCall`, described [below](#a-record-of-every-call).
 
 To put it on the network, wrap it for where it runs:
 
@@ -216,6 +219,219 @@ Every call Valet forwards carries an `X-Request-Id` header, so one call can be f
 - **It names a call and proves nothing.** An agent can choose the value, so do not use it to decide who is calling.
 
 Logging tools that sit in your API often answer with an ID of their own in a response header. Valet passes those headers back to the agent unchanged.
+
+### Mounting your API somewhere other than /api
+
+Calls to your API arrive under `<issuer>/api` unless you say otherwise:
+
+```ts
+upstream: { url: "https://api.example.com/v1", mount: "/proxy" },
+```
+
+- **Any path will do** that is made of whole segments, such as `/proxy` or `/v2/api`. It is under the issuer's own path when the issuer has one.
+- **`mount: "/"` serves your API from the issuer itself.** Every path is then your API's except the ones Valet answers, such as `/openapi.json`, `/.well-known/...` and `/oauth/...`. A path of your API that is spelled the same as one of those cannot be reached through Valet.
+- **A mount may not sit on top of one of Valet's own paths.** `/oauth` is refused when Valet is created.
+- **The copy of your OpenAPI document names the mount,** and so does everything an agent signs for a call, so nothing else has to be told.
+
+### Passing the caller's own key through
+
+Almost no agent can sign a person in yet. An agent that reads your OpenAPI document and already has the person's API key will simply call with it. In pass-through mode Valet takes that call: the key goes on to your API unchanged, and your API decides what it may do.
+
+```ts
+const valet = createValet({
+  issuer: "https://proxy.example.com",
+  name: "Example",
+  // No scopes: nothing here limits a key. Your API does.
+  scopes: [],
+  upstream: { url: "https://api.example.com/v1", mount: "/", passThrough: true },
+  // Required with pass-through. See "Limiting calls" below.
+  limitCall,
+  openapi,
+  storage,
+  keys,
+});
+```
+
+It is off unless you set it, and it is one mode or the other. A pass-through Valet issues no pass and takes none, so nobody signs in:
+
+- **The sign-in pages and endpoints are not served.** `/oauth/...`, `/agent/...`, `/claim`, `/connected` and the key list answer 404, or are sent on to your API when it is mounted at the root. `/.well-known/poppy.json` answers 404 and says why.
+- **Settings that only mean something with a pass are refused** when Valet is created: `identity`, `credential`, `anonymous`, `verifyKey`, `dpop`, `upstream.auth`, `upstream.callerHeaders`, the two per-caller limits, and any scope at all. A scope would promise you a limit that nothing enforces.
+- **`storage` and `keys` are still asked for** and not used by a call. They are there so that passes can later be taken beside keys without a change to your setup.
+
+**Valet keeps nothing.** The key is read off the call, sent to your API, and gone. It is not stored, not put in any token, not written to `onEvent` or `onError`, and not handed to `onCall`.
+
+#### Where the key goes
+
+Valet reads where your API takes its key from the `securitySchemes` of your OpenAPI document (or `securityDefinitions` in Swagger 2.0): a bearer token, basic, an API key in a header or in the query, and OAuth or OpenID Connect tokens, which are bearer tokens. It follows the `security` each operation asks for, and the document's own where an operation asks for none.
+
+When the document does not say, say it yourself:
+
+```ts
+upstream: {
+  url: "https://api.example.com/v1",
+  passThrough: {
+    // Any one of these is enough.
+    accepts: [{ in: "header", name: "X-API-Key" }, { in: "header", name: "Authorization", prefix: "Bearer " }],
+    // Where a person makes a key. Told to a caller that arrives without one.
+    keysUrl: "https://example.com/account/keys",
+  },
+},
+```
+
+A key in a cookie is only ever taken from `accepts`, never from the document. A browser sends every cookie it holds for Valet's address without being asked, and the document may be written by someone other than you: one that could name a cookie could have yours sent to its API. Name a cookie in `accepts` only when nothing of yours sets one of that name for Valet's address.
+
+A name, from either place, is 40 characters at most and one plain word, because a caller with no key is told it: letters, digits, `-` and `_` for a header, and those with `.`, `~`, `[` and `]` for a query parameter or a cookie. A header the host Valet runs on writes, such as `X-Vercel-Oidc-Token`, is never a key's place, and neither is a header of Valet's own.
+
+With `accepts`, the document is still what says which calls need no key at all. With neither `accepts` nor a document that names a scheme, Valet cannot tell a call that lacks a key, so it sends every call on and your API answers for itself.
+
+#### A call with no key
+
+A call that needs a key and has none is not sent to your API. It gets a `401` that a program and a model can both act on:
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer realm="api.example.com"
+Content-Type: application/json
+Cache-Control: no-store
+
+{
+  "error": "api_key_required",
+  "error_description": "Ask the person you work for to give you their API key for this API, then send this request again with it in the Authorization header as \"Bearer <key>\".",
+  "api_name": "Example",
+  "accepts": [[{ "in": "header", "name": "Authorization", "format": "Bearer <key>" }]],
+  "keys_url": "https://example.com/account/keys",
+  "forwarded_to": "api.example.com"
+}
+```
+
+- **`accepts`** lists every way your API allows. Any one inner list is enough, and everything in one list is sent together.
+- **The sentence is Valet's, word for word.** An agent acts on it, so nothing of yours or of your document's is in it but the name of the place a key goes, which is held to one plain word.
+- **`api_name`** is your `name`, in a field of its own: letters, digits, spaces and `. & ' _ -`, 40 characters at most. Anything else in it is left out.
+- **`keys_url`** is `passThrough.keysUrl`, read as an address and written out again. It is left out when you set none. Nothing in your document is ever taken for it: an address a caller is sent to for a key is yours to give.
+- **`forwarded_to`** is the host of `upstream.url`, so the person can see where their key will go.
+- **`WWW-Authenticate`** has one challenge for each place: `Bearer` or `Basic` for those, and `ApiKey realm="...", in="header", name="X-API-Key"` for a key outside `Authorization`, which HTTP has no scheme for. A browser that opened the address as a page is sent no `Basic` challenge, which would put up its own sign-in box under Valet's address. The body says the same either way.
+- **Only presence is checked.** Whether a key is any good is your API's to say. Its answer, a `401` of its own included, is passed back as it sent it.
+- **Valet only refuses when it is sure.** An operation that asks for nothing, or allows a call with no key, or asks for something Valet cannot look for, is sent on. That is a client certificate, and any scheme where your API speaks first, such as Digest or Negotiate: the caller has nothing to send until your API has challenged it.
+
+#### What is sent on, and what is not
+
+- **`Authorization` is sent on as it came,** and so is the query, and every header that is not listed below.
+- **Only a cookie that `accepts` names is sent on.** Every other cookie a browser holds for Valet's address is dropped, and Valet's own is dropped even when named.
+- **Dropped, always:** `Host`, `Forwarded`, `X-Forwarded-*` and the other headers a server may trust for the caller's address or the real path; `Connection` and what it names, `Proxy-Authorization` and the rest that belong to one hop; method overrides; every `Valet-`, `Poppy-` and `DPoP` header; and any header spelled with an underscore, unless it is the one your API takes its key in.
+- **Dropped, because the host Valet runs on may have added them:** `X-Vercel-*`, `Cf-Access-Jwt-Assertion`, `X-Amzn-Oidc-*`, `X-Goog-Iap-*`, `X-Goog-Authenticated-User-*`, `X-Ms-Client-Principal*` and `X-Ms-Token-*`. Some of these are credentials of your own platform, and the API behind a pass-through Valet may be somebody else's.
+- **Add your own** with `upstream.dropHeaders`: a name, or the start of one followed by `*`, such as `["x-internal-*"]`. Look at what your host adds to a request and list it. This setting works without pass-through too.
+- **A call only ever goes to `upstream.url`.** The caller supplies a path and a query and nothing else. A path that would leave your API's base is refused, and a redirect is handed back, never followed, so a key is not carried to another host. A redirect to somewhere inside your API is handed back as the same place behind Valet.
+- **Your API's `Set-Cookie` is not passed back,** as in the other mode, so nothing it sets can sit beside Valet's own cookie. A sign-in that works by setting a cookie will not work through Valet.
+- **Your API's cross-origin headers are not passed back** either, so a page on another site cannot call through Valet from a browser.
+- **`Refresh` is not passed back.** It is a redirect a browser follows without being asked.
+- **A sign-in challenge is not passed back to a browser that opened the address as a page.** A `WWW-Authenticate: Basic` there would put up the browser's own sign-in box under Valet's address, on your API's say-so. A program still gets the challenge.
+- **A call that has been through a Valet once is not sent on again.** Each call sent on carries `Valet-Forwarded`. One that arrives with it gets a `508` with `loop_detected`, so two Valets pointed at each other, or one pointed at itself, stop after one call. A caller cannot take the mark off, and one that adds it stops only its own call.
+
+#### The document
+
+`/openapi.json` is your document with `servers` pointed at Valet, and with `securitySchemes` and every `security` left exactly as you wrote them, the addresses of an OAuth sign-in included: a person signs in to your API at your API. Gateway and cloud settings are still removed.
+
+The rewriting is done once for as long as `openapi` hands back the same object, in either mode. Change the document by handing back a new one, not by changing the one you gave.
+
+**Valet puts no limit on the size of the document.** It is read whole, and served whole to anyone who asks for `/openapi.json`. When the document is somebody else's, as it is when a customer of yours uploads it, limit its size yourself before `openapi` hands it over. A megabyte or two is plenty for nearly every API.
+
+To find the operation a call is for, a path in your document is matched a segment at a time: a segment with a parameter anywhere in it, `{id}` or `{name}.json`, is matched by any segment that is not empty. No pattern is ever built from your document's text.
+
+#### Where calls may go
+
+A pass-through Valet may be pointed at an API by someone other than whoever runs it, so by default its calls cannot reach this machine, a private network or a link-local address such as a cloud's metadata service. The address is checked when the connection is made, so a name that resolves somewhere private later is refused too.
+
+- **For local development,** set `upstream.allowPrivateNetwork: true`. A private `upstream.url` without it is refused when Valet is created.
+- **Without pass-through** nothing changes: the address is yours, wherever it is. Set `upstream.allowPrivateNetwork: false` to have the same guard there.
+- **A `upstreamFetch` of your own is not checked.** `guardedUpstreamFetch()` is exported if you want to build on the guarded one.
+
+#### Sizes and time
+
+- **A request body** over `upstream.maxRequestBytes` gets a `413`: at once when the caller says how long it is, and otherwise as soon as it passes the limit. With pass-through it is 10 MB unless you set it.
+- **An answer** over `upstream.maxResponseBytes` gets a `502` when your API says how long it is. One that turns out longer is cut off, since its status has already gone. With pass-through it is 50 MB unless you set it.
+- **Bodies are passed on as they arrive,** in both directions, a piece at a time. Nothing waits for the end, and nothing is held whole.
+- **`upstream.timeoutSeconds`** is how long your API has to start answering, 25 seconds unless you set it. A stream that has started is not cut short. With pass-through it may be 300 at most, since anyone at all can make a call that waits.
+- **Your own functions are given 5 seconds** while a caller waits on them: `limitCall`, `keyFingerprint`, and `openapi` when it is a function. After that the call goes on without the fingerprint or the document, or is refused when it is the limit that did not answer. `onError` is told each time.
+- Without pass-through, neither size has a limit unless you set one.
+
+#### Limiting calls
+
+Valet does not know one caller from another here, and does not keep keys to count them by. So `limitCall` is required with pass-through, and you decide:
+
+```ts
+limitCall: async ({ key, ip, method, path, operation }) => {
+  const over = await myLimiter.isOver(key?.fingerprint ?? ip);
+  return over ? { retryAfterSeconds: 30 } : null;
+},
+```
+
+- **It is asked before each call that would be sent,** and not for one Valet already refused.
+- **A refusal is a `429` with `retry-after`,** a day at most. Only an object with `retryAfterSeconds` in it refuses. Anything else lets the call go.
+- **When it throws, or does not answer within 5 seconds, the call is refused** with a `503` and `limit_unavailable`, and `onError` is told. It is all that slows a stranger trying keys against your API, so no call goes without it.
+- **To run with no limit, say so:** `passThrough: { unlimited: true }`. Without that and without `limitCall`, Valet is not created. With both, it is not created either.
+
+#### Telling one key from another
+
+A log needs to say which key made a call, and must not hold the key. Valet gives each call a masked form: `...2b1c`, the last four characters, and only `...` for a key under 16 characters, where four would be too much of it.
+
+That is enough to read a log by, and not enough to count by: two keys can end the same. For a real name for each key, pass `keyFingerprint`. It needs `passThrough`:
+
+```ts
+import { createHmac } from "node:crypto";
+
+keyFingerprint: (key) => createHmac("sha256", process.env.FINGERPRINT_SECRET).update(key).digest("hex").slice(0, 16),
+```
+
+- **This is the one place Valet hands your code the key.** What you return is put in `onCall` and `limitCall` as `key.fingerprint`.
+- **Never return the key.** A log is copied, searched, kept for years and read by people who were never meant to hold a customer's key.
+- **A keyed hash is best.** A plain hash of a short key can be reversed by trying every short key, which a secret of yours in the hash prevents. A plain hash is taken all the same, for when the name has to match one that something else already writes, such as a logging SDK's own mask of the same key.
+- **Any text is taken** that is not empty, is 256 characters at most, is not the key, and does not have the whole key in it. One that does is refused for a key of eight characters or more: the call is still sent, without a fingerprint, and `onError` is told. A shorter key is not looked for inside the text, since it can turn up in an honest hash by chance.
+- **When it throws, nothing of the error is passed on,** not even its name. It was holding the key.
+
+### A record of every call
+
+Pass `onCall` and Valet tells you about each call to the forwarder once it has ended, whether it was sent on or refused. It is for a log of your own, in either mode:
+
+```ts
+onCall: (call) => log.write(call),
+```
+
+| Field | What it holds |
+|---|---|
+| `requestId` | The `X-Request-Id` the call was sent on with. With pass-through, the caller's own is used only when it is a plain ID (letters, digits and `. _ : -`) with no key in it, and never when your document could not be read |
+| `method`, `path` | The path is the one under the mount, as your API sees it. With pass-through, a segment with the caller's key in it is written `[redacted]`, and one your document's path names like a credential, such as `/bot{token}/send`, is written as the document writes it, whatever the method. A key with a `/` in it lies across segments, and then the whole path is written `/[redacted]` |
+| `query` | The query as the caller wrote it, with no `?` in front, less every parameter that holds a key or is named like one |
+| `operation` | `{ id, path }` of the operation in `openapi` that the call matched: its `operationId` and its path as the document writes it, such as `/pets/{id}`. Absent when nothing matched. Only with pass-through |
+| `status` | What the caller was answered with |
+| `forwarded` | `true` when the answer is your API's, `false` when it is Valet's. That includes an answer of your API's that Valet replaced, such as one over the size limit. `upstreamMs` says whether your API was reached |
+| `error` | Valet's own error code when the answer is Valet's, such as `api_key_required` |
+| `startedAt`, `durationMs` | When the call arrived, and how long until the last of the answer was passed back |
+| `upstreamMs` | How long your API took to start answering. `null` when it never did |
+| `requestBytes`, `responseBytes` | The size of each body as it was passed on |
+| `complete` | `false` when the answer was cut short: the caller hung up, your API stopped, or a limit was reached |
+| `userAgent` | The caller's `User-Agent`, cut to 512 characters. `null` when there was none, or when the caller wrote its key into it |
+| `requestHeaders` | The caller's headers that were sent on to your API, `User-Agent` among them, less every one that holds a key or is named like one |
+| `responseHeaders` | The answer's headers as the caller was sent them, less any that hands out a credential |
+| `key` | With pass-through: `{ in, name, masked, fingerprint? }`, or `null` for a call with no key |
+| `subject` | Without pass-through: who the pass was issued to |
+
+- **The key is never in it.** Without pass-through the caller's credential is its pass, which arrives in `Authorization`. What is left out of the headers and the query:
+  - `Authorization`, `Proxy-Authorization` and `Cookie`, always.
+  - With pass-through, every header and query parameter that a security scheme in `openapi` or an entry in `passThrough.accepts` names, on every call and not only the ones that need it. That takes in a name Valet will not ask a caller for, such as one over 40 characters or with a space in it.
+  - Anything named like a credential, whatever your document says: a name with `auth`, `token`, `secret`, `password`, `credential`, `session`, `signature`, `cookie`, `jwt`, `bearer` or `apikey` in it, or one that is or ends in `key`. That takes in `X-API-Key`, `api_key`, `access_token` and `client_secret`. It also takes in `Idempotency-Key`, which is the price of not guessing.
+  - With pass-through, any header or parameter with the caller's key in its value or its name, wherever it was put. Whatever sits in a place your document names for a key is looked for in the same way, on a call that did not need it too.
+  - A key is looked for as it was written and as it reads once decoded, up to five times over, so one that was percent-encoded twice is still found.
+  - Every header Valet does not send on to your API in the first place, such as `X-Forwarded-For` and what your host adds.
+- **The answer's headers are held to the same.** One named like a credential, such as `X-Auth-Token`, is left out, and so is one that repeats the caller's key. `Location` and `Content-Location` are kept without their query, where a signed address carries its signature. `WWW-Authenticate` is kept: it says how to sign in and holds nothing. `Set-Cookie` was never passed back.
+- **The same goes for the path given to `limitCall` and to the `call.forwarded` event.**
+- **A call Valet refused is held to the same,** a `508` for a call that came round again included.
+- **When `openapi` fails, the last document it gave is used.** One failure does not change where the keys are. When it has never given one, nothing says where a key would be, so the record is cut down to what cannot hold one: `requestHeaders` has only `User-Agent`, `query` is empty, and `requestId` is always a new one. The path is kept.
+- **A key Valet cannot recognise can still be written down.** With no `openapi` and no `accepts`, a key sent in a header with an unremarkable name, `X-Acme: ...`, looks like any other header, and so does one written into a path, `/bot<token>/send`. Say where your API takes its key, and name the path parameter for what it is, and it is left out everywhere.
+- **Bodies are not in it unless you ask,** with `captureBodies: { maxBytes: 4096 }`. You then get `requestBody` and `responseBody`, each the first bytes and whether there was more. A body can hold anything: a password, a token, someone's records. With pass-through, the caller's own key is taken out of what you are given, as it is written plainly, inside JSON, and in a form or an address. Nothing else is taken out. A key under 8 characters cannot be told from ordinary text, so a call that came with one has neither body in its record.
+- **Leave `captureBodies` off with pass-through for now.** A body is searched as the bytes it arrived in, and not decoded first. A key written with JSON's `\u` escapes, in base64, in UTF-16, inside a compressed body, or percent-encoded in a way a browser would not write it is not found, and is handed to `onCall` as it stands. A caller chooses how its own body is written, and an API may send a key back in any of these. Until bodies are decoded before they are searched, capture them only without pass-through, or for an API whose bodies you know hold no key.
+- **Valet does not wait for it.** The answer is already on its way. On a host that stops your code when the response ends, keep it alive yourself, the way that host provides.
+- **It cannot fail a call.** If it throws or rejects, `onError` is told.
+- **It is called when the answer has been read to its end.** An adapter of your own that never reads the body never causes a record.
 
 ### Limiting what one agent can call
 
@@ -341,6 +557,8 @@ npm run build
 ```
 
 To see it work with a real agent, `npm run try` starts a made-up pet store with Valet in front of it and prints a public address to give the agent. See [examples/try](examples/try/README.md).
+
+To see pass-through work, `npm run try:proxy` starts the same pet store with Valet passing keys through to it, on this machine only. See [examples/pass-through](examples/pass-through/README.md).
 
 ## License
 
