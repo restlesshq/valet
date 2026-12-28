@@ -75,8 +75,9 @@ export async function verifyPastedKey(
 }
 
 /** True when each person supplies their own key, which is the case unless the owner supplies one. */
-export function usesPastedKeys(ctx: Pick<Context, "upstream" | "credential">): boolean {
-  return ctx.upstream !== null && ctx.credential === null;
+export function usesPastedKeys(ctx: Pick<Context, "upstream" | "credential" | "passThrough">): boolean {
+  // A key that is passed through is the caller's, sent with each call. Nobody pastes one to keep.
+  return ctx.upstream !== null && ctx.credential === null && ctx.passThrough === null;
 }
 
 /** Encrypt a person's API key and keep it. The owner ID is bound in, so a row cannot be moved. */

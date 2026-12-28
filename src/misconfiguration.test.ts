@@ -164,6 +164,109 @@ describe("a config that is wrong is refused when Valet is created", () => {
   });
 });
 
+describe("a mount, a pass-through or a call hook that is wrong is refused when Valet is created", () => {
+  const PASS = { ...UPSTREAM, passThrough: true };
+  const passing = (wrong: Record<string, unknown>) => broken({ scopes: [], upstream: PASS, ...wrong });
+
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ["a mount with no leading slash", { upstream: { ...UPSTREAM, mount: "proxy" } }, /upstream\.mount must be "\/" or a path such as "\/api"/],
+    ["a mount that ends in a slash", { upstream: { ...UPSTREAM, mount: "/proxy/" } }, /upstream\.mount must be/],
+    ["a mount with a step up in it", { upstream: { ...UPSTREAM, mount: "/a/../b" } }, /upstream\.mount must be/],
+    ["a mount with a query", { upstream: { ...UPSTREAM, mount: "/a?b" } }, /upstream\.mount must be/],
+    ["a mount that is not text", { upstream: { ...UPSTREAM, mount: 7 } }, /upstream\.mount must be text/],
+    ["a mount over Valet's token endpoint", { upstream: { ...UPSTREAM, mount: "/oauth" } }, /upstream\.mount is \/oauth, which would take \/oauth\/authorize away from Valet/],
+    ["a mount over Valet's discovery files", { upstream: { ...UPSTREAM, mount: "/.well-known" } }, /upstream\.mount must be/],
+    ["a mount over the claim page", { upstream: { ...UPSTREAM, mount: "/claim" } }, /would take \/claim away from Valet/],
+    ["an upstream under a mount of its own", { upstream: { url: `${ISSUER}/proxy/v1`, mount: "/proxy" } }, /Valet's own address/],
+    ["an upstream on Valet's own host, mounted at the root", { upstream: { url: `${ISSUER}/v1`, mount: "/" } }, /Valet's own address/],
+    ["a misspelled passThrough", { upstream: { ...UPSTREAM, passthrough: true } }, /upstream\.passthrough is not a setting. Did you mean passThrough\?/],
+    ["passThrough given as the text false", { scopes: [], upstream: { ...UPSTREAM, passThrough: "false" } }, /upstream\.passThrough must be true, or an object of its settings. It was a string/],
+    ["a misspelled accepts", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accept: [] } } }, /upstream\.passThrough\.accept is not a setting. Did you mean accepts\?/],
+    ["accepts left empty", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [] } } }, /accepts is empty/],
+    ["a key in a place that is not one", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "body", name: "key" }] } } }, /accepts\[0\]\.in must be "header", "query" or "cookie"/],
+    ["a key in a header that is not a name", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X Key" }] } } }, /accepts\[0\]\.name is not a valid header name/],
+    ["a key in the Host header", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "Host" }] } } }, /name is Host, which Valet never sends on/],
+    ["a key in a header that names the caller's address", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X_Forwarded_For" }] } } }, /which Valet never sends on/],
+    ["a key in the Cookie header as a whole", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "Cookie" }] } } }, /which Valet never sends on/],
+    ["a prefix on a key in the query", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "query", name: "key", prefix: "Bearer " }] } } }, /prefix is only for a key in a header/],
+    ["a prefix that could start a header of its own", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "Authorization", prefix: "Bearer\r\nX: " }] } } }, /prefix must be one word and a space/],
+    ["a page for keys that is not https", { scopes: [], upstream: { ...UPSTREAM, passThrough: { keysUrl: "http://petstore.example/keys" } } }, /keysUrl must be an https URL/],
+    ["a page for keys that is not a URL", { scopes: [], upstream: { ...UPSTREAM, passThrough: { keysUrl: "javascript:alert(1)" } } }, /keysUrl must be an http or https URL/],
+    ["dropHeaders as one name", { upstream: { ...UPSTREAM, dropHeaders: "x-vercel-*" } }, /upstream\.dropHeaders must be a list/],
+    ["dropHeaders that would drop everything", { upstream: { ...UPSTREAM, dropHeaders: ["*"] } }, /dropHeaders has "\*"/],
+    ["dropHeaders with a star in the middle", { upstream: { ...UPSTREAM, dropHeaders: ["x-*-id"] } }, /Each entry is a header name, or the start of one/],
+    ["a size limit that is not a whole number", { upstream: { ...UPSTREAM, maxRequestBytes: 1.5 } }, /upstream\.maxRequestBytes must be a whole number/],
+    ["a size limit of nothing", { upstream: { ...UPSTREAM, maxResponseBytes: 0 } }, /upstream\.maxResponseBytes must be a whole number of at least 1/],
+    ["allowPrivateNetwork given as text", { upstream: { ...UPSTREAM, allowPrivateNetwork: "yes" } }, /upstream\.allowPrivateNetwork must be true or false/],
+    ["allowPrivateNetwork beside a fetch of the owner's own", { upstream: { ...UPSTREAM, allowPrivateNetwork: false }, credential: async () => "k", upstreamFetch: fetch }, /allowPrivateNetwork is set with upstreamFetch/],
+    ["a call hook that is not a function", { upstream: UPSTREAM, onCall: "log" }, /onCall must be a function. It was a string/],
+    ["a call hook with nothing to forward", { onCall: () => {} }, /onCall is set, but there is no upstream/],
+    ["bodies asked for with nobody to hand them to", { upstream: UPSTREAM, captureBodies: { maxBytes: 1024 } }, /captureBodies is set, but there is no onCall/],
+    ["bodies asked for with no size", { upstream: UPSTREAM, onCall: () => {}, captureBodies: {} }, /captureBodies\.maxBytes must be a whole number/],
+    ["bodies asked for whole", { upstream: UPSTREAM, onCall: () => {}, captureBodies: { maxBytes: 50_000_000 } }, /captureBodies\.maxBytes may be 1048576 at most/],
+    ["bodies asked for with true", { upstream: UPSTREAM, onCall: () => {}, captureBodies: true }, /captureBodies must be an object/],
+    ["a fingerprint with no key passed through", { upstream: UPSTREAM, keyFingerprint: () => "x" }, /keyFingerprint is set, but upstream\.passThrough is not/],
+    ["a call limit with no key passed through", { upstream: UPSTREAM, limitCall: async () => null }, /limitCall is set, but upstream\.passThrough is not/],
+  ])("%s", (_name, wrong, message) => {
+    expect(broken(wrong)).toThrow(message);
+  });
+
+  // With pass-through there is no pass and nobody signs in. Each of these would be set and never used.
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ["scopes, which nothing would check", { scopes: SCOPES }, /scopes must be an empty list with upstream\.passThrough/],
+    ["a sign-in", { identity: testIdentity }, /identity is set with upstream\.passThrough/],
+    ["a key of the owner's own", { credential: async () => "k" }, /credential is set with upstream\.passThrough/],
+    ["a key check", { verifyKey: async () => true }, /verifyKey is set with upstream\.passThrough/],
+    ["a header for the owner's key", { upstream: { ...PASS, auth: { header: "x-api-key" } } }, /upstream\.auth is set with upstream\.passThrough.*accepts/],
+    ["headers that name the caller", { upstream: { ...PASS, callerHeaders: true } }, /upstream\.callerHeaders is set with upstream\.passThrough/],
+    ["passes bound to a key", { dpop: true }, /dpop is set with upstream\.passThrough/],
+    ["a limit counted by pass", { limits: { callsPerMinutePerCaller: 60 } }, /limits\.callsPerMinutePerCaller is set with upstream\.passThrough.*limitCall/],
+    ["an API on this machine", { upstream: { url: "http://localhost:3000", passThrough: true } }, /on this machine or a private network \(localhost\).*allowPrivateNetwork/],
+    ["an API on a private address", { upstream: { url: "https://10.0.0.5/v1", passThrough: true } }, /on this machine or a private network \(10\.0\.0\.5\)/],
+    ["an API at the cloud's own metadata address", { upstream: { url: "http://169.254.169.254", passThrough: true, allowInsecure: true } }, /on this machine or a private network/],
+    ["an API on an IPv6 address of this machine", { upstream: { url: "https://[::1]:8443", passThrough: true } }, /on this machine or a private network/],
+    ["an API under a name kept for private networks", { upstream: { url: "https://api.internal/v1", passThrough: true } }, /on this machine or a private network/],
+  ])("pass-through with %s", (_name, wrong, message) => {
+    expect(passing(wrong)).toThrow(message);
+  });
+
+  it("takes pass-through with every setting spelled right", () => {
+    expect(
+      passing({
+        upstream: {
+          ...UPSTREAM,
+          mount: "/",
+          passThrough: { accepts: [{ in: "header", name: "Authorization", prefix: "Bearer " }, { in: "header", name: "X_Api_Key" }, { in: "query", name: "api_key" }, { in: "cookie", name: "session" }], keysUrl: "https://acme.test/keys" },
+          dropHeaders: ["x-vercel-*", "X-Internal"],
+          maxRequestBytes: 1_000_000,
+          maxResponseBytes: 5_000_000,
+          timeoutSeconds: 10,
+        },
+        openapi: { openapi: "3.1.0", paths: {} },
+        onCall: () => {},
+        captureBodies: { maxBytes: 4096 },
+        keyFingerprint: () => "fp",
+        limitCall: async () => null,
+      }),
+    ).not.toThrow();
+    // On this machine only once the owner says so, or sends the calls with a fetch of their own.
+    expect(passing({ upstream: { url: "http://localhost:3000", passThrough: true, allowPrivateNetwork: true } })).not.toThrow();
+    expect(passing({ upstream: { url: "http://localhost:3000", passThrough: true }, upstreamFetch: fetch })).not.toThrow();
+    // Switched off is the same as left out.
+    expect(broken({ upstream: { ...UPSTREAM, passThrough: false } })).not.toThrow();
+  });
+
+  it("leaves a Valet with no upstream exactly as it was", async () => {
+    const valet = createValet({ ...good(), selfCheck: false });
+    for (const path of ["/api", "/api/projects", "/projects"]) {
+      const response = await valet.handle(new Request(`${ISSUER}${path}`, { headers: { authorization: "Bearer sk_someones_key" } }));
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ error: "not_found" });
+    }
+    expect((await valet.handle(new Request(`${ISSUER}/.well-known/oauth-authorization-server`))).status).toBe(200);
+  });
+});
+
 describe("keys that are wrong are refused when they are made", () => {
   const wrong = (options: unknown) => () => localKeys(options as never);
 

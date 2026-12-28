@@ -27,6 +27,7 @@ export async function hasListedApi(ctx: Context): Promise<boolean> {
 /** Why a Personal Agent cannot find this server, in words for its owner, or null when it can.
  *  Nothing here is secret: it is what anyone would work out from the 404. */
 export async function poppyUnavailable(ctx: Context): Promise<string | null> {
+  if (ctx.passThrough) return "This server passes each caller's own API key on to the API. Nobody signs in here, so there is nothing for a personal agent to find.";
   if (!ctx.canSignIn) return "Nobody can approve a personal agent here: there is no sign-in, and no way for a person to paste their own API key.";
   if (ctx.basePath !== "") {
     return "This server is mounted under a path. poppy.json speaks for a whole hostname, so a personal agent only looks for it at the root.";
@@ -107,16 +108,17 @@ function cleanLinks(links: unknown): void {
 }
 
 /** Remove `servers` from a path item, its operations, and whatever they nest. */
-function cleanPathItem(item: Json): void {
+function cleanPathItem(item: Json, ownSecurity: boolean): void {
   delete item.servers;
   for (const operation of each(item)) {
     delete operation.servers;
     // Through Valet every call needs a pass, whatever the API itself asks of that one operation.
-    delete operation.security;
+    // With pass-through there is no pass, and what the API asks is what the caller must send.
+    if (!ownSecurity) delete operation.security;
     // Swagger 2.0 lets one operation name its own scheme, which could be plain http.
     delete operation.schemes;
     for (const response of each(operation.responses)) cleanLinks(response.links);
-    for (const callback of each(operation.callbacks)) each(callback).forEach(cleanPathItem);
+    for (const callback of each(operation.callbacks)) each(callback).forEach((nested) => cleanPathItem(nested, ownSecurity));
   }
 }
 
@@ -128,8 +130,8 @@ const NAMES_NOT_EXTENSIONS = new Set(["properties", "headers", "example", "examp
 const MAX_DEPTH = 64;
 
 /** Walk the whole document: drop private extensions, and point every mention of the API's own address at Valet. */
-function scrub(value: unknown, upstream: string, forwarder: string, depth = 0, under = ""): unknown {
-  if (typeof value === "string") return value.split(upstream).join(forwarder);
+function scrub(value: unknown, upstream: string | null, forwarder: string, depth = 0, under = ""): unknown {
+  if (typeof value === "string") return upstream === null ? value : value.split(upstream).join(forwarder);
   if (depth > MAX_DEPTH || !value || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((entry) => scrub(entry, upstream, forwarder, depth + 1, under));
   const keepAll = NAMES_NOT_EXTENSIONS.has(under);
@@ -140,33 +142,50 @@ function scrub(value: unknown, upstream: string, forwarder: string, depth = 0, u
   return out;
 }
 
-/** The owner's OpenAPI document as an agent should see it: every address is Valet's, and the way in is a pass. */
+/** The owner's OpenAPI document as an agent should see it: every address is Valet's, and the way in is a pass.
+ *  With pass-through the way in stays the API's own, since its own key is what a caller sends. */
 export async function forwardedOpenApi(ctx: Context): Promise<Json | null> {
-  if (!ctx.openapi || !ctx.upstream) return null;
-  const forwarder = new URL(`${ctx.issuer}/api`);
+  if (!ctx.openapi || !ctx.upstream || !ctx.forwarder) return null;
+  const forwarder = new URL(ctx.forwarder);
   const upstream = ctx.upstream.url.replace(/\/$/, "");
-  const document = scrub(structuredClone(await ctx.openapi()), upstream, forwarder.toString()) as Json;
+  const source = await ctx.openapi();
+  const document = scrub(structuredClone(source), upstream, ctx.forwarder) as Json;
+  const swagger = typeof document.openapi !== "string" && typeof document.swagger === "string";
+  const ownSecurity = ctx.passThrough !== null;
 
-  // The API's own ways of signing in do not work here, and may name its own token addresses.
-  if (typeof document.openapi !== "string" && typeof document.swagger === "string") {
+  if (swagger) {
     // Swagger 2.0 names its server in three fields instead of `servers`.
     document.host = forwarder.host;
     document.basePath = forwarder.pathname;
     document.schemes = [forwarder.protocol.replace(":", "")];
-    document.securityDefinitions = { valet: { type: "apiKey", in: "header", name: "Authorization" } };
   } else {
-    document.servers = [{ url: forwarder.toString() }];
+    document.servers = [{ url: ctx.forwarder }];
+  }
+
+  if (ownSecurity) {
+    // Where a caller gets a token is the API's own business, at the API's own address: a sign-in
+    // page sent through Valet would not work. So the schemes are the owner's, addresses and all.
+    const schemes = (given: unknown) => scrub(structuredClone(given), null, ctx.forwarder!);
+    if (swagger && isObject(source.securityDefinitions)) document.securityDefinitions = schemes(source.securityDefinitions);
+    const own = isObject(source.components) ? source.components.securitySchemes : undefined;
+    if (!swagger && isObject(own) && isObject(document.components)) document.components.securitySchemes = schemes(own);
+  } else if (swagger) {
+    // The API's own ways of signing in do not work here, and may name its own token addresses.
+    document.securityDefinitions = { valet: { type: "apiKey", in: "header", name: "Authorization" } };
+    document.security = [{ valet: [] }];
+  } else {
     const components = isObject(document.components) ? document.components : (document.components = {} as Json);
     (components as Json).securitySchemes = { valet: signInScheme(ctx) };
+    document.security = [{ valet: [] }];
   }
-  document.security = [{ valet: [] }];
 
-  each(document.paths).forEach(cleanPathItem);
+  const clean = (item: Json) => cleanPathItem(item, ownSecurity);
+  each(document.paths).forEach(clean);
   if (ctx.canSignIn && typeof document.openapi === "string") nameScopes(ctx, document.paths);
-  each(document.webhooks).forEach(cleanPathItem);
+  each(document.webhooks).forEach(clean);
   const components = isObject(document.components) ? document.components : {};
-  each(components.pathItems).forEach(cleanPathItem);
-  for (const callback of each(components.callbacks)) each(callback).forEach(cleanPathItem);
+  each(components.pathItems).forEach(clean);
+  for (const callback of each(components.callbacks)) each(callback).forEach(clean);
   for (const response of each(components.responses)) cleanLinks(response.links);
   cleanLinks(components.links);
   return document;

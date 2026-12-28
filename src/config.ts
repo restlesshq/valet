@@ -5,7 +5,8 @@ import { createKeyCache, guardedKeyFetch } from "./jwt/issuerKeys.js";
 import type { Keys } from "./keys.js";
 import type { FetchAgentJson } from "./poppy/agentIdentity.js";
 import { createAgentFetcher } from "./poppy/fetchAgentDocument.js";
-import { checkedApiKeys, checkedCredential, checkedIdentity, checkedOpenApi, checkedVerifyKey } from "./plugins.js";
+import { defaultUpstreamFetch } from "./forward/upstreamFetch.js";
+import { checkedApiKeys, checkedCredential, checkedIdentity, checkedKeyFingerprint, checkedOpenApi, checkedVerifyKey } from "./plugins.js";
 import { scopedStorage } from "./scopedStorage.js";
 import type { RegistrationKind, Storage } from "./storage.js";
 import type { Principal } from "./token/accessToken.js";
@@ -42,7 +43,119 @@ export interface Upstream {
    *  by an agent are always dropped, but the API can only believe them on a call that came through
    *  Valet: it must be reachable through Valet alone, or check the credential Valet sends. */
   callerHeaders?: boolean;
+  /** The path under the issuer that calls to your API arrive at. `/api` unless set. `/` takes
+   *  every path that is not one of Valet's own, so the API is served from the issuer itself. */
+  mount?: string;
+  /** Pass each caller's own API key through to your API, and issue no pass. See `PassThrough`. */
+  passThrough?: boolean | PassThrough;
+  /** Whether a call may go to this machine or a private network, checked as the connection is made.
+   *  Left out: false with `passThrough`, true without. Not for use with your own `upstreamFetch`. */
+  allowPrivateNetwork?: boolean;
+  /** Request headers that are never sent on, beside the ones Valet always drops: a name, or the
+   *  start of one followed by `*`. List what your own host adds to a request, such as `x-vercel-*`. */
+  dropHeaders?: string[];
+  /** The largest request body sent on, in bytes. With `passThrough` it is 10 MB unless set.
+   *  Without, there is no limit unless set. */
+  maxRequestBytes?: number;
+  /** The largest answer passed back, in bytes. With `passThrough` it is 50 MB unless set.
+   *  Without, there is no limit unless set. */
+  maxResponseBytes?: number;
 }
+
+/** One place an API takes a key. A `prefix` is the scheme word in front of it, such as "Bearer ". */
+export type KeyPlace =
+  | { in: "header"; name: string; prefix?: string }
+  | { in: "query"; name: string }
+  | { in: "cookie"; name: string };
+
+/** Pass-through: a caller sends the API's own key, and Valet sends it on unchanged and keeps nothing.
+ *  No pass is issued or taken, so there is no sign-in, and your API alone decides what a key may do. */
+export interface PassThrough {
+  /** The places your API takes a key. Any one is enough. Left out, they are read from `openapi`.
+   *  With neither, Valet cannot tell a call that lacks a key, and sends every call on. */
+  accepts?: KeyPlace[];
+  /** Where a person makes a key. Told to a caller that arrives without one. */
+  keysUrl?: string;
+}
+
+/** The key a call arrived with, as it may be written down. The key itself is never here. */
+export interface CallerKey {
+  in: "header" | "query" | "cookie";
+  /** The header, query parameter or cookie it arrived in. */
+  name: string;
+  /** The last four characters after "...", or only "..." for a key under 16 characters. */
+  masked: string;
+  /** What your `keyFingerprint` returned for this key. */
+  fingerprint?: string;
+}
+
+/** The start of a body, handed to `onCall` when `captureBodies` is set. */
+export interface CapturedBody {
+  bytes: Uint8Array;
+  /** True when the body was longer than what was kept. */
+  truncated: boolean;
+}
+
+/** One call to the forwarder from start to end, handed to `onCall`. */
+export interface CallRecord {
+  /** The `X-Request-Id` the call was sent on with, or would have been. */
+  requestId: string;
+  method: string;
+  /** The path under the mount, as your API sees it. */
+  path: string;
+  /** The query as the caller wrote it, with no "?" in front, less every parameter that holds a key
+   *  or is named like one. Empty when there was none. */
+  query: string;
+  /** The operation in `openapi` this call matched: its path as the document writes it, and its
+   *  `operationId` if it has one. Absent with no document, or when nothing in it matched. */
+  operation?: { id?: string; path: string };
+  /** What the caller was answered with. */
+  status: number;
+  /** True when your API answered. False when Valet did: a refusal, a limit, or an API out of reach. */
+  forwarded: boolean;
+  /** Valet's own error code, when the answer's body is Valet's. */
+  error?: string;
+  startedAt: Date;
+  /** How long your API took to start answering, in milliseconds. Null when it never did. */
+  upstreamMs: number | null;
+  /** From the call arriving to the last byte of the answer being passed back. */
+  durationMs: number;
+  /** The size of the body sent on to your API. */
+  requestBytes: number;
+  /** The size of the body passed back to the caller. */
+  responseBytes: number;
+  /** False when the answer was cut short: the caller hung up, the API stopped, or a limit was reached. */
+  complete: boolean;
+  /** The caller's `User-Agent`, cut to 512 characters. */
+  userAgent: string | null;
+  /** The caller's headers that were sent on to your API, less every one that holds a key or is
+   *  named like one: `Authorization`, `Cookie`, `X-API-Key` and whatever your document names. */
+  requestHeaders: Record<string, string>;
+  /** The answer's headers as the caller was sent them, less any that hands out a credential. */
+  responseHeaders: Record<string, string>;
+  /** With `passThrough`: the key the call arrived with, masked. Null when it had none. */
+  key: CallerKey | null;
+  /** Without `passThrough`: who the pass was issued to. Absent when no good pass arrived. */
+  subject?: string;
+  /** Only with `captureBodies`. */
+  requestBody?: CapturedBody;
+  responseBody?: CapturedBody;
+}
+
+/** A pass-through call about to be sent, handed to `limitCall`. */
+export interface CallAttempt {
+  requestId: string;
+  method: string;
+  path: string;
+  operation?: { id?: string; path: string };
+  userAgent: string | null;
+  key: CallerKey | null;
+  /** The caller's address, as `clientIp` reports it. */
+  ip?: string;
+}
+
+/** Resolves to how long the caller must wait, or to nothing when the call may be sent. */
+export type CallLimiter = (attempt: CallAttempt) => Promise<{ retryAfterSeconds: number } | null | undefined | void>;
 
 /** Who a call is for, handed to the function that supplies the API's credential. */
 export interface CredentialRequest {
@@ -212,8 +325,21 @@ export interface ValetConfig {
   dpop?: boolean;
   /** Your OpenAPI document. Agents are given a copy whose `servers` is Valet. */
   openapi?: OpenApiDocument | (() => Promise<OpenApiDocument>);
-  /** Sends the forwarded call. Pass a guarded fetch when you do not choose the upstream yourself. */
+  /** Sends the forwarded call, in place of Valet's own fetch. Yours then decides where a call may
+   *  go: with `passThrough` the default refuses private addresses, and one given here is not checked. */
   upstreamFetch?: typeof fetch;
+  /** Told of every call to the forwarder once it has ended, sent on or refused. For a log of
+   *  your own. Valet does not wait for it, and a call is never held up or failed by it. */
+  onCall?: (call: CallRecord) => void | Promise<void>;
+  /** Hand `onCall` the first bytes of each request and answer body. Off unless set, because a
+   *  body can hold anything: a password, a token, someone's records. */
+  captureBodies?: { maxBytes: number };
+  /** With `passThrough`: names a caller's key for a log. The one place your code is handed the key.
+   *  Never return the key. A keyed hash is best: a plain hash of a short key can be reversed. */
+  keyFingerprint?: (key: string) => string | Promise<string>;
+  /** With `passThrough`: asked before each call is sent, so you can cap calls for one key, one
+   *  address or the whole API. If it throws, the call is sent and `onError` is told. */
+  limitCall?: CallLimiter;
   lifetimes?: Partial<Lifetimes>;
   limits?: Partial<Limits>;
   /** The caller's address, for per-address limits. Defaults to what the built-in adapters report.
@@ -266,6 +392,10 @@ const DEFAULT_LIMITS: Limits = {
   keyChecksPerMinute: 60,
 };
 
+// With pass-through the caller is anyone at all, so a body has a size it may not pass.
+const PASS_THROUGH_MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+const PASS_THROUGH_MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
+
 // These have no default. Left out, nothing is counted and no call is ever refused for them.
 const OPTIONAL_LIMITS = ["callsPerMinutePerCaller", "writesPerDayPerCaller"] as const satisfies readonly (keyof Limits)[];
 
@@ -289,6 +419,20 @@ export interface Context {
   dpop: boolean;
   anonymousScopes: string[] | null;
   upstream: Upstream | null;
+  /** Where under the issuer's path the forwarder is, with no trailing slash. Empty at the root. */
+  mount: string;
+  /** The forwarder's public address: the issuer and the mount. Null with no upstream. */
+  forwarder: string | null;
+  /** Set when each caller's own key is passed through. `accepts` is null when the owner named none. */
+  passThrough: { accepts: KeyPlace[] | null; keysUrl: string | null } | null;
+  /** Checks a request header's lower-cased name against `upstream.dropHeaders`. */
+  isOwnerDroppedHeader: (name: string) => boolean;
+  maxRequestBytes: number | null;
+  maxResponseBytes: number | null;
+  onCall: ((call: CallRecord) => void | Promise<void>) | null;
+  captureBytes: number | null;
+  keyFingerprint: ((key: string) => Promise<string>) | null;
+  limitCall: CallLimiter | null;
   credential: CredentialSource | null;
   apiKeys: ApiKeys | null;
   verifyKey: KeyVerifier | null;
@@ -335,7 +479,12 @@ export function createContext(config: ValetConfig): Context {
   const scopeNames = new Set(config.scopes.map((scope) => scope.name));
   const anonymousScopes = config.anonymous?.scopes ?? null;
   const openapi = config.openapi;
-  const keySignIn = !config.identity && !!config.upstream && !config.credential;
+  const upstream = config.upstream ?? null;
+  const passThrough = upstream?.passThrough ? (upstream.passThrough === true ? {} : upstream.passThrough) : null;
+  // A passed-through key is the caller's own, so there is nobody to sign in and no pass to issue.
+  const keySignIn = !config.identity && !!upstream && !config.credential && !passThrough;
+  const mount = upstream ? (upstream.mount ?? "/api").replace(/\/$/, "") : "";
+  const dropped = (upstream?.dropHeaders ?? []).map((name) => name.toLowerCase());
   const lifetimes = settings("lifetimes", DEFAULT_LIFETIMES, config.lifetimes);
   const limits = settings("limits", DEFAULT_LIMITS, config.limits, OPTIONAL_LIMITS);
   for (const [name, value] of Object.entries(limits)) wholeNumber(`limits.${name}`, value);
@@ -369,12 +518,22 @@ export function createContext(config: ValetConfig): Context {
     canSignIn: keySignIn || !!config.identity,
     dpop: (keySignIn || !!config.identity) && (config.dpop ?? !!config.upstream),
     anonymousScopes,
-    upstream: config.upstream ?? null,
+    upstream,
+    mount,
+    forwarder: upstream ? `${config.issuer}${mount}` : null,
+    passThrough: passThrough ? { accepts: passThrough.accepts ?? null, keysUrl: passThrough.keysUrl ?? null } : null,
+    isOwnerDroppedHeader: (name) => dropped.some((entry) => (entry.endsWith("*") ? name.startsWith(entry.slice(0, -1)) : name === entry)),
+    maxRequestBytes: upstream?.maxRequestBytes ?? (passThrough ? PASS_THROUGH_MAX_REQUEST_BYTES : null),
+    maxResponseBytes: upstream?.maxResponseBytes ?? (passThrough ? PASS_THROUGH_MAX_RESPONSE_BYTES : null),
+    onCall: config.onCall ?? null,
+    captureBytes: config.captureBodies?.maxBytes ?? null,
+    keyFingerprint: config.keyFingerprint ? checkedKeyFingerprint(config.keyFingerprint) : null,
+    limitCall: config.limitCall ?? null,
     credential: config.credential ? checkedCredential(config.credential) : null,
     apiKeys: config.apiKeys ? checkedApiKeys(config.apiKeys) : null,
     verifyKey: config.verifyKey ? checkedVerifyKey(config.verifyKey) : null,
     openapi: openapi ? checkedOpenApi(openapi) : null,
-    upstreamFetch: config.upstreamFetch ?? ((input, init) => fetch(input, init)),
+    upstreamFetch: config.upstreamFetch ?? defaultUpstreamFetch(upstream, !!passThrough),
     lifetimes,
     limits,
     clientIp: config.clientIp ?? adapterClientIp,

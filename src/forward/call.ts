@@ -1,0 +1,98 @@
+import type { CallRecord, Context } from "../config.js";
+import { errorOf } from "../http.js";
+import { forward } from "./forwarder.js";
+import { passThrough } from "./passThrough.js";
+import { recordedQuery, recordedRequestHeaders, recordedResponseHeaders } from "./record.js";
+import { Capture, newCall } from "./relay.js";
+
+/** Hand the owner the record of one call. Once, and never in the way of the answer. */
+function tell(ctx: Context, record: CallRecord): void {
+  try {
+    void Promise.resolve(ctx.onCall!(record)).catch(ctx.onError);
+  } catch (error) {
+    ctx.onError(error);
+  }
+}
+
+/** One call to the forwarder, in either mode. With `onCall` set, the answer is counted as it is
+ *  passed back, and the owner is told when the last of it has gone or the caller has hung up. */
+export async function forwardCall(ctx: Context, request: Request, path: string): Promise<Response> {
+  const call = newCall(ctx, request);
+  const run = ctx.passThrough ? passThrough : forward;
+  if (!ctx.onCall) return run(ctx, request, path, call);
+
+  const method = request.method.toUpperCase();
+  const userAgent = request.headers.get("user-agent")?.slice(0, 512) ?? null;
+  const captured = ctx.captureBytes === null ? null : new Capture(ctx.captureBytes, () => call.secrets);
+  let told = false;
+  let answered = new Headers();
+  const finish = (status: number, error: string | undefined, responseBytes: number, complete: boolean) => {
+    if (told) return;
+    told = true;
+    tell(ctx, {
+      requestId: call.requestId,
+      method,
+      path: path || "/",
+      query: recordedQuery(request, call),
+      ...(call.operation ? { operation: call.operation } : {}),
+      status,
+      forwarded: call.upstreamMs !== null,
+      ...(error === undefined ? {} : { error }),
+      startedAt: new Date(call.startedAt),
+      upstreamMs: call.upstreamMs,
+      durationMs: Date.now() - call.startedAt,
+      requestBytes: call.requestBytes,
+      responseBytes,
+      complete,
+      userAgent,
+      requestHeaders: recordedRequestHeaders(ctx, request, call),
+      responseHeaders: recordedResponseHeaders(answered, call),
+      key: call.key,
+      ...(call.subject === undefined ? {} : { subject: call.subject }),
+      ...(call.requestBody ? { requestBody: call.requestBody.result() } : {}),
+      ...(captured ? { responseBody: captured.result() } : {}),
+    });
+  };
+
+  let response: Response;
+  try {
+    response = await run(ctx, request, path, call);
+  } catch (error) {
+    // The caller is about to be answered 500. The owner's log should hold the call all the same.
+    finish(500, "server_error", 0, false);
+    throw error;
+  }
+  const error = errorOf(response);
+  answered = response.headers;
+  if (!response.body) {
+    finish(response.status, error, 0, true);
+    return response;
+  }
+
+  // Read and handed on one piece at a time, so the answer is neither held back nor held whole.
+  const reader = response.body.getReader();
+  let size = 0;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          finish(response.status, error, size, true);
+          controller.close();
+          return;
+        }
+        size += value.byteLength;
+        captured?.add(value);
+        controller.enqueue(value);
+      } catch (failure) {
+        finish(response.status, error, size, false);
+        controller.error(failure);
+      }
+    },
+    async cancel(reason) {
+      finish(response.status, error, size, false);
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}

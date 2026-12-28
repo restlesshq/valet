@@ -5,8 +5,10 @@ import { agentCheckFailed, agentChecksBlocked, overCallLimit } from "../limit.js
 import { tooManyAgentFetches } from "../oauth/authorize.js";
 import { DPOP_ALGS, DpopError, acceptDpopProof } from "../oauth/dpop.js";
 import { poppyAudiences } from "../poppy/document.js";
-import { CALLER_HEADER_PREFIX, callerHeaders } from "./callerHeaders.js";
+import { callerHeaders } from "./callerHeaders.js";
+import { RELAYED_RESPONSE_HEADERS, isDroppedRequestHeader, isDroppedResponseHeader } from "./headers.js";
 import { redactStream, redactText } from "./redact.js";
+import { answerBody, leavesApi, sendUpstream, targetFor, type Call } from "./relay.js";
 import { SAFE_METHODS, scopesFor } from "./scopes.js";
 import { cachedOnly } from "../poppy/agentIdentity.js";
 import { PoppySessionError, verifyPoppySession } from "../poppy/session.js";
@@ -14,83 +16,7 @@ import { verifyAccessToken, type AccessTokenClaims } from "../token/accessToken.
 import { callerOf } from "../token/caller.js";
 import { loadKey, openCarriedKey } from "../vault.js";
 
-const DEFAULT_TIMEOUT_SECONDS = 25;
 const REJECTED = "The API did not accept the connected credential. The person must connect a new one.";
-
-// Never sent on: they belong to one hop, or they are ours and not the API's.
-const DROPPED_REQUEST_HEADERS = new Set([
-  "authorization", "cookie", "host", "content-length", "accept-encoding", "expect",
-  "poppy-session", "poppy-version", "dpop", "forwarded", "proxy-authorization",
-  "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
-  // The scope check goes by the real method. These would let a GET ask the API for a DELETE.
-  "x-http-method-override", "x-http-method", "x-method-override",
-  // Some servers route on these instead of the real path, which would step around the base path.
-  "x-original-url", "x-rewrite-url", "x-original-uri", "x-original-host", "x-host",
-  // An API may trust these for an address allowlist or a rate limit. The agent wrote them.
-  "x-real-ip", "x-client-ip", "x-cluster-client-ip", "true-client-ip", "cf-connecting-ip", "fastly-client-ip",
-]);
-
-// `set-cookie` is session material for the API's own site, and the body arrives already decoded.
-// The caching and content rules are replaced with Valet's own, below.
-const DROPPED_RESPONSE_HEADERS = new Set([
-  "set-cookie", "set-cookie2", "content-encoding", "content-length", "clear-site-data",
-  "connection", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
-  "cache-control", "expires", "pragma", "age", "content-security-policy", "content-security-policy-report-only",
-  "x-content-type-options",
-  // These would set policy for Valet's own address in a browser, on the API's say-so.
-  "strict-transport-security", "alt-svc", "public-key-pins", "report-to", "nel", "reporting-endpoints",
-]);
-
-/** True for a request header the API must not be sent. */
-function isDroppedRequestHeader(name: string): boolean {
-  // Many servers read "_" and "-" in a header name as the same character. A name spelled with
-  // an underscore could then stand in for any header dropped here, so none is passed on.
-  if (name.includes("_")) return true;
-  // Only Valet says who is calling. Dropped even when it adds none of its own.
-  if (name.startsWith(CALLER_HEADER_PREFIX)) return true;
-  return DROPPED_REQUEST_HEADERS.has(name) || name.startsWith("x-forwarded-");
-}
-
-/** True for an answer header that is not passed back. The API's cross-origin rules are among them. */
-function isDroppedResponseHeader(name: string): boolean {
-  return DROPPED_RESPONSE_HEADERS.has(name) || name.startsWith("access-control-");
-}
-
-// An answer was fetched with one person's credential, so no shared cache may keep it. And it
-// must never run as a page on Valet's own address, which is where the sign-in cookie lives.
-const RELAYED_RESPONSE_HEADERS = {
-  "cache-control": "private, no-store",
-  "x-content-type-options": "nosniff",
-  "content-security-policy": "default-src 'none'; sandbox",
-};
-
-// An ID an agent sent is kept when it is one line of plain text and short enough to log.
-const REQUEST_ID = /^[\x21-\x7e]{1,128}$/;
-
-/** The ID this call is sent on with: the agent's own when it sent a usable one, or a new random one.
- *  Every forwarded call has one, so the API's logs and the owner's events can name the same call. */
-function requestIdFor(request: Request): string {
-  const sent = request.headers.get("x-request-id");
-  return sent && REQUEST_ID.test(sent) ? sent : crypto.randomUUID();
-}
-
-/** True for a path that, once decoded, climbs out of where it started or hides a separator. */
-function isUnsafePath(path: string): boolean {
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(path);
-  } catch {
-    return true;
-  }
-  // A server that decodes before routing would read "..%2f" as a step up, and "%5c" as a slash.
-  if (/[\\\x00-\x1f\x7f]/.test(decoded)) return true;
-  // Encoded twice, for a stack that decodes twice.
-  if (/%(2e|2f|5c|25)/i.test(decoded)) return true;
-  // An empty segment makes "//host/x", which some servers read as naming another host.
-  if (path.includes("//") || decoded.includes("//")) return true;
-  // Some Java servers drop ";..." from a segment before routing, so "..;" is a step up to them.
-  return decoded.split("/").some((segment) => [".", ".."].includes(segment.split(";")[0]!));
-}
 
 function challenge(ctx: Context, status: number, error: string | null, description: string, scope?: string): Response {
   const parts = [
@@ -132,7 +58,7 @@ async function credentialFor(ctx: Context, caller: CredentialRequest, claims: Ac
 }
 
 /** `<issuer>/api/...`: check the pass, swap in the API's own credential, and send the call on. */
-export async function forward(ctx: Context, request: Request, path: string): Promise<Response> {
+export async function forward(ctx: Context, request: Request, path: string, call: Call): Promise<Response> {
   const upstream = ctx.upstream;
   if (!upstream) return json(404, { error: "not_found" });
   const method = request.method.toUpperCase();
@@ -155,7 +81,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
         version: request.headers.get("poppy-version"),
         method,
         // The public URL the agent called, built from our issuer and never from the Host header.
-        url: `${ctx.issuer}/api${path}`,
+        url: `${ctx.forwarder}${path}`,
         audiences: poppyAudiences(ctx),
         ...(bearer ? { accessToken: bearer } : {}),
         // Undefined for a token that did not verify: that gets the 401 below, which an agent can act on.
@@ -188,12 +114,13 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     // The agent is told what to ask for when it signs the person in.
     return challenge(ctx, 401, null, "An access token is required.", needed.join(" ") || undefined);
   }
+  call.subject = claims.sub;
   // A pass bound to a key is good only with a proof from that key, made for this request
   // (RFC 9449 section 7). Sent as a plain bearer token it is refused: that is how a copy arrives.
   if (claims.cnf?.jkt) {
     if (scheme !== "dpop") return proofRefused(ctx, "invalid_token", "This access token is bound to a key. Send it with the DPoP scheme and a DPoP proof.");
     try {
-      const key = await acceptDpopProof(ctx, request, `${ctx.issuer}/api${path}`, bearer);
+      const key = await acceptDpopProof(ctx, request, `${ctx.forwarder}${path}`, bearer);
       if (key !== claims.cnf.jkt) return proofRefused(ctx, "invalid_dpop_proof", "The DPoP proof is signed with a key other than the one this access token is bound to.");
     } catch (error) {
       if (!(error instanceof DpopError)) throw error;
@@ -224,22 +151,15 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     });
   }
 
-  // The parser resolves plain dot segments, so the result is checked. Encoded ones it leaves
-  // for the API to decode, so those are refused before they are sent.
-  const base = new URL(upstream.url);
-  const basePath = base.pathname.replace(/\/$/, "");
-  const target = new URL(`${base.origin}${basePath}${path}${search}`);
-  const inside = target.pathname === basePath || target.pathname.startsWith(`${basePath}/`);
-  if (target.origin !== base.origin || !inside || isUnsafePath(path)) {
-    return json(400, { error: "invalid_request", error_description: "The path leaves the API." });
-  }
+  const target = targetFor(ctx, path, search);
+  if (!target) return leavesApi();
 
   const auth = upstream.auth ?? { header: "authorization", prefix: "Bearer " };
   const headers = new Headers();
   request.headers.forEach((value, name) => {
-    if (!isDroppedRequestHeader(name)) headers.set(name, value);
+    if (!isDroppedRequestHeader(name) && !ctx.isOwnerDroppedHeader(name)) headers.set(name, value);
   });
-  const requestId = requestIdFor(request);
+  const { requestId } = call;
   headers.set("x-request-id", requestId);
   if (upstream.callerHeaders) {
     try {
@@ -272,29 +192,8 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     );
   }
 
-  // The deadline is for the API to start answering. A long download or a stream is not cut short.
-  const startedAt = Date.now();
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), (upstream.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000);
-  let response: Response;
-  try {
-    response = await ctx.upstreamFetch(target, {
-      method,
-      headers,
-      ...(reading || !request.body ? {} : { body: request.body, duplex: "half" }),
-      // A redirect could aim the credential somewhere else, so it is handed back, not followed.
-      redirect: "manual",
-      signal: deadline.signal,
-    } as RequestInit);
-  } catch (error) {
-    const timedOut = deadline.signal.aborted || (error instanceof Error && error.name === "TimeoutError");
-    if (!timedOut) ctx.onError(error);
-    return timedOut
-      ? json(504, { error: "upstream_timeout", error_description: "The API did not respond in time." })
-      : json(502, { error: "upstream_unreachable", error_description: "The API could not be reached." });
-  } finally {
-    clearTimeout(timer);
-  }
+  const { response, refused } = await sendUpstream(ctx, call, request, target, headers, ctx.onError);
+  if (!response) return refused;
   ctx.emit({
     type: "call.forwarded",
     subject: claims.sub,
@@ -302,7 +201,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     path,
     status: response.status,
     requestId,
-    durationMs: Date.now() - startedAt,
+    durationMs: call.upstreamMs!,
   });
 
   // The API turned down its own credential. A 401 here would make the agent throw away a good token.
@@ -318,6 +217,7 @@ export async function forward(ctx: Context, request: Request, path: string): Pro
     if (!isDroppedResponseHeader(name)) relayed.set(name, redactText(value, credential));
   });
   for (const [name, value] of Object.entries(RELAYED_RESPONSE_HEADERS)) relayed.set(name, value);
-  const body = response.body ? redactStream(response.body, credential) : null;
-  return new Response(body, { status: response.status, headers: relayed });
+  const answer = answerBody(ctx, response);
+  if (answer.refused) return answer.refused;
+  return new Response(answer.body ? redactStream(answer.body, credential) : null, { status: response.status, headers: relayed });
 }

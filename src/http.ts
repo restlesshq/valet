@@ -3,11 +3,22 @@ const MAX_FORM_PARAMETERS = 100;
 
 const NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
 
+// The error code of an answer Valet wrote itself, kept beside it for the record of a forwarded call.
+const errors = new WeakMap<Response, string>();
+
 export function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), {
+  const response = new Response(JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json", "x-content-type-options": "nosniff", ...NO_STORE, ...headers },
   });
+  const error = (body as { error?: unknown } | null)?.error;
+  if (typeof error === "string") errors.set(response, error);
+  return response;
+}
+
+/** Valet's own error code for an answer made by `json`. Undefined for an answer from the API. */
+export function errorOf(response: Response): string | undefined {
+  return errors.get(response);
 }
 
 /** An error in the shape RFC 6749 section 5.2 gives the token endpoint. */

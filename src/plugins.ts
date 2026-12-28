@@ -91,3 +91,22 @@ export function checkedOpenApi(openapi: OpenApiDocument | (() => Promise<OpenApi
     return document as OpenApiDocument;
   };
 }
+
+const MAX_FINGERPRINT_LENGTH = 256;
+/** A key shorter than this can turn up in an honest hash by chance, so it is not looked for. */
+const MIN_KEY_TO_LOOK_FOR = 8;
+
+/** The fingerprint function, with what it returns checked. Its result is written to logs, so the
+ *  key itself must never come back out of it. Neither value is put in a message. */
+export function checkedKeyFingerprint(keyFingerprint: (key: string) => string | Promise<string>): (key: string) => Promise<string> {
+  return async (key) => {
+    const value: unknown = await keyFingerprint(key);
+    if (typeof value !== "string" || value === "") {
+      fail(`keyFingerprint must return text that is not empty. It returned ${value === "" ? "empty text" : describe(value)}.`);
+    }
+    if (value.length > MAX_FINGERPRINT_LENGTH) fail(`keyFingerprint must return ${MAX_FINGERPRINT_LENGTH} characters at most.`);
+    // Returned as it came, or with something around it, the key would be in every log line.
+    if (key.length >= MIN_KEY_TO_LOOK_FOR && value.includes(key)) fail("keyFingerprint returned the key itself. Return a hash of it, best one keyed with a secret of yours.");
+    return value;
+  };
+}
