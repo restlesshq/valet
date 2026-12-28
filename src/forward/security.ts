@@ -113,11 +113,11 @@ function resolved(schemes: Json): Json {
   return out;
 }
 
-/** The first https address in the description of a scheme the whole document asks for. That is
- *  where a document says how to get a key, when it says so anywhere. */
 /** Longer than this, an address found in a description is not one a person is sent to. */
 const MAX_KEYS_URL = 200;
 
+/** The first https address in the description of a scheme the whole document asks for. That is
+ *  where a document says how to get a key, when it says so anywhere. */
 function describedUrl(schemes: Json, document: Json): string | null {
   const first = Array.isArray(document.security) ? document.security[0] : undefined;
   for (const name of isObject(first) ? Object.keys(first) : []) {
