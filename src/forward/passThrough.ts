@@ -203,7 +203,8 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
   // the API's say-so. A caller that is a program still gets the challenge.
   const page = request.headers.get("sec-fetch-mode") === "navigate";
   response.headers.forEach((value, name) => {
-    if (isDroppedResponseHeader(name) || (page && name === "www-authenticate")) return;
+    // `refresh` is a redirect a browser follows unasked, to wherever the API says.
+    if (isDroppedResponseHeader(name) || name === "refresh" || (page && name === "www-authenticate")) return;
     relayed.set(name, name === "location" || name === "content-location" ? relayedLocation(ctx, value, target) : value);
   });
   for (const [name, value] of Object.entries(RELAYED_RESPONSE_HEADERS)) relayed.set(name, value);

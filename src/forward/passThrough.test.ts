@@ -1164,6 +1164,12 @@ describe("a key written somewhere Valet was not told to look", () => {
       expect((await t.finished("GET", "/pets", { headers: { authorization } })).status).toBe(401);
     }
     expect(t.calls).toEqual([]);
+    // A scheme of the owner's own may be written with spaces and commas, and is sent on as it came.
+    const own = start({ upstream: { passThrough: { accepts: [{ in: "header", name: "Authorization", prefix: "Token " }] } } });
+    const authorization = 'Token token="abc12345", email="ada@example.com"';
+    expect((await own.finished("GET", "/pets", { headers: { authorization } })).status).toBe(200);
+    expect(own.calls[0]!.headers.authorization).toBe(authorization);
+    expect(own.said()).not.toContain("abc12345");
   });
 });
 

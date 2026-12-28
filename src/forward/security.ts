@@ -205,9 +205,11 @@ function valueAt(place: KeyPlace, request: Request, query: URLSearchParams): str
   if (place.prefix === undefined) return sent;
   const word = place.prefix.trim();
   const rest = sent.slice(word.length);
-  // The scheme word, in any case, then spaces and one value. A header sent twice arrives joined
-  // by a comma, which no bearer or basic credential holds, so it counts as none.
-  if (sent.slice(0, word.length).toLowerCase() !== word.toLowerCase() || !/^\s+[^\s,]+$/.test(rest)) return null;
+  // The scheme word, in any case, then at least one space and a value.
+  if (sent.slice(0, word.length).toLowerCase() !== word.toLowerCase() || !/^\s+\S/.test(rest)) return null;
+  // A header sent twice arrives joined by a comma, which no bearer or basic credential holds, so
+  // that counts as none. A scheme of the owner's own may hold spaces and commas, and is left be.
+  if (["bearer", "basic"].includes(word.toLowerCase()) && /[\s,]/.test(rest.trim())) return null;
   return rest.trim();
 }
 

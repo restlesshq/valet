@@ -19,8 +19,7 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "set-cookie", "set-cookie2", "content-encoding", "content-length", "clear-site-data",
   "connection", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
   "cache-control", "expires", "pragma", "age", "content-security-policy", "content-security-policy-report-only",
-  // `refresh` is a redirect a browser follows unasked, to wherever the API says.
-  "x-content-type-options", "refresh",
+  "x-content-type-options",
   // These would set policy for Valet's own address in a browser, on the API's say-so.
   "strict-transport-security", "alt-svc", "public-key-pins", "report-to", "nel", "reporting-endpoints",
 ]);
