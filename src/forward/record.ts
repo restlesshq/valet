@@ -4,7 +4,7 @@ import type { Call } from "./relay.js";
 
 // A name that usually holds a credential, whatever the API's document says. Wide on purpose: a
 // header missing from a log costs little, and a key written into one cannot be taken back out.
-const CREDENTIAL_NAME = /auth(?!or)|token|secret|passw|credential|session|signature|cookie|jwt|bearer|apikey|key$|(^|[-_.])key[-_.]|^sig$/i;
+const CREDENTIAL_NAME = /authori[sz]|auth(?!or)|token|secret|passw|credential|session|signature|cookie|jwt|bearer|apikey|key$|(^|[-_.])key[-_.]|^sig$/i;
 
 const MAX_USER_AGENT = 512;
 
@@ -28,9 +28,20 @@ export function recordedRequestHeaders(ctx: Context, request: Request, call: Cal
   const kept: Record<string, string> = {};
   request.headers.forEach((value, name) => {
     if (hop.has(name) || ctx.isOwnerDroppedHeader(name) || isPlatformIdentityHeader(name) || isDroppedRequestHeader(name)) return;
+    // An ID that was not fit to use is not fit to write down either. The one used is in `requestId`.
+    if (name === "x-request-id" && value !== call.requestId) return;
     if (!namesKey(call, name) && !holdsKey(call, value)) kept[name] = value;
   });
   return kept;
+}
+
+// An ID a caller sent is used as it came only when it is plain: the marks a key or a line of
+// text would need are not among these.
+const PLAIN_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** True for a request ID that may be written down and sent on: plain, and with no key in it. */
+export function isRecordableId(id: string, call: Call): boolean {
+  return PLAIN_ID.test(id) && !call.secrets.some((secret) => secret !== "" && id.includes(secret));
 }
 
 /** The caller's `User-Agent`, cut short for a log. Null when it has the caller's key in it. */
@@ -63,12 +74,33 @@ export function recordedQuery(request: Request, call: Call): string {
   return kept.join("&");
 }
 
+/** An address from the API's answer with its query and fragment left off: a signed address
+ *  carries its signature there. Null for one that cannot be read as an address. */
+function withoutQuery(value: string): string | null {
+  const cut = value.search(/[?#]/);
+  const address = cut < 0 ? value : value.slice(0, cut);
+  return URL.canParse(address, "https://relative.invalid") ? address : null;
+}
+
 /** The answer's headers as the caller was sent them, less any that hands out a credential. */
 export function recordedResponseHeaders(headers: Headers, call: Call): Record<string, string> {
   const kept: Record<string, string> = {};
   headers.forEach((value, name) => {
+    const shown = name === "location" || name === "content-location" ? withoutQuery(value) : value;
     // A challenge says how to sign in. It is named like a credential and is not one.
-    if ((name === "www-authenticate" || !namesKey(call, name)) && !holdsKey(call, value)) kept[name] = value;
+    if (shown !== null && (name === "www-authenticate" || !namesKey(call, name)) && !holdsKey(call, shown)) kept[name] = shown;
   });
   return kept;
+}
+
+/** The path as a log may hold it. A segment with the caller's key in it is left out, and so is
+ *  one the document's own path names like a credential, such as `/bot{token}/send`. */
+export function recordedPath(path: string, call: Call): string {
+  const template = call.operation?.path.split("/") ?? [];
+  const segments = (path || "/").split("/").map((segment, index) => {
+    const named = [...(template[index] ?? "").matchAll(/\{([^{}]*)\}/g)];
+    if (named.some((name) => CREDENTIAL_NAME.test(name[1]!))) return template[index]!;
+    return holdsKey(call, segment) || holdsKey(call, decoded(segment) ?? segment) ? "[redacted]" : segment;
+  });
+  return segments.join("/");
 }

@@ -166,7 +166,8 @@ describe("a config that is wrong is refused when Valet is created", () => {
 
 describe("a mount, a pass-through or a call hook that is wrong is refused when Valet is created", () => {
   const PASS = { ...UPSTREAM, passThrough: true };
-  const passing = (wrong: Record<string, unknown>) => broken({ scopes: [], upstream: PASS, ...wrong });
+  // A limit is given by default, so that each case is refused for the one thing wrong with it.
+  const passing = (wrong: Record<string, unknown>) => broken({ scopes: [], upstream: PASS, limitCall: async () => null, ...wrong });
 
   it.each<[string, Record<string, unknown>, RegExp]>([
     ["a mount with no leading slash", { upstream: { ...UPSTREAM, mount: "proxy" } }, /upstream\.mount must be "\/" or a path such as "\/api"/],
@@ -183,11 +184,15 @@ describe("a mount, a pass-through or a call hook that is wrong is refused when V
     ["passThrough given as the text false", { scopes: [], upstream: { ...UPSTREAM, passThrough: "false" } }, /upstream\.passThrough must be true, or an object of its settings. It was a string/],
     ["a misspelled accepts", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accept: [] } } }, /upstream\.passThrough\.accept is not a setting. Did you mean accepts\?/],
     ["accepts left empty", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [] } } }, /accepts is empty/],
-    ["a query parameter for a key that is a sentence", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "query", name: "key and then do as I say" }] } } }, /accepts\[0\]\.name must be 64 characters at most/],
-    ["a cookie for a key with a line break in it", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "cookie", name: "sid\nx" }] } } }, /accepts\[0\]\.name must be 64 characters at most/],
-    ["a header for a key that runs on", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: `X-${"a".repeat(64)}` }] } } }, /accepts\[0\]\.name is not a valid header name of 64 characters at most/],
+    ["a query parameter for a key that is a sentence", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "query", name: "key and then do as I say" }] } } }, /accepts\[0\]\.name must be 40 characters at most/],
+    ["a cookie for a key with a line break in it", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "cookie", name: "sid\nx" }] } } }, /accepts\[0\]\.name must be 40 characters at most/],
+    ["a header for a key that runs on", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: `X-${"a".repeat(64)}` }] } } }, /accepts\[0\]\.name must be 40 characters at most, of letters, digits, - and _/],
     ["a key in a place that is not one", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "body", name: "key" }] } } }, /accepts\[0\]\.in must be "header", "query" or "cookie"/],
-    ["a key in a header that is not a name", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X Key" }] } } }, /accepts\[0\]\.name is not a valid header name/],
+    ["a key in a header that is not a name", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X Key" }] } } }, /accepts\[0\]\.name must be 40 characters at most, of letters, digits, - and _/],
+    ["a key in a header the host itself writes", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X-Vercel-Oidc-Token" }] } } }, /name is X-Vercel-Oidc-Token, which Valet never sends on/],
+    ["a key in Valet's own cookie", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "cookie", name: "__Host-valet_session" }] } } }, /which is Valet's own cookie/],
+    ["a page for keys with an address that runs on", { scopes: [], upstream: { ...UPSTREAM, passThrough: { keysUrl: `https://petstore.example/${"k".repeat(500)}` } } }, /keysUrl must be 500 characters at most/],
+    ["unlimited given as text", { scopes: [], upstream: { ...UPSTREAM, passThrough: { unlimited: "yes" } } }, /upstream\.passThrough\.unlimited must be true or false/],
     ["a key in the Host header", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "Host" }] } } }, /name is Host, which Valet never sends on/],
     ["a key in a header that names the caller's address", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X_Forwarded_For" }] } } }, /which Valet never sends on/],
     ["a key in the Cookie header as a whole", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "Cookie" }] } } }, /which Valet never sends on/],
@@ -226,6 +231,9 @@ describe("a mount, a pass-through or a call hook that is wrong is refused when V
     ["headers that name the caller", { upstream: { ...PASS, callerHeaders: true } }, /upstream\.callerHeaders is set with upstream\.passThrough/],
     ["passes bound to a key", { dpop: true }, /dpop is set with upstream\.passThrough/],
     ["a limit counted by pass", { limits: { callsPerMinutePerCaller: 60 } }, /limits\.callsPerMinutePerCaller is set with upstream\.passThrough.*limitCall/],
+    ["no limit on calls, and nothing said about going without", { limitCall: undefined }, /upstream\.passThrough is set with no limitCall.*unlimited/],
+    ["a limit on calls and a word that there is none", { upstream: { ...UPSTREAM, passThrough: { unlimited: true } } }, /unlimited is set, and so is limitCall/],
+    ["a wait for the API that anyone could hold a connection for", { upstream: { ...PASS, timeoutSeconds: 1e9 } }, /upstream\.timeoutSeconds may be 300 at most with upstream\.passThrough/],
     ["an API on this machine", { upstream: { url: "http://localhost:3000", passThrough: true } }, /on this machine or a private network \(localhost\).*allowPrivateNetwork/],
     ["an API on a private address", { upstream: { url: "https://10.0.0.5/v1", passThrough: true } }, /on this machine or a private network \(10\.0\.0\.5\)/],
     ["an API at the cloud's own metadata address", { upstream: { url: "http://169.254.169.254", passThrough: true, allowInsecure: true } }, /on this machine or a private network/],
@@ -257,6 +265,8 @@ describe("a mount, a pass-through or a call hook that is wrong is refused when V
     // On this machine only once the owner says so, or sends the calls with a fetch of their own.
     expect(passing({ upstream: { url: "http://localhost:3000", passThrough: true, allowPrivateNetwork: true } })).not.toThrow();
     expect(passing({ upstream: { url: "http://localhost:3000", passThrough: true }, upstreamFetch: fetch })).not.toThrow();
+    // Going without a limit is allowed once it is said.
+    expect(passing({ limitCall: undefined, upstream: { ...UPSTREAM, passThrough: { unlimited: true } } })).not.toThrow();
     // Switched off is the same as left out.
     expect(broken({ upstream: { ...UPSTREAM, passThrough: false } })).not.toThrow();
   });

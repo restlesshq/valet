@@ -17,6 +17,10 @@ const say = (line = "") => console.log(line);
 
 const store = await startPetStore({ port: STORE_PORT });
 
+// How many calls each caller has made this minute, by key or, with none, by address.
+const counts = new Map();
+const CALLS_PER_MINUTE = 60;
+
 const valet = createValet({
   issuer: address,
   name: "Pet Store (test)",
@@ -38,6 +42,15 @@ const valet = createValet({
   },
   storage: memoryStorage(),
   keys: localKeys({ signingKey: await generateSigningKey(), encryptionSecret: randomBytes(32).toString("base64url") }),
+  // Pass-through needs a limit, or a plain word that there is none. This one is the simplest
+  // that works: a real one counts somewhere every copy of your server can see.
+  limitCall: async ({ key, ip }) => {
+    const minute = Math.floor(Date.now() / 60_000);
+    const caller = `${minute}:${key?.masked ?? ip ?? "unknown"}`;
+    counts.set(caller, (counts.get(caller) ?? 0) + 1);
+    for (const old of counts.keys()) if (!old.startsWith(`${minute}:`)) counts.delete(old);
+    return counts.get(caller) > CALLS_PER_MINUTE ? { retryAfterSeconds: 60 } : null;
+  },
   // One line for each call, sent on or refused. The key is in it only as its last four characters.
   onCall: (call) => {
     const what = call.forwarded ? "sent on" : `refused (${call.error})`;

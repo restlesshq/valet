@@ -1,17 +1,31 @@
-import type { CallRecord, Context } from "../config.js";
+import type { CallRecord, CapturedBody, Context } from "../config.js";
 import { errorOf } from "../http.js";
 import { forward } from "./forwarder.js";
 import { passThrough } from "./passThrough.js";
-import { recordedQuery, recordedRequestHeaders, recordedResponseHeaders, recordedUserAgent } from "./record.js";
+import { recordedPath, recordedQuery, recordedRequestHeaders, recordedResponseHeaders, recordedUserAgent } from "./record.js";
 import { Capture, newCall } from "./relay.js";
 
-/** Hand the owner the record of one call. Once, and never in the way of the answer. */
+/** Hand the owner the record of one call. Once, and never in the way of the answer: not when
+ *  their function fails, and not when their `onError` fails at being told so. */
 function tell(ctx: Context, record: CallRecord): void {
+  const report = (error: unknown) => {
+    try {
+      ctx.onError(error);
+    } catch {
+      // Nobody is left to tell.
+    }
+  };
   try {
-    void Promise.resolve(ctx.onCall!(record)).catch(ctx.onError);
+    void Promise.resolve(ctx.onCall!(record)).catch(report);
   } catch (error) {
-    ctx.onError(error);
+    report(error);
   }
+}
+
+/** The two bodies for a record, or neither: one that may not be handed over takes the other with it. */
+function bodies(request: CapturedBody | null | undefined, response: CapturedBody | null | undefined): Pick<CallRecord, "requestBody" | "responseBody"> {
+  if (request === null || response === null) return {};
+  return { ...(request ? { requestBody: request } : {}), ...(response ? { responseBody: response } : {}) };
 }
 
 /** One call to the forwarder, in either mode. With `onCall` set, the answer is counted as it is
@@ -31,7 +45,7 @@ export async function forwardCall(ctx: Context, request: Request, path: string):
     tell(ctx, {
       requestId: call.requestId,
       method,
-      path: path || "/",
+      path: recordedPath(path, call),
       query: recordedQuery(request, call),
       ...(call.operation ? { operation: call.operation } : {}),
       status,
@@ -49,8 +63,7 @@ export async function forwardCall(ctx: Context, request: Request, path: string):
       responseHeaders: recordedResponseHeaders(answered, call),
       key: call.key,
       ...(call.subject === undefined ? {} : { subject: call.subject }),
-      ...(call.requestBody ? { requestBody: call.requestBody.result() } : {}),
-      ...(captured ? { responseBody: captured.result() } : {}),
+      ...bodies(call.requestBody?.result(), captured?.result()),
     });
   };
 

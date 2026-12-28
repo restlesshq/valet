@@ -1,6 +1,7 @@
 import type { Context } from "../config.js";
 import { endpoints } from "../authmd/registrations.js";
 import { scopesFor } from "../forward/scopes.js";
+import { within } from "../forward/within.js";
 
 export const POPPY_PROTOCOL_VERSION = "1.0";
 
@@ -142,13 +143,20 @@ function scrub(value: unknown, upstream: string | null, forwarder: string, depth
   return out;
 }
 
+// Rewritten once for as long as `openapi` hands back the same object: anyone can ask for the
+// document, and going through a large one again for each asking is work a stranger could order.
+const rewritten = new WeakMap<Context, { source: object; document: Json }>();
+
 /** The owner's OpenAPI document as an agent should see it: every address is Valet's, and the way in is a pass.
  *  With pass-through the way in stays the API's own, since its own key is what a caller sends. */
 export async function forwardedOpenApi(ctx: Context): Promise<Json | null> {
   if (!ctx.openapi || !ctx.upstream || !ctx.forwarder) return null;
   const forwarder = new URL(ctx.forwarder);
   const upstream = ctx.upstream.url.replace(/\/$/, "");
-  const source = await ctx.openapi();
+  // With pass-through anyone at all can ask for this, so it never waits on the owner for long.
+  const source = await (ctx.passThrough ? within(ctx.openapi(), "openapi") : ctx.openapi());
+  const last = rewritten.get(ctx);
+  if (last?.source === source) return last.document;
   const document = scrub(structuredClone(source), upstream, ctx.forwarder) as Json;
   const swagger = typeof document.openapi !== "string" && typeof document.swagger === "string";
   const ownSecurity = ctx.passThrough !== null;
@@ -188,5 +196,6 @@ export async function forwardedOpenApi(ctx: Context): Promise<Json | null> {
   for (const callback of each(components.callbacks)) each(callback).forEach(clean);
   for (const response of each(components.responses)) cleanLinks(response.links);
   cleanLinks(components.links);
+  rewritten.set(ctx, { source, document });
   return document;
 }

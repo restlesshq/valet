@@ -76,6 +76,9 @@ export interface PassThrough {
   accepts?: KeyPlace[];
   /** Where a person makes a key. Told to a caller that arrives without one. */
   keysUrl?: string;
+  /** Say true to run with no `limitCall`. One or the other is required, so that a Valet anyone
+   *  can try keys through is never set up by forgetting. */
+  unlimited?: boolean;
 }
 
 /** The key a call arrived with, as it may be written down. The key itself is never here. */
@@ -138,7 +141,8 @@ export interface CallRecord {
   key: CallerKey | null;
   /** Without `passThrough`: who the pass was issued to. Absent when no good pass arrived. */
   subject?: string;
-  /** Only with `captureBodies`. */
+  /** Only with `captureBodies`. Neither is given for a call whose key is under 8 characters:
+   *  one that short cannot be found in a body to take it out. */
   requestBody?: CapturedBody;
   responseBody?: CapturedBody;
 }
@@ -338,8 +342,8 @@ export interface ValetConfig {
   /** With `passThrough`: names a caller's key for a log. The one place your code is handed the key.
    *  Never return the key. A keyed hash is best: a plain hash of a short key can be reversed. */
   keyFingerprint?: (key: string) => string | Promise<string>;
-  /** With `passThrough`: asked before each call is sent, so you can cap calls for one key, one
-   *  address or the whole API. If it throws, the call is sent and `onError` is told. */
+  /** With `passThrough`: asked before each call is sent, so you can cap calls by key or address.
+   *  Required, unless `passThrough.unlimited`. If it throws or takes over 5 seconds, the call is refused. */
   limitCall?: CallLimiter;
   lifetimes?: Partial<Lifetimes>;
   limits?: Partial<Limits>;

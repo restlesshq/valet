@@ -5,6 +5,7 @@ import { isSafeIpAddress } from "guarded-fetch";
 import type { ValetConfig } from "./config.js";
 import { CALLER_HEADER_PREFIX } from "./forward/callerHeaders.js";
 import { HEADER_NAME, isKeyName, isUnusableKeyHeader } from "./forward/headers.js";
+import { isSessionCookie } from "./keySession.js";
 import { isIssuerIdentifier, isLocalhostName, isLoopbackHost } from "./trust.js";
 import {
   describe,
@@ -231,11 +232,16 @@ function checkMount(given: unknown): string {
   return mount;
 }
 
+const MAX_KEYS_URL = 500;
+/** The longest a pass-through Valet will wait for an API to start answering, in seconds. */
+const MAX_PASS_THROUGH_TIMEOUT = 300;
+
 function checkPassThrough(given: unknown): void {
   if (given === undefined || typeof given === "boolean") return;
   // The text "false" would otherwise switch it on.
   if (!isRecord(given)) fail(`upstream.passThrough must be true, or an object of its settings. It was ${describe(given)}.`);
-  const passThrough = settingsOf("upstream.passThrough", given, ["accepts", "keysUrl"]);
+  const passThrough = settingsOf("upstream.passThrough", given, ["accepts", "keysUrl", "unlimited"]);
+  flag("upstream.passThrough.unlimited", passThrough.unlimited);
   if (passThrough.accepts !== undefined) {
     const places = list("upstream.passThrough.accepts", passThrough.accepts);
     if (places.length === 0) fail("upstream.passThrough.accepts is empty. Leave it out to read where a key goes from `openapi`.");
@@ -247,10 +253,12 @@ function checkPassThrough(given: unknown): void {
       if (place.in !== "header") {
         if (place.prefix !== undefined) fail(`${where}.prefix is only for a key in a header.`);
         // A caller with no key is told this name, so it is a short plain word.
-        if (!isKeyName(place.in as "query" | "cookie", name)) fail(`${where}.name must be 64 characters at most, of letters, digits and . _ ~ - [ ].`);
+        if (!isKeyName(place.in as "query" | "cookie", name)) fail(`${where}.name must be 40 characters at most, of letters, digits and . _ ~ - [ ].`);
+        // Named here, Valet's own sign-in cookie would be asked of every caller, and is never sent on.
+        if (place.in === "cookie" && isSessionCookie(name)) fail(`${where}.name is ${name}, which is Valet's own cookie. An API's key cannot arrive in it.`);
         return;
       }
-      if (!isKeyName("header", name)) fail(`${where}.name is not a valid header name of 64 characters at most.`);
+      if (!isKeyName("header", name)) fail(`${where}.name must be 40 characters at most, of letters, digits, - and _.`);
       // Named as the key's place, a header such as Host would be let through with whatever a caller wrote.
       if (isUnusableKeyHeader(name)) fail(`${where}.name is ${name}, which Valet never sends on. An API's key cannot arrive in it.`);
       if (place.prefix !== undefined && (typeof place.prefix !== "string" || !/^[A-Za-z0-9._~+-]+ $/.test(place.prefix))) {
@@ -263,6 +271,7 @@ function checkPassThrough(given: unknown): void {
     // A caller is told to send a person here for a key, so it must be a page they can trust the address of.
     if (url.protocol !== "https:" && !isLoopbackHost(url.hostname)) fail("upstream.passThrough.keysUrl must be an https URL.");
     if (url.username || url.password) fail("upstream.passThrough.keysUrl must not hold a user name or password.");
+    if (url.href.length > MAX_KEYS_URL) fail(`upstream.passThrough.keysUrl must be ${MAX_KEYS_URL} characters at most.`);
   }
 }
 
@@ -293,6 +302,10 @@ function checkPassThroughAlone(config: Record<string, unknown>): void {
   ];
   const wrong = why.find(([, value]) => value !== undefined);
   if (wrong) fail(`${wrong[0]} is set with upstream.passThrough. ${wrong[2]}`);
+  // Every waiting call holds a connection, and anyone at all can make one.
+  if (typeof upstream.timeoutSeconds === "number" && upstream.timeoutSeconds > MAX_PASS_THROUGH_TIMEOUT) {
+    fail(`upstream.timeoutSeconds may be ${MAX_PASS_THROUGH_TIMEOUT} at most with upstream.passThrough. It was ${upstream.timeoutSeconds}.`);
+  }
   const limits = isRecord(config.limits) ? config.limits : {};
   const limit = ["callsPerMinutePerCaller", "writesPerDayPerCaller"].find((name) => limits[name] !== undefined);
   if (limit) fail(`limits.${limit} is set with upstream.passThrough. Those count calls by pass, and there is none. Use limitCall.`);
@@ -305,6 +318,12 @@ function checkPassThroughAlone(config: Record<string, unknown>): void {
         "For local development, set upstream.allowPrivateNetwork.",
     );
   }
+  // Nothing else here slows anyone trying keys against the API, so going without is said out loud.
+  const unlimited = isRecord(upstream.passThrough) && upstream.passThrough.unlimited === true;
+  if (config.limitCall === undefined && !unlimited) {
+    fail("upstream.passThrough is set with no limitCall. Without one, anyone can try keys against your API through Valet as fast as it answers. Pass limitCall, or set upstream.passThrough.unlimited to true to go without.");
+  }
+  if (config.limitCall !== undefined && unlimited) fail("upstream.passThrough.unlimited is set, and so is limitCall. Set one or the other.");
 }
 
 function checkCallHooks(config: Record<string, unknown>): void {

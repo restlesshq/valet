@@ -34,7 +34,7 @@ async function start(api: (req: IncomingMessage, res: ServerResponse) => void, o
     issuer: address.replace("127.0.0.1", "localhost"),
     scopes: [],
     // No `upstreamFetch`: these calls go out through the transport Valet uses by default.
-    upstream: { url: `${upstream}/v1`, passThrough: true, mount: "/", allowPrivateNetwork: true },
+    upstream: { url: `${upstream}/v1`, passThrough: { unlimited: true }, mount: "/", allowPrivateNetwork: true },
     onCall: (record) => void records.push(record),
     ...options,
   });
@@ -122,6 +122,28 @@ describe("pass-through over a real connection", () => {
     expect(arrived.map((seen) => seen.url)).toEqual(["/direct"]);
   });
 
+  it("stops two Valets that have each other as their API after one call between them", async () => {
+    const handled = { a: 0, b: 0 };
+    const listeners: Partial<Record<"a" | "b", ReturnType<typeof nodeListener>>> = {};
+    const serve = (name: "a" | "b") =>
+      listen((req, res) => {
+        handled[name]++;
+        void listeners[name]!(req, res);
+      });
+    const [a, b] = [await serve("a"), await serve("b")];
+    const proxy = (address: string, other: string) =>
+      nodeListener(setup({ issuer: address.replace("127.0.0.1", "localhost"), scopes: [], upstream: { url: other, passThrough: { unlimited: true }, mount: "/", allowPrivateNetwork: true } }).valet);
+    listeners.a = proxy(a, b);
+    listeners.b = proxy(b, a);
+
+    const response = await fetch(`${a}/pets`, { headers: { authorization: `Bearer ${KEY}` } });
+    expect(response.status).toBe(508);
+    expect(((await response.json()) as { error: string }).error).toBe("loop_detected");
+    // The caller's one call, and the one the first Valet made. Nothing went round again.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(handled).toEqual({ a: 1, b: 1 });
+  });
+
   it("passes a large upload and a slow download through as they arrive", async () => {
     const megabyte = 1024 * 1024;
     let received = 0;
@@ -183,7 +205,7 @@ describe("pass-through over a real connection", () => {
     const small = setup({
       issuer: address.replace("127.0.0.1", "localhost"),
       scopes: [],
-      upstream: { url: `${t.upstream}/v1`, passThrough: true, mount: "/", allowPrivateNetwork: true, maxRequestBytes: limit },
+      upstream: { url: `${t.upstream}/v1`, passThrough: { unlimited: true }, mount: "/", allowPrivateNetwork: true, maxRequestBytes: limit },
     });
     listener = nodeListener(small.valet);
 

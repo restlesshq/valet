@@ -106,7 +106,7 @@ export function checkedKeyFingerprint(keyFingerprint: (key: string) => string | 
     }
     if (value.length > MAX_FINGERPRINT_LENGTH) fail(`keyFingerprint must return ${MAX_FINGERPRINT_LENGTH} characters at most.`);
     // Returned as it came, or with something around it, the key would be in every log line.
-    if (key.length >= MIN_KEY_TO_LOOK_FOR && value.includes(key)) fail("keyFingerprint returned the key itself. Return a hash of it, best one keyed with a secret of yours.");
+    if (value === key || (key.length >= MIN_KEY_TO_LOOK_FOR && value.includes(key))) fail("keyFingerprint returned the key itself. Return a hash of it, best one keyed with a secret of yours.");
     return value;
   };
 }

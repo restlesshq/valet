@@ -1,5 +1,6 @@
 import type { CallerKey, Context, KeyPlace, OpenApiDocument } from "../config.js";
 import { isKeyName, isUnusableKeyHeader } from "./headers.js";
+import { within } from "./within.js";
 
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
@@ -21,7 +22,7 @@ export interface ApiSecurity {
   cookies: Set<string>;
   /** Lower-cased names of every header and query parameter a key may arrive in, for what is logged. */
   names: Set<string>;
-  /** A page about getting a key, when the owner or the document names one. */
+  /** A page about getting a key, when the owner names one. Never taken from the document. */
   keysUrl: string | null;
   requirementFor(method: string, path: string): Requirement;
 }
@@ -80,27 +81,23 @@ const METHODS = new Set(["get", "put", "post", "delete", "options", "head", "pat
 
 interface Template {
   path: string;
-  segments: (string | RegExp)[];
+  /** Each segment as written, or null for one with a parameter in it, which any segment matches. */
+  segments: (string | null)[];
   /** How many segments are written out in full. The most exact template wins. */
   exact: number;
   item: Json;
 }
 
+// No pattern is ever built from the document's text: its author is not the one who pays for a
+// slow one. A segment with a parameter anywhere in it is matched by any segment that is not empty.
 function templateOf(path: string, item: Json): Template {
-  const segments = path.split("/").map((segment) => {
-    if (!segment.includes("{")) return segment;
-    const pattern = segment.split(/\{[^{}]*\}/).map((literal) => literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]+");
-    return new RegExp(`^${pattern}$`);
-  });
-  return { path, segments, exact: segments.filter((segment) => typeof segment === "string").length, item };
+  const segments = path.split("/").map((segment) => (segment.includes("{") ? null : segment));
+  return { path, segments, exact: segments.filter((segment) => segment !== null).length, item };
 }
 
 function matches(template: Template, segments: string[]): boolean {
   if (template.segments.length !== segments.length) return false;
-  return template.segments.every((expected, index) => {
-    const given = segments[index]!;
-    return typeof expected === "string" ? expected === given : expected.test(given);
-  });
+  return template.segments.every((expected, index) => (expected === null ? segments[index] !== "" : expected === segments[index]));
 }
 
 /** A scheme may be a reference to another. One step is followed, within the document. */
@@ -111,22 +108,6 @@ function resolved(schemes: Json): Json {
     out[name] = ref ? schemes[ref[1]!.replaceAll("~1", "/").replaceAll("~0", "~")] : scheme;
   }
   return out;
-}
-
-/** Longer than this, an address found in a description is not one a person is sent to. */
-const MAX_KEYS_URL = 200;
-
-/** The first https address in the description of a scheme the whole document asks for. That is
- *  where a document says how to get a key, when it says so anywhere. */
-function describedUrl(schemes: Json, document: Json): string | null {
-  const first = Array.isArray(document.security) ? document.security[0] : undefined;
-  for (const name of isObject(first) ? Object.keys(first) : []) {
-    const scheme = schemes[name];
-    const found = isObject(scheme) && typeof scheme.description === "string" ? /https:\/\/[^\s<>"'`)\]]+/.exec(scheme.description) : null;
-    const url = found?.[0].replace(/[.,;:!?]+$/, "");
-    if (url && url.length <= MAX_KEYS_URL && URL.canParse(url) && !new URL(url).username) return url;
-  }
-  return null;
 }
 
 function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keysUrl: string | null): ApiSecurity {
@@ -154,7 +135,8 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
     headers,
     cookies,
     names,
-    keysUrl: keysUrl ?? describedUrl(schemes, document ?? {}),
+    // Parsed and written out again, so what a caller is told is an address and nothing else.
+    keysUrl: keysUrl === null ? null : new URL(keysUrl).href,
     requirementFor(method, path) {
       const segments = (path || "/").split("/");
       // A path written with or without its last slash is the same operation to most APIs.
@@ -184,7 +166,7 @@ const NO_DOCUMENT = {};
 export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
   let document: OpenApiDocument | null = null;
   try {
-    document = ctx.openapi ? await ctx.openapi() : null;
+    document = ctx.openapi ? await within(ctx.openapi(), "openapi") : null;
   } catch (error) {
     ctx.onError(error);
   }
@@ -223,8 +205,9 @@ function valueAt(place: KeyPlace, request: Request, query: URLSearchParams): str
   if (place.prefix === undefined) return sent;
   const word = place.prefix.trim();
   const rest = sent.slice(word.length);
-  // The scheme word, in any case, then at least one space and a value.
-  if (sent.slice(0, word.length).toLowerCase() !== word.toLowerCase() || !/^\s+\S/.test(rest)) return null;
+  // The scheme word, in any case, then spaces and one value. A header sent twice arrives joined
+  // by a comma, which no bearer or basic credential holds, so it counts as none.
+  if (sent.slice(0, word.length).toLowerCase() !== word.toLowerCase() || !/^\s+[^\s,]+$/.test(rest)) return null;
   return rest.trim();
 }
 

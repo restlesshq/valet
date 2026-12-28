@@ -2,12 +2,15 @@ import type { CallAttempt, Context, KeyPlace } from "../config.js";
 import { json } from "../http.js";
 import { isSessionCookie } from "../keySession.js";
 import { encodeHeaderValue } from "./callerHeaders.js";
-import { RELAYED_RESPONSE_HEADERS, isDroppedRequestHeader, isDroppedResponseHeader, isPlatformIdentityHeader, namedByConnection } from "./headers.js";
-import { recordedUserAgent } from "./record.js";
+import { LOOP_HEADER, RELAYED_RESPONSE_HEADERS, isDroppedRequestHeader, isDroppedResponseHeader, isPlatformIdentityHeader, namedByConnection } from "./headers.js";
+import { isRecordableId, recordedPath, recordedUserAgent } from "./record.js";
 import { answerBody, leavesApi, sendUpstream, targetFor, type Call } from "./relay.js";
 import { apiSecurity, authorizationKey, cookiesOf, describeKey, findKey, type ApiSecurity, type KeyWay } from "./security.js";
+import { HOOK_SECONDS, within } from "./within.js";
 
-const MAX_NAME_LENGTH = 80;
+const MAX_NAME_LENGTH = 40;
+/** The longest a caller is ever told to wait, whatever the owner's limit says. */
+const MAX_RETRY_SECONDS = 86_400;
 
 /** One place a key goes, as a caller is told of it. */
 function placeToTell(place: KeyPlace): { in: string; name: string; format?: string } {
@@ -31,15 +34,16 @@ function challengeFor(place: KeyPlace, realm: string): string {
 }
 
 /** The answer to a call that needs a key and has none: what to ask the person for, where to put
- *  it, and where it will be sent. Every word of it is Valet's but the names the owner set. */
+ *  it, and where it will be sent. An agent acts on the sentence, so no name of the API's is in it. */
 function keyRequired(ctx: Context, ways: KeyWay[], security: ApiSecurity): Response {
-  // One line, and short: an agent reads this as an instruction, so the owner's text gets no room to be one.
-  const name = ctx.name.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, MAX_NAME_LENGTH);
+  // In a field of its own, and only letters, digits and a few marks: a name, never an instruction.
+  const name = ctx.name.replace(/[^\p{L}\p{N} .&'_-]+/gu, " ").replace(/ +/g, " ").trim().slice(0, MAX_NAME_LENGTH).trim();
   const host = new URL(ctx.upstream!.url).host;
   const where = ways[0]!.map(placeInWords).join(" and ");
   const response = json(401, {
     error: "api_key_required",
-    error_description: `Ask the person you work for to give you their ${name} API key, then send this request again with it ${where}.`,
+    error_description: `Ask the person you work for to give you their API key for this API, then send this request again with it ${where}.`,
+    ...(name ? { api_name: name } : {}),
     // Any one inner list is enough, and everything in it is sent together.
     accepts: ways.map((way) => way.map(placeToTell)),
     ...(security.keysUrl ? { keys_url: security.keysUrl } : {}),
@@ -75,13 +79,14 @@ function headersFor(ctx: Context, request: Request, security: ApiSecurity): Head
 
 /** An error from the network, as the owner may see it: its kind, and nothing it might carry. An
  *  error object can hold the request that failed, and that request holds the caller's key. */
-function safeError(error: unknown): Error {
-  // A name and a code, each only if it is one plain word: neither is ever a message.
+function safeError(error: unknown, secrets: string[]): Error {
+  // A name and a code, each only if it is one plain word with no key in it: neither is ever a message.
   const words = new Set<string>();
+  const plain = (part: unknown): part is string => typeof part === "string" && /^[\w.-]{1,64}$/.test(part) && !secrets.some((secret) => secret !== "" && part.includes(secret));
   // The reason is often a few causes down: "fetch failed", then the socket's own error.
   for (let at: unknown = error, depth = 0; at instanceof Error && depth < 4; depth++) {
     for (const part of [at.name, (at as { code?: unknown }).code]) {
-      if (typeof part === "string" && /^[\w.-]{1,64}$/.test(part)) words.add(part);
+      if (plain(part)) words.add(part);
     }
     at = at instanceof AggregateError ? at.errors[0] : at.cause;
   }
@@ -103,12 +108,12 @@ function relayedLocation(ctx: Context, value: string, target: URL): string {
 async function fingerprintOf(ctx: Context, key: string): Promise<string | undefined> {
   if (!ctx.keyFingerprint) return undefined;
   try {
-    return await ctx.keyFingerprint(key);
+    return await within(ctx.keyFingerprint(key), "keyFingerprint");
   } catch (error) {
     // Valet's own message names what was wrong with the result. Anything else came from the
-    // owner's function, which was holding the key, so only its kind is passed on.
+    // owner's function, which was holding the key, so nothing of it is passed on, not even its name.
     const ours = error instanceof Error && error.message.startsWith("Valet: ");
-    ctx.onError(ours ? error : new Error(`Valet: keyFingerprint failed (${error instanceof Error ? error.name : typeof error}), so a call went without a fingerprint.`));
+    ctx.onError(ours ? error : new Error("Valet: keyFingerprint failed, so a call went without a fingerprint."));
     return undefined;
   }
 }
@@ -116,16 +121,19 @@ async function fingerprintOf(ctx: Context, key: string): Promise<string | undefi
 /** Asks the owner's `limitCall` whether this call may be sent. Null when it may. */
 async function limited(ctx: Context, attempt: CallAttempt): Promise<Response | null> {
   if (!ctx.limitCall) return null;
-  let seconds: unknown;
+  let answer: unknown;
   try {
-    seconds = (await ctx.limitCall(attempt))?.retryAfterSeconds;
+    answer = await within(ctx.limitCall(attempt), "limitCall");
   } catch (error) {
-    // Let through, as Valet's own limits are when they cannot count: the API has its own defences.
+    // Refused: this limit is all that stands between a stranger and guessing keys at the API,
+    // so a call is not sent while it cannot answer.
     ctx.onError(error);
-    return null;
+    return json(503, { error: "limit_unavailable", error_description: "Calls cannot be counted right now. Try again shortly." }, { "retry-after": String(HOOK_SECONDS) });
   }
-  if (seconds === undefined) return null;
-  const wait = typeof seconds === "number" && Number.isFinite(seconds) ? Math.max(1, Math.ceil(seconds)) : 60;
+  // Only an object with a wait in it refuses. Anything else an owner's function might return lets the call go.
+  if (answer === null || typeof answer !== "object" || !("retryAfterSeconds" in answer)) return null;
+  const seconds = answer.retryAfterSeconds;
+  const wait = typeof seconds === "number" && Number.isFinite(seconds) ? Math.min(MAX_RETRY_SECONDS, Math.max(1, Math.ceil(seconds))) : 60;
   return json(429, { error: "rate_limited", error_description: "Too many calls. Try again later." }, { "retry-after": String(wait) });
 }
 
@@ -133,12 +141,19 @@ async function limited(ctx: Context, attempt: CallAttempt): Promise<Response | n
  *  for the API is sent on where they put it, to the one address the owner named, and kept nowhere. */
 export async function passThrough(ctx: Context, request: Request, path: string, call: Call): Promise<Response> {
   const method = request.method.toUpperCase();
+  // Before anything else is done for it: a call that keeps coming round costs nothing more each time.
+  if (request.headers.has(LOOP_HEADER)) {
+    return json(508, { error: "loop_detected", error_description: "This call has already been sent on once, and has come back. It was not sent on again." });
+  }
   const security = await apiSecurity(ctx);
   const { operation, ways } = security.requirementFor(method, path);
   const found = ways ? findKey(ways, request) : authorizationKey(request);
   // Known before anything can be refused, so the record of a refused call is as clean as any other.
   call.keyNames = security.names;
-  if (found) call.secrets = found.map((part) => part.value);
+  // A header sent twice arrives as one value joined by commas, so each part is looked for as well.
+  if (found) call.secrets = [...new Set(found.flatMap((part) => [part.value, ...part.value.split(",").map((piece) => piece.trim())]))].filter(Boolean);
+  // An ID is written down and sent on, so one that is the key, or is not a plain ID, is replaced.
+  if (!isRecordableId(call.requestId, call)) call.requestId = crypto.randomUUID();
 
   const target = targetFor(ctx, path, new URL(request.url).search);
   if (!target) return leavesApi();
@@ -152,12 +167,15 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
 
   const headers = headersFor(ctx, request, security);
   headers.set("x-request-id", call.requestId);
+  headers.set(LOOP_HEADER, "1");
+  // What the owner is told of the path: a key can be written into one too.
+  const shown = recordedPath(path, call);
 
   const ip = ctx.clientIp(request);
   const refusal = await limited(ctx, {
     requestId: call.requestId,
     method,
-    path,
+    path: shown,
     ...(operation ? { operation } : {}),
     userAgent: recordedUserAgent(request, call),
     key: call.key,
@@ -165,14 +183,14 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
   });
   if (refusal) return refusal;
 
-  const { response, refused } = await sendUpstream(ctx, call, request, target, headers, (error) => ctx.onError(safeError(error)));
+  const { response, refused } = await sendUpstream(ctx, call, request, target, headers, (error) => ctx.onError(safeError(error, call.secrets)));
   if (!response) return refused;
   ctx.emit({
     type: "call.forwarded",
     // There is no pass, so no subject of Valet's making. The masked key says which caller.
     subject: `key:${call.key?.masked ?? "none"}`,
     method,
-    path,
+    path: shown,
     status: response.status,
     requestId: call.requestId,
     durationMs: call.upstreamMs!,
@@ -181,8 +199,11 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
   // Whatever the API says is passed back as it said it, a refusal of the key included: the
   // caller holds that key already, so nothing is taken out of the answer.
   const relayed = new Headers();
+  // A browser opening this address as a page would put up its own sign-in box for Valet's host on
+  // the API's say-so. A caller that is a program still gets the challenge.
+  const page = request.headers.get("sec-fetch-mode") === "navigate";
   response.headers.forEach((value, name) => {
-    if (isDroppedResponseHeader(name)) return;
+    if (isDroppedResponseHeader(name) || (page && name === "www-authenticate")) return;
     relayed.set(name, name === "location" || name === "content-location" ? relayedLocation(ctx, value, target) : value);
   });
   for (const [name, value] of Object.entries(RELAYED_RESPONSE_HEADERS)) relayed.set(name, value);

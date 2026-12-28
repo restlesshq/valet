@@ -19,7 +19,8 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "set-cookie", "set-cookie2", "content-encoding", "content-length", "clear-site-data",
   "connection", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
   "cache-control", "expires", "pragma", "age", "content-security-policy", "content-security-policy-report-only",
-  "x-content-type-options",
+  // `refresh` is a redirect a browser follows unasked, to wherever the API says.
+  "x-content-type-options", "refresh",
   // These would set policy for Valet's own address in a browser, on the API's say-so.
   "strict-transport-security", "alt-svc", "public-key-pins", "report-to", "nel", "reporting-endpoints",
 ]);
@@ -39,7 +40,9 @@ export function isDroppedRequestHeader(name: string): boolean {
 export function isUnusableKeyHeader(name: string): boolean {
   const lower = name.toLowerCase();
   // An API may spell its own header with an underscore. Whatever it stands in for is still refused.
-  return lower !== "authorization" && isDroppedRequestHeader(lower.replaceAll("_", "-"));
+  const spelled = lower.replaceAll("_", "-");
+  // A header the host writes is the host's credential, and never a caller's key.
+  return lower !== "authorization" && (isDroppedRequestHeader(spelled) || isPlatformIdentityHeader(spelled));
 }
 
 /** The lower-cased names a request's `Connection` header lists. Each is for this hop alone
@@ -75,10 +78,15 @@ export const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 
 // A caller with no key is told these names, and an agent reads what it is told. So a name is a
 // short plain word, and never room for a sentence of somebody else's.
+const KEY_HEADER_NAME = /^[A-Za-z0-9_-]+$/;
 const KEY_NAME = /^[A-Za-z0-9._~[\]-]+$/;
-const MAX_KEY_NAME = 64;
+const MAX_KEY_NAME = 40;
 
 /** True for a name a key's place may have: a header's, or a query parameter's or cookie's. */
 export function isKeyName(place: "header" | "query" | "cookie", name: string): boolean {
-  return name.length <= MAX_KEY_NAME && (place === "header" ? HEADER_NAME : KEY_NAME).test(name);
+  return name.length <= MAX_KEY_NAME && (place === "header" ? KEY_HEADER_NAME : KEY_NAME).test(name);
 }
+
+/** Set on every call a pass-through Valet sends on. One that arrives with it has already been
+ *  through a Valet, and is refused: two pointed at each other would otherwise never stop. */
+export const LOOP_HEADER = "valet-forwarded";

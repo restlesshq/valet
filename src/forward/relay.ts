@@ -29,7 +29,7 @@ export class Capture {
     this.seen += chunk.byteLength;
     // A little more than will be handed over is kept, so that a key lying across the cut is
     // still whole when it is looked for, and is taken out instead of being cut in half.
-    const room = this.most + Math.max(0, ...this.secrets().map((secret) => secret.length * 4)) - this.kept;
+    const room = this.most + Math.max(0, ...this.secrets().flatMap(formsOf).map((form) => form.length)) - this.kept;
     if (room <= 0) return;
     // Copied: the chunk goes on to whoever is reading the body, who may reuse its memory.
     const part = chunk.slice(0, room);
@@ -37,15 +37,28 @@ export class Capture {
     this.kept += part.byteLength;
   }
 
-  /** What was kept, with the caller's key taken out of it. */
-  result(): CapturedBody {
+  /** What was kept, with the caller's key taken out of it in every form a body writes one. Null
+   *  when the key is too short to look for: nothing of that call's bodies is handed over at all. */
+  result(): CapturedBody | null {
+    if (this.secrets().some((secret) => !isRedactable(secret))) return null;
     // Read as one byte to a character, so the bytes that are not text come back out unchanged.
     let text = Buffer.concat(this.parts).toString("latin1");
-    for (const secret of this.secrets()) {
-      if (isRedactable(secret)) text = text.split(Buffer.from(secret, "utf8").toString("latin1")).join("[redacted]");
-    }
+    // The longest form first, so a shorter one never leaves half of a longer one behind.
+    const forms = this.secrets().flatMap(formsOf).sort((a, b) => b.length - a.length);
+    for (const form of forms) text = text.split(form).join("[redacted]");
     return { bytes: new Uint8Array(Buffer.from(text.slice(0, this.most), "latin1")), truncated: this.seen > this.most };
   }
+}
+
+/** A key as a body may write it: as it is, inside JSON, and in a form or an address, each as the
+ *  bytes it is sent as. A key with a quote or a slash in it is spelled differently in each. */
+function formsOf(secret: string): string[] {
+  const inJson = JSON.stringify(secret).slice(1, -1);
+  const lowerHex = (text: string) => text.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase());
+  const inAddress = encodeURIComponent(secret);
+  const inForm = new URLSearchParams({ k: secret }).toString().slice(2);
+  const forms = [secret, inJson, inJson.replaceAll("/", "\\/"), inAddress, lowerHex(inAddress), inForm, lowerHex(inForm)];
+  return [...new Set(forms)].map((form) => Buffer.from(form, "utf8").toString("latin1"));
 }
 
 /** What is learned about one call as it goes through, for the record handed to `onCall`. */

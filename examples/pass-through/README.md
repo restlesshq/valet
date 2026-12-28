@@ -23,6 +23,7 @@ npm run try:proxy -- --check
 ## What to know
 
 - **Nothing is kept,** and the key least of all. Valet reads it off each call, sends it to the store, and writes down only its last four characters.
+- **Calls are capped** at 60 a minute for each caller, by a `limitCall` a few lines long. Pass-through will not start without one, or without `passThrough: { unlimited: true }` to say there is none.
 - **The store is on this machine,** so the example sets `upstream.allowPrivateNetwork`. Without it, a pass-through Valet refuses to call any private address.
 - **Ports:** Valet on 8789 and the pet store on 8790. Change them with `VALET_PORT` and `PETSTORE_PORT`.
 
