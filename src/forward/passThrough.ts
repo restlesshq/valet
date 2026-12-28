@@ -35,7 +35,7 @@ function challengeFor(place: KeyPlace, realm: string): string {
 
 /** The answer to a call that needs a key and has none: what to ask the person for, where to put
  *  it, and where it will be sent. An agent acts on the sentence, so no name of the API's is in it. */
-function keyRequired(ctx: Context, ways: KeyWay[], security: ApiSecurity): Response {
+function keyRequired(ctx: Context, ways: KeyWay[], security: ApiSecurity, page: boolean): Response {
   // In a field of its own, and only letters, digits and a few marks: a name, never an instruction.
   const name = ctx.name.replace(/[^\p{L}\p{N} .&'_-]+/gu, " ").replace(/ +/g, " ").trim().slice(0, MAX_NAME_LENGTH).trim();
   const host = new URL(ctx.upstream!.url).host;
@@ -51,8 +51,29 @@ function keyRequired(ctx: Context, ways: KeyWay[], security: ApiSecurity): Respo
     forwarded_to: host,
   });
   const challenges = new Set(ways.flat().map((place) => challengeFor(place, host)));
-  for (const challenge of challenges) response.headers.append("www-authenticate", challenge);
+  for (const challenge of challenges) {
+    // To a browser showing a page, `Basic` is an order to put up its own sign-in box, here under Valet's address.
+    if (!(page && challenge.startsWith("Basic "))) response.headers.append("www-authenticate", challenge);
+  }
   return response;
+}
+
+/** True when a browser is opening the address as a page, and not a program calling it. */
+function isPage(request: Request): boolean {
+  return request.headers.get("sec-fetch-mode")?.trim().toLowerCase() === "navigate";
+}
+
+/** What a call carries in `Authorization`, and in each header and query parameter the document
+ *  names for a key. */
+function declaredValues(request: Request, names: Set<string>): string[] {
+  const values = authorizationKey(request)?.map((part) => part.value) ?? [];
+  request.headers.forEach((value, name) => {
+    if (names.has(name) && name !== "authorization") values.push(value);
+  });
+  for (const [name, value] of new URL(request.url).searchParams) {
+    if (names.has(name.toLowerCase())) values.push(value);
+  }
+  return values;
 }
 
 /** The headers sent on with a passed-through call. The caller's key goes on where they put it. */
@@ -141,25 +162,32 @@ async function limited(ctx: Context, attempt: CallAttempt): Promise<Response | n
  *  for the API is sent on where they put it, to the one address the owner named, and kept nowhere. */
 export async function passThrough(ctx: Context, request: Request, path: string, call: Call): Promise<Response> {
   const method = request.method.toUpperCase();
-  // Before anything else is done for it: a call that keeps coming round costs nothing more each time.
-  if (request.headers.has(LOOP_HEADER)) {
-    return json(508, { error: "loop_detected", error_description: "This call has already been sent on once, and has come back. It was not sent on again." });
-  }
   const security = await apiSecurity(ctx);
-  const { operation, ways } = security.requirementFor(method, path);
+  const { operation, template, ways } = security.requirementFor(method, path);
   const found = ways ? findKey(ways, request) : authorizationKey(request);
   // Known before anything can be refused, so the record of a refused call is as clean as any other.
   call.keyNames = security.names;
+  call.blind = security.unread === true;
+  if (template) call.template = template;
+  call.keys = found?.map((part) => part.value) ?? [];
   // A header sent twice arrives as one value joined by commas, so each part is looked for as well.
-  if (found) call.secrets = [...new Set(found.flatMap((part) => [part.value, ...part.value.split(",").map((piece) => piece.trim())]))].filter(Boolean);
+  // So is whatever sits in any other place the document names, asked for on this call or not.
+  const values = [...call.keys, ...declaredValues(request, security.names)];
+  call.secrets = [...new Set(values.flatMap((value) => [value, ...value.split(",").map((piece) => piece.trim())]))].filter(Boolean);
   // An ID is written down and sent on, so one that is the key, or is not a plain ID, is replaced.
-  if (!isRecordableId(call.requestId, call)) call.requestId = crypto.randomUUID();
+  // So is any ID at all when nothing says what the key would be.
+  if (call.blind || !isRecordableId(call.requestId, call)) call.requestId = crypto.randomUUID();
+
+  // A call that keeps coming round is stopped here, at the first Valet it reaches a second time.
+  if (request.headers.has(LOOP_HEADER)) {
+    return json(508, { error: "loop_detected", error_description: "This call has already been sent on once, and has come back. It was not sent on again." });
+  }
 
   const target = targetFor(ctx, path, new URL(request.url).search);
   if (!target) return leavesApi();
   if (operation) call.operation = operation;
   // Only presence is checked. Whether the key is any good is the API's to say, in its own words.
-  if (ways && !found) return keyRequired(ctx, ways, security);
+  if (ways && !found) return keyRequired(ctx, ways, security, isPage(request));
   if (found) {
     const fingerprint = await fingerprintOf(ctx, found[0]!.value);
     call.key = { ...describeKey(found), ...(fingerprint === undefined ? {} : { fingerprint }) };
@@ -201,7 +229,7 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
   const relayed = new Headers();
   // A browser opening this address as a page would put up its own sign-in box for Valet's host on
   // the API's say-so. A caller that is a program still gets the challenge.
-  const page = request.headers.get("sec-fetch-mode") === "navigate";
+  const page = isPage(request);
   response.headers.forEach((value, name) => {
     // `refresh` is a redirect a browser follows unasked, to wherever the API says.
     if (isDroppedResponseHeader(name) || name === "refresh" || (page && name === "www-authenticate")) return;

@@ -12,6 +12,8 @@ export type KeyWay = KeyPlace[];
  *  the document asks for something Valet cannot look for, such as a client certificate. */
 export interface Requirement {
   operation?: { id?: string; path: string };
+  /** The document's path that this address matched, whether or not it has this method. */
+  template?: string;
   ways: KeyWay[] | null;
 }
 
@@ -20,8 +22,11 @@ export interface ApiSecurity {
   /** Lower-cased names of the headers and cookies a key may arrive in. */
   headers: Set<string>;
   cookies: Set<string>;
-  /** Lower-cased names of every header and query parameter a key may arrive in, for what is logged. */
+  /** Lower-cased names of everything the document or the owner says holds a key, for what is
+   *  logged. Wider than what Valet asks for: a name it will not ask for is still kept out of a log. */
   names: Set<string>;
+  /** True when the owner's document could not be read, and never has been by this Valet. */
+  unread?: boolean;
   /** A page about getting a key, when the owner names one. Never taken from the document. */
   keysUrl: string | null;
   requirementFor(method: string, path: string): Requirement;
@@ -130,6 +135,10 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
     if (place?.in === "header") headers.add(place.name.toLowerCase());
     if (place && place.in !== "cookie") names.add(place.name.toLowerCase());
   }
+  // Every name a scheme gives, as it is written, even one Valet would never ask a caller for.
+  for (const scheme of Object.values(schemes)) {
+    if (isObject(scheme) && typeof scheme.name === "string" && scheme.name !== "") names.add(scheme.name.toLowerCase());
+  }
 
   return {
     headers,
@@ -144,8 +153,9 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
       const template = templates.find((candidate) => matches(candidate, segments) || (lenient !== null && matches(candidate, lenient)));
       const found = template && METHODS.has(method.toLowerCase()) ? template.item[method.toLowerCase()] : undefined;
       const operation = isObject(found) ? found : undefined;
-      const named = operation && {
-        operation: { ...(typeof operation.operationId === "string" ? { id: operation.operationId } : {}), path: template!.path },
+      const named = {
+        ...(template ? { template: template.path } : {}),
+        ...(operation ? { operation: { ...(typeof operation.operationId === "string" ? { id: operation.operationId } : {}), path: template!.path } } : {}),
       };
       // An operation's own list replaces the document's, and an empty one means no key at all.
       const own = operation && "security" in operation;
@@ -161,15 +171,22 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
 // whose `openapi` function builds a new one for each call pays for the reading each time.
 const cache = new WeakMap<object, Map<string, ApiSecurity>>();
 const NO_DOCUMENT = {};
+// The last reading each Valet made of a document that arrived. A document that fails to arrive
+// once is not a document that has stopped saying where the keys are.
+const lastRead = new WeakMap<Context, ApiSecurity>();
 
 /** Where this API takes its keys. A document that cannot be read is reported, and counts as none. */
 export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
   let document: OpenApiDocument | null = null;
+  let failed = false;
   try {
     document = ctx.openapi ? await within(ctx.openapi(), "openapi") : null;
   } catch (error) {
     ctx.onError(error);
+    failed = true;
   }
+  const last = lastRead.get(ctx);
+  if (failed && last) return last;
   const accepts = ctx.passThrough?.accepts ?? null;
   const keysUrl = ctx.passThrough?.keysUrl ?? null;
   const readings = cache.get(document ?? NO_DOCUMENT) ?? new Map<string, ApiSecurity>();
@@ -178,6 +195,9 @@ export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
   const settings = JSON.stringify([accepts, keysUrl]);
   let security = readings.get(settings);
   if (!security) readings.set(settings, (security = read(document, accepts, keysUrl)));
+  // Never read at all: calls are still sent, and the record says as little as it safely can.
+  if (failed) return { ...security, unread: true };
+  lastRead.set(ctx, security);
   return security;
 }
 

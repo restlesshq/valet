@@ -309,7 +309,7 @@ Cache-Control: no-store
 - **`api_name`** is your `name`, in a field of its own: letters, digits, spaces and `. & ' _ -`, 40 characters at most. Anything else in it is left out.
 - **`keys_url`** is `passThrough.keysUrl`, read as an address and written out again. It is left out when you set none. Nothing in your document is ever taken for it: an address a caller is sent to for a key is yours to give.
 - **`forwarded_to`** is the host of `upstream.url`, so the person can see where their key will go.
-- **`WWW-Authenticate`** has one challenge for each place: `Bearer` or `Basic` for those, and `ApiKey realm="...", in="header", name="X-API-Key"` for a key outside `Authorization`, which HTTP has no scheme for.
+- **`WWW-Authenticate`** has one challenge for each place: `Bearer` or `Basic` for those, and `ApiKey realm="...", in="header", name="X-API-Key"` for a key outside `Authorization`, which HTTP has no scheme for. A browser that opened the address as a page is sent no `Basic` challenge, which would put up its own sign-in box under Valet's address. The body says the same either way.
 - **Only presence is checked.** Whether a key is any good is your API's to say. Its answer, a `401` of its own included, is passed back as it sent it.
 - **Valet only refuses when it is sure.** An operation that asks for nothing, or allows a call with no key, or asks for something Valet cannot look for, is sent on. That is a client certificate, and any scheme where your API speaks first, such as Digest or Negotiate: the caller has nothing to send until your API has challenged it.
 
@@ -332,6 +332,8 @@ Cache-Control: no-store
 `/openapi.json` is your document with `servers` pointed at Valet, and with `securitySchemes` and every `security` left exactly as you wrote them, the addresses of an OAuth sign-in included: a person signs in to your API at your API. Gateway and cloud settings are still removed.
 
 The rewriting is done once for as long as `openapi` hands back the same object, in either mode. Change the document by handing back a new one, not by changing the one you gave.
+
+**Valet puts no limit on the size of the document.** It is read whole, and served whole to anyone who asks for `/openapi.json`. When the document is somebody else's, as it is when a customer of yours uploads it, limit its size yourself before `openapi` hands it over. A megabyte or two is plenty for nearly every API.
 
 To find the operation a call is for, a path in your document is matched a segment at a time: a segment with a parameter anywhere in it, `{id}` or `{name}.json`, is matched by any segment that is not empty. No pattern is ever built from your document's text.
 
@@ -396,8 +398,8 @@ onCall: (call) => log.write(call),
 
 | Field | What it holds |
 |---|---|
-| `requestId` | The `X-Request-Id` the call was sent on with. With pass-through, the caller's own is used only when it is a plain ID (letters, digits and `. _ : -`) with no key in it |
-| `method`, `path` | The path is the one under the mount, as your API sees it. With pass-through, a segment with the caller's key in it is written `[redacted]`, and one your document's path names like a credential, such as `/bot{token}/send`, is written as the document writes it |
+| `requestId` | The `X-Request-Id` the call was sent on with. With pass-through, the caller's own is used only when it is a plain ID (letters, digits and `. _ : -`) with no key in it, and never when your document could not be read |
+| `method`, `path` | The path is the one under the mount, as your API sees it. With pass-through, a segment with the caller's key in it is written `[redacted]`, and one your document's path names like a credential, such as `/bot{token}/send`, is written as the document writes it, whatever the method. A key with a `/` in it lies across segments, and then the whole path is written `/[redacted]` |
 | `query` | The query as the caller wrote it, with no `?` in front, less every parameter that holds a key or is named like one |
 | `operation` | `{ id, path }` of the operation in `openapi` that the call matched: its `operationId` and its path as the document writes it, such as `/pets/{id}`. Absent when nothing matched. Only with pass-through |
 | `status` | What the caller was answered with |
@@ -415,14 +417,18 @@ onCall: (call) => log.write(call),
 
 - **The key is never in it.** Without pass-through the caller's credential is its pass, which arrives in `Authorization`. What is left out of the headers and the query:
   - `Authorization`, `Proxy-Authorization` and `Cookie`, always.
-  - With pass-through, every header and query parameter that a security scheme in `openapi` or an entry in `passThrough.accepts` names, on every call and not only the ones that need it.
+  - With pass-through, every header and query parameter that a security scheme in `openapi` or an entry in `passThrough.accepts` names, on every call and not only the ones that need it. That takes in a name Valet will not ask a caller for, such as one over 40 characters or with a space in it.
   - Anything named like a credential, whatever your document says: a name with `auth`, `token`, `secret`, `password`, `credential`, `session`, `signature`, `cookie`, `jwt`, `bearer` or `apikey` in it, or one that is or ends in `key`. That takes in `X-API-Key`, `api_key`, `access_token` and `client_secret`. It also takes in `Idempotency-Key`, which is the price of not guessing.
-  - With pass-through, any header or parameter whose value has the caller's key in it, wherever it was put.
+  - With pass-through, any header or parameter with the caller's key in its value or its name, wherever it was put. Whatever sits in a place your document names for a key is looked for in the same way, on a call that did not need it too.
+  - A key is looked for as it was written and as it reads once decoded, up to five times over, so one that was percent-encoded twice is still found.
   - Every header Valet does not send on to your API in the first place, such as `X-Forwarded-For` and what your host adds.
 - **The answer's headers are held to the same.** One named like a credential, such as `X-Auth-Token`, is left out, and so is one that repeats the caller's key. `Location` and `Content-Location` are kept without their query, where a signed address carries its signature. `WWW-Authenticate` is kept: it says how to sign in and holds nothing. `Set-Cookie` was never passed back.
 - **The same goes for the path given to `limitCall` and to the `call.forwarded` event.**
+- **A call Valet refused is held to the same,** a `508` for a call that came round again included.
+- **When `openapi` fails, the last document it gave is used.** One failure does not change where the keys are. When it has never given one, nothing says where a key would be, so the record is cut down to what cannot hold one: `requestHeaders` has only `User-Agent`, `query` is empty, and `requestId` is always a new one. The path is kept.
 - **A key Valet cannot recognise can still be written down.** With no `openapi` and no `accepts`, a key sent in a header with an unremarkable name, `X-Acme: ...`, looks like any other header, and so does one written into a path, `/bot<token>/send`. Say where your API takes its key, and name the path parameter for what it is, and it is left out everywhere.
 - **Bodies are not in it unless you ask,** with `captureBodies: { maxBytes: 4096 }`. You then get `requestBody` and `responseBody`, each the first bytes and whether there was more. A body can hold anything: a password, a token, someone's records. With pass-through, the caller's own key is taken out of what you are given, as it is written plainly, inside JSON, and in a form or an address. Nothing else is taken out. A key under 8 characters cannot be told from ordinary text, so a call that came with one has neither body in its record.
+- **Leave `captureBodies` off with pass-through for now.** A body is searched as the bytes it arrived in, and not decoded first. A key written with JSON's `\u` escapes, in base64, in UTF-16, inside a compressed body, or percent-encoded in a way a browser would not write it is not found, and is handed to `onCall` as it stands. A caller chooses how its own body is written, and an API may send a key back in any of these. Until bodies are decoded before they are searched, capture them only without pass-through, or for an API whose bodies you know hold no key.
 - **Valet does not wait for it.** The answer is already on its way. On a host that stops your code when the response ends, keep it alive yourself, the way that host provides.
 - **It cannot fail a call.** If it throws or rejects, `onError` is told.
 - **It is called when the answer has been read to its end.** An adapter of your own that never reads the body never causes a record.

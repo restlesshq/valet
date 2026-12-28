@@ -22,6 +22,9 @@ export class Capture {
   private seen = 0;
   constructor(
     private readonly most: number,
+    /** The key as it arrived, whole. Too short to look for, and nothing is handed over. */
+    private readonly keys: () => string[],
+    /** Everything to take out: the key, and each part of one that came as two header values. */
     private readonly secrets: () => string[],
   ) {}
 
@@ -29,7 +32,7 @@ export class Capture {
     this.seen += chunk.byteLength;
     // A little more than will be handed over is kept, so that a key lying across the cut is
     // still whole when it is looked for, and is taken out instead of being cut in half.
-    const room = this.most + Math.max(0, ...this.secrets().flatMap(formsOf).map((form) => form.length)) - this.kept;
+    const room = this.most + Math.max(0, ...this.secrets().filter(isRedactable).flatMap(formsOf).map((form) => form.length)) - this.kept;
     if (room <= 0) return;
     // Copied: the chunk goes on to whoever is reading the body, who may reuse its memory.
     const part = chunk.slice(0, room);
@@ -40,11 +43,11 @@ export class Capture {
   /** What was kept, with the caller's key taken out of it in every form a body writes one. Null
    *  when the key is too short to look for: nothing of that call's bodies is handed over at all. */
   result(): CapturedBody | null {
-    if (this.secrets().some((secret) => !isRedactable(secret))) return null;
+    if (this.keys().some((key) => !isRedactable(key))) return null;
     // Read as one byte to a character, so the bytes that are not text come back out unchanged.
     let text = Buffer.concat(this.parts).toString("latin1");
     // The longest form first, so a shorter one never leaves half of a longer one behind.
-    const forms = this.secrets().flatMap(formsOf).sort((a, b) => b.length - a.length);
+    const forms = this.secrets().filter(isRedactable).flatMap(formsOf).sort((a, b) => b.length - a.length);
     for (const form of forms) text = text.split(form).join("[redacted]");
     return { bytes: new Uint8Array(Buffer.from(text.slice(0, this.most), "latin1")), truncated: this.seen > this.most };
   }
@@ -74,13 +77,19 @@ export interface Call {
   requestBody?: Capture;
   /** The caller's key, held only to take it out of what is recorded. It is never in a record. */
   secrets: string[];
+  /** The key as it arrived, whole: one value for each place it was sent in. */
+  keys: string[];
   /** Lower-cased names of the headers and query parameters the API takes a key in. */
   keyNames: Set<string>;
+  /** The document's path that the address matched, whatever the method. */
+  template?: string;
+  /** True when the owner's document could not be read, so nothing says where a key would be. */
+  blind: boolean;
 }
 
 export function newCall(ctx: Context, request: Request): Call {
-  const call: Call = { requestId: requestIdFor(request), startedAt: Date.now(), key: null, upstreamMs: null, requestBytes: 0, secrets: [], keyNames: new Set() };
-  if (ctx.onCall && ctx.captureBytes !== null) call.requestBody = new Capture(ctx.captureBytes, () => call.secrets);
+  const call: Call = { requestId: requestIdFor(request), startedAt: Date.now(), key: null, upstreamMs: null, requestBytes: 0, secrets: [], keys: [], keyNames: new Set(), blind: false };
+  if (ctx.onCall && ctx.captureBytes !== null) call.requestBody = new Capture(ctx.captureBytes, () => call.keys, () => call.secrets);
   return call;
 }
 

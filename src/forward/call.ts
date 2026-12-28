@@ -36,7 +36,7 @@ export async function forwardCall(ctx: Context, request: Request, path: string):
   if (!ctx.onCall) return run(ctx, request, path, call);
 
   const method = request.method.toUpperCase();
-  const captured = ctx.captureBytes === null ? null : new Capture(ctx.captureBytes, () => call.secrets);
+  const captured = ctx.captureBytes === null ? null : new Capture(ctx.captureBytes, () => call.keys, () => call.secrets);
   let told = false;
   let answered = new Headers();
   const finish = (status: number, error: string | undefined, responseBytes: number, complete: boolean) => {

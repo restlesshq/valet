@@ -1295,3 +1295,172 @@ describe("the document, asked for again and again", () => {
     expect((await served()).info.title).toBe("Pet Store 2");
   });
 });
+
+describe("a key in a place whose name does not look like one", () => {
+  // Nothing in "X-Acme-Access" says credential. Only the document does.
+  const acme = (name = "X-Acme-Access", where = "header") => ({
+    openapi: "3.1.0",
+    security: [{ access: [] }],
+    components: { securitySchemes: { access: { type: "apiKey", in: where, name } } },
+    paths: { "/pets": { get: { operationId: "listPets", responses: {} } } },
+  });
+  const sent = { "x-acme-access": KEY, "x-request-id": KEY, "user-agent": "agent/1.0", accept: "application/json" };
+
+  it("is kept out of the record of a call refused for coming round again", async () => {
+    const t = start({ openapi: acme() });
+    const response = await t.finished("GET", `/pets/${KEY}?page=2`, { headers: { ...sent, "valet-forwarded": "1" } });
+    expect(response.status).toBe(508);
+    expect(t.records[0]).toMatchObject({ status: 508, path: "/pets/[redacted]", query: "page=2", requestHeaders: { "user-agent": "agent/1.0", accept: "application/json" } });
+    expect(t.records[0]!.requestId).not.toBe(KEY);
+    expect(t.said()).not.toContain(KEY);
+    expect(t.calls).toEqual([]);
+  });
+
+  it("is kept out of the record when the document fails to arrive after it once has", async () => {
+    let fails = false;
+    const document = acme();
+    const t = start({
+      openapi: async () => {
+        if (fails) throw new Error("database blip");
+        return document as never;
+      },
+    });
+    await t.finished("GET", "/pets?page=2", { headers: sent });
+    fails = true;
+    await t.finished("GET", `/pets?page=2&x-acme-access=${KEY}`, { headers: sent });
+    // The last reading of the document still says where the key is, and still asks for it.
+    expect(t.records.map((record) => [record.status, record.requestHeaders, record.query, record.key?.name])).toEqual([
+      [200, { "user-agent": "agent/1.0", accept: "application/json" }, "page=2", "X-Acme-Access"],
+      [200, { "user-agent": "agent/1.0", accept: "application/json" }, "page=2", "X-Acme-Access"],
+    ]);
+    expect((await t.finished("GET", "/pets")).status).toBe(401);
+    expect(String(t.errors[0])).toMatch(/database blip/);
+    expect(t.said()).not.toContain(KEY);
+  });
+
+  it("has a record that says almost nothing when the document has never arrived at all", async () => {
+    const t = start({
+      openapi: async () => {
+        throw new Error("database blip");
+      },
+    });
+    // Sent on, since nothing says a key is needed. But nothing says which header holds one either.
+    expect((await t.finished("GET", `/pets?page=2&access=${KEY}`, { headers: sent })).status).toBe(200);
+    expect(t.records[0]).toMatchObject({ status: 200, requestHeaders: { "user-agent": "agent/1.0" }, query: "" });
+    expect(t.records[0]!.requestHeaders).toEqual({ "user-agent": "agent/1.0" });
+    expect(t.said()).not.toContain(KEY);
+    expect(t.calls[0]!.headers["x-acme-access"]).toBe(KEY);
+  });
+
+  it("is kept out of the record of a call to an operation that asks for no key", async () => {
+    const document = acme();
+    const t = start({ openapi: { ...document, paths: { "/status/{word}": { get: { security: [], responses: {} } } } } as never });
+    // Nothing is asked for here, so nothing is found. What was sent in a key's place is still a key.
+    const response = await t.finished("GET", `/status/${KEY}?page=2&copy=${KEY}`, { headers: { "x-acme-access": KEY, "x-request-id": KEY, accept: "application/json" } });
+    expect(response.status).toBe(200);
+    expect(t.records[0]).toMatchObject({ key: null, path: "/status/[redacted]", query: "page=2", requestHeaders: { accept: "application/json" } });
+    expect(t.said()).not.toContain(KEY);
+  });
+
+  it("is kept out of the record beside whatever Authorization holds, which is kept out too", async () => {
+    const other = "othersecret_0a1b2c3d4e5f6a7b";
+    const t = start({ openapi: acme() });
+    const response = await t.finished("GET", `/pets/${other}?page=2&copy=${other}`, { headers: { ...sent, authorization: `Bearer ${other}`, "x-note": other } });
+    expect(response.status).toBe(200);
+    expect(t.records[0]).toMatchObject({ key: { name: "X-Acme-Access" }, path: "/pets/[redacted]", query: "page=2", requestHeaders: { "user-agent": "agent/1.0", accept: "application/json" } });
+    expect(t.said()).not.toContain(KEY);
+    expect(t.said()).not.toContain(other);
+    expect(t.calls[0]!.headers.authorization).toBe(`Bearer ${other}`);
+  });
+
+  it("is kept out of the record even where Valet will not ask for a place by that name", async () => {
+    const long = `X-Acme-${"a".repeat(41)}`;
+    const cases: [string, string, Record<string, string>, string][] = [
+      ["X-Acme.Access", "header", { "x-acme.access": KEY }, ""],
+      [long, "header", { [long.toLowerCase()]: KEY }, ""],
+      ["access code", "query", {}, `&access%20code=${KEY}`],
+      ["access code", "query", {}, `&access+code=${KEY}`],
+    ];
+    for (const [name, where, headers, query] of cases) {
+      const t = start({ openapi: acme(name, where) });
+      // Not asked for: the name is not one Valet will tell an agent. So the call is sent on.
+      expect((await t.finished("GET", "/pets?page=2")).status).toBe(200);
+      const response = await t.finished("GET", `/pets/${KEY}?page=2${query}`, { headers: { ...headers, "x-request-id": KEY, "x-note": `copy of ${KEY}`, accept: "application/json" } });
+      expect(response.status).toBe(200);
+      expect(t.records[1]).toMatchObject({ path: "/pets/[redacted]", query: "page=2", requestHeaders: { accept: "application/json" } });
+      expect(t.said()).not.toContain(KEY);
+    }
+  });
+});
+
+describe("a key spelled so as not to be seen", () => {
+  it("is taken out of the path under any method, where the document's path names it", async () => {
+    const paths = { "/bot{token}/getMe": { get: { operationId: "getMe", security: [], responses: {} } } };
+    const t = start({ openapi: { ...openapi, security: [], paths } });
+    for (const method of ["GET", "HEAD", "OPTIONS", "POST", "DELETE"]) await t.finished(method, "/bot123456:telegram-secret/getMe");
+    expect(t.records.map((record) => record.path)).toEqual(Array(5).fill("/bot{token}/getMe"));
+    // Only the method the document has is named as the operation.
+    expect(t.records.map((record) => record.operation?.id)).toEqual(["getMe", undefined, undefined, undefined, undefined]);
+    expect(t.said()).not.toContain("telegram-secret");
+  });
+
+  it("is taken out of the path however many times it was encoded, and across segments", async () => {
+    const attempts: CallAttempt[] = [];
+    const t = start({ limitCall: async (attempt) => void attempts.push(attempt) });
+    const once = [...KEY].map((character) => `%${character.charCodeAt(0).toString(16)}`).join("");
+    const twice = once.replaceAll("%", "%25");
+    for (const spelled of [once, twice, twice.replaceAll("%", "%25"), `x${KEY.slice(0, 1)}%${KEY.charCodeAt(1).toString(16).toUpperCase()}${KEY.slice(2)}y`]) {
+      await t.finished("GET", `/v1/${spelled}/x`, { key: KEY });
+    }
+    // A bad escape beside it does not hide it. This one is refused, and recorded all the same.
+    expect((await t.finished("GET", `/v1/%${KEY.charCodeAt(0).toString(16)}${KEY.slice(1)}%FF/y`, { key: KEY })).status).toBe(400);
+    expect(t.records.map((record) => record.path)).toEqual(Array(5).fill("/v1/[redacted]/x").with(4, "/v1/[redacted]/y"));
+    // Three were sent on. The one encoded three times over is refused as a path, like the bad escape.
+    expect(t.records.map((record) => record.status)).toEqual([200, 200, 400, 200, 400]);
+    expect(attempts.map((attempt) => attempt.path)).toEqual(Array(3).fill("/v1/[redacted]/x"));
+
+    // A key with slashes in it lies across segments, so no one segment holds it.
+    const slashed = "sk/live/REVIEWKEY/abcdef0123456789";
+    await t.finished("GET", `/v1/${slashed}/x`, { headers: { authorization: `Bearer ${slashed}` } });
+    expect(t.records.at(-1)!.path).toBe("/[redacted]");
+    expect(JSON.stringify([t.said(), attempts])).not.toMatch(/4f9a8b7c|REVIEWKEY\/abcdef|%2534f9a/);
+  });
+
+  it("is taken out of the query when it is the name of a parameter, encoded or not", async () => {
+    const t = start();
+    const encoded = KEY.replaceAll("_", "%5F");
+    for (const query of [`${KEY}`, `${encoded}`, `${KEY.replaceAll("_", "%5f")}=1`, `${KEY}=1`, `q=${encoded.replaceAll("%", "%25")}`, `a%FF=${KEY}`]) {
+      await t.finished("GET", `/pets?page=2&${query}`, { key: KEY });
+    }
+    expect(t.records.map((record) => record.query)).toEqual(Array(6).fill("page=2"));
+    expect(t.said()).not.toContain(KEY.slice(7));
+  });
+});
+
+describe("Valet's own answer to a browser opening the address as a page", () => {
+  it("has no Basic challenge in it, which would put a sign-in box up under Valet's address", async () => {
+    const t = start();
+    const program = await t.finished("GET", "/by-basic");
+    expect(program.headers.get("www-authenticate")).toBe('Basic realm="api.petstore.example"');
+    for (const mode of ["navigate", "NAVIGATE", " Navigate "]) {
+      const page = await t.finished("GET", "/by-basic", { headers: { "sec-fetch-mode": mode } });
+      expect(page.status).toBe(401);
+      expect(page.headers.get("www-authenticate")).toBeNull();
+    }
+    // A challenge that puts up no box is still given, to a page as to a program.
+    const bearer = await t.finished("GET", "/pets", { headers: { "sec-fetch-mode": "navigate" } });
+    expect(bearer.headers.get("www-authenticate")).toBe('Bearer realm="api.petstore.example"');
+    // And the API's own Basic challenge is held back from a page however the mode is written.
+    const upstream = start({}, () => new Response("no", { status: 401, headers: { "www-authenticate": 'Basic realm="Sign in"' } }));
+    expect((await upstream.finished("GET", "/pets", { key: KEY, headers: { "sec-fetch-mode": "NAVIGATE" } })).headers.get("www-authenticate")).toBeNull();
+  });
+});
+
+describe("a caller trying to have nothing of its call's bodies recorded", () => {
+  it("cannot do it by adding a short second value to its key's header", async () => {
+    const t = start({ captureBodies: { maxBytes: 200 }, upstream: { passThrough: { accepts: [{ in: "header", name: "X-Api-Key" }] } } });
+    await t.finished("POST", "/pets", { headers: { "x-api-key": `${KEY}, x` }, body: `key=${KEY}&name=Miso` });
+    expect(new TextDecoder().decode(t.records[0]!.requestBody!.bytes)).toBe("key=[redacted]&name=Miso");
+    expect(t.records[0]!.responseBody).toBeDefined();
+  });
+});

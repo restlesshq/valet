@@ -11,14 +11,41 @@ const MAX_USER_AGENT = 512;
 /** Shorter than this, a key would turn up by chance in values that have nothing to do with it. */
 const MIN_MATCHED_SECRET = 4;
 
+/** How many times over a value is decoded when a key is looked for in it. */
+const MAX_DECODINGS = 5;
+
+/** Percent-escapes read as text. One that is not valid text is read a byte at a time, so a bad
+ *  escape beside a key does not hide the key. */
+function unescaped(text: string): string {
+  return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run.replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    }
+  });
+}
+
+/** A value as it was written and as each further decoding reads it, until decoding changes nothing. */
+function spellings(value: string): string[] {
+  const seen = [value];
+  for (let round = 0; round < MAX_DECODINGS; round++) {
+    const next = unescaped(seen.at(-1)!);
+    if (next === seen.at(-1)) break;
+    seen.push(next);
+  }
+  return seen;
+}
+
 /** True for a header or parameter whose name says it holds a key, here or in most APIs. */
 function namesKey(call: Call, name: string): boolean {
   return CREDENTIAL_NAME.test(name) || call.keyNames.has(name.toLowerCase());
 }
 
-/** True for a value with the caller's key somewhere in it, wherever it was sent. */
+/** True for a value with the caller's key somewhere in it, however many times it was encoded. */
 function holdsKey(call: Call, value: string): boolean {
-  return call.secrets.some((secret) => secret.length >= MIN_MATCHED_SECRET && value.includes(secret));
+  const secrets = call.secrets.filter((secret) => secret.length >= MIN_MATCHED_SECRET);
+  return secrets.length > 0 && spellings(value).some((spelling) => secrets.some((secret) => spelling.includes(secret)));
 }
 
 /** The caller's headers as a log may hold them: the ones sent on to the API, less every one that
@@ -27,6 +54,8 @@ export function recordedRequestHeaders(ctx: Context, request: Request, call: Cal
   const hop = namedByConnection(request);
   const kept: Record<string, string> = {};
   request.headers.forEach((value, name) => {
+    // With no reading of the document there is no telling which header holds a key.
+    if (call.blind && name !== "user-agent") return;
     if (hop.has(name) || ctx.isOwnerDroppedHeader(name) || isPlatformIdentityHeader(name) || isDroppedRequestHeader(name)) return;
     // An ID that was not fit to use is not fit to write down either. The one used is in `requestId`.
     if (name === "x-request-id" && value !== call.requestId) return;
@@ -63,13 +92,17 @@ function decoded(part: string): string | null {
  *  that holds a key or is named like one. No "?" in front, and empty when nothing is left. */
 export function recordedQuery(request: Request, call: Call): string {
   const kept: string[] = [];
+  // With no reading of the document there is no telling which parameter holds a key.
+  if (call.blind) return "";
   for (const part of new URL(request.url).search.slice(1).split("&")) {
     const at = part.indexOf("=");
     const name = decoded(at < 0 ? part : part.slice(0, at));
     const value = decoded(at < 0 ? "" : part.slice(at + 1));
     // One that cannot be decoded cannot be checked, so it is left out.
     if (!part || name === null || value === null) continue;
-    if (!namesKey(call, name) && !holdsKey(call, value) && !holdsKey(call, part)) kept.push(part);
+    // The whole of it is searched, name and all: a key can be written as the name of a parameter.
+    const named = spellings(name).some((spelling) => namesKey(call, spelling));
+    if (!named && !holdsKey(call, part) && !holdsKey(call, part.replaceAll("+", " "))) kept.push(part);
   }
   return kept.join("&");
 }
@@ -96,11 +129,14 @@ export function recordedResponseHeaders(headers: Headers, call: Call): Record<st
 /** The path as a log may hold it. A segment with the caller's key in it is left out, and so is
  *  one the document's own path names like a credential, such as `/bot{token}/send`. */
 export function recordedPath(path: string, call: Call): string {
-  const template = call.operation?.path.split("/") ?? [];
+  // The document's path for this address, whatever the method: a token in a path is one for HEAD too.
+  const template = (call.template ?? call.operation?.path)?.split("/") ?? [];
   const segments = (path || "/").split("/").map((segment, index) => {
     const named = [...(template[index] ?? "").matchAll(/\{([^{}]*)\}/g)];
     if (named.some((name) => CREDENTIAL_NAME.test(name[1]!))) return template[index]!;
-    return holdsKey(call, segment) || holdsKey(call, decoded(segment) ?? segment) ? "[redacted]" : segment;
+    return holdsKey(call, segment) ? "[redacted]" : segment;
   });
-  return segments.join("/");
+  const shown = segments.join("/");
+  // A key with a slash in it lies across segments, so the whole is searched once more.
+  return holdsKey(call, shown) ? "/[redacted]" : shown;
 }
