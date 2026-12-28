@@ -3,6 +3,7 @@ import { json } from "../http.js";
 import { isSessionCookie } from "../keySession.js";
 import { encodeHeaderValue } from "./callerHeaders.js";
 import { RELAYED_RESPONSE_HEADERS, isDroppedRequestHeader, isDroppedResponseHeader, isPlatformIdentityHeader, namedByConnection } from "./headers.js";
+import { recordedUserAgent } from "./record.js";
 import { answerBody, leavesApi, sendUpstream, targetFor, type Call } from "./relay.js";
 import { apiSecurity, authorizationKey, cookiesOf, describeKey, findKey, type ApiSecurity, type KeyWay } from "./security.js";
 
@@ -152,14 +153,13 @@ export async function passThrough(ctx: Context, request: Request, path: string, 
   const headers = headersFor(ctx, request, security);
   headers.set("x-request-id", call.requestId);
 
-  const userAgent = request.headers.get("user-agent")?.slice(0, 512) ?? null;
   const ip = ctx.clientIp(request);
   const refusal = await limited(ctx, {
     requestId: call.requestId,
     method,
     path,
     ...(operation ? { operation } : {}),
-    userAgent,
+    userAgent: recordedUserAgent(request, call),
     key: call.key,
     ...(ip ? { ip } : {}),
   });

@@ -154,7 +154,7 @@ describe("the record of a call that came with a pass", () => {
 
 describe("a key, as it may be written down", () => {
   it("shows its last four characters, and nothing of one too short to spare them", () => {
-    expect(maskKey("sk_live_4f9a8b7c6d5e4f3a2b1c")).toBe("...2b1c");
+    expect(maskKey("petkey_4f9a8b7c6d5e4f3a2b1c")).toBe("...2b1c");
     expect(maskKey("0123456789abcdef")).toBe("...cdef");
     for (const short of ["", "a", "12345678", "0123456789abcde"]) expect(maskKey(short)).toBe("...");
   });

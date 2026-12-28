@@ -302,7 +302,7 @@ Cache-Control: no-store
 - **`forwarded_to`** is the host of `upstream.url`, so the person can see where their key will go.
 - **`WWW-Authenticate`** has one challenge for each place: `Bearer` or `Basic` for those, and `ApiKey realm="...", in="header", name="X-API-Key"` for a key outside `Authorization`, which HTTP has no scheme for.
 - **Only presence is checked.** Whether a key is any good is your API's to say. Its answer, a `401` of its own included, is passed back as it sent it.
-- **Valet only refuses when it is sure.** An operation that asks for nothing, or allows a call with no key, or asks for something Valet cannot look for (a client certificate), is sent on.
+- **Valet only refuses when it is sure.** An operation that asks for nothing, or allows a call with no key, or asks for something Valet cannot look for, is sent on. That is a client certificate, and any scheme where your API speaks first, such as Digest or Negotiate: the caller has nothing to send until your API has challenged it.
 
 #### What is sent on, and what is not
 
@@ -380,13 +380,13 @@ onCall: (call) => log.write(call),
 | `query` | The query as the caller wrote it, with no `?` in front, less every parameter that holds a key or is named like one |
 | `operation` | `{ id, path }` of the operation in `openapi` that the call matched: its `operationId` and its path as the document writes it, such as `/pets/{id}`. Absent when nothing matched. Only with pass-through |
 | `status` | What the caller was answered with |
-| `forwarded` | `true` when your API answered, `false` when Valet did |
+| `forwarded` | `true` when the answer is your API's, `false` when it is Valet's. That includes an answer of your API's that Valet replaced, such as one over the size limit. `upstreamMs` says whether your API was reached |
 | `error` | Valet's own error code when the answer is Valet's, such as `api_key_required` |
 | `startedAt`, `durationMs` | When the call arrived, and how long until the last of the answer was passed back |
 | `upstreamMs` | How long your API took to start answering. `null` when it never did |
 | `requestBytes`, `responseBytes` | The size of each body as it was passed on |
 | `complete` | `false` when the answer was cut short: the caller hung up, your API stopped, or a limit was reached |
-| `userAgent` | The caller's `User-Agent`, cut to 512 characters |
+| `userAgent` | The caller's `User-Agent`, cut to 512 characters. `null` when there was none, or when the caller wrote its key into it |
 | `requestHeaders` | The caller's headers that were sent on to your API, `User-Agent` among them, less every one that holds a key or is named like one |
 | `responseHeaders` | The answer's headers as the caller was sent them, less any that hands out a credential |
 | `key` | With pass-through: `{ in, name, masked, fingerprint? }`, or `null` for a call with no key |

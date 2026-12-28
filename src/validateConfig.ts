@@ -391,7 +391,7 @@ export function validateConfig(given: ValetConfig): void {
 
   // Settings that are fine alone and wrong together.
   if (!config.upstream) {
-    const unused = ["credential", "openapi", "upstreamFetch", "onCall"].find((name) => config[name] !== undefined);
+    const unused = ["credential", "openapi", "upstreamFetch", "onCall", "keyFingerprint", "limitCall"].find((name) => config[name] !== undefined);
     if (unused) fail(`${unused} is set, but there is no upstream. Without an API to forward to it would never be used.`);
   } else {
     // Either says where a call may go, and only one of them would be asked.

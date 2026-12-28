@@ -111,7 +111,8 @@ export interface CallRecord {
   operation?: { id?: string; path: string };
   /** What the caller was answered with. */
   status: number;
-  /** True when your API answered. False when Valet did: a refusal, a limit, or an API out of reach. */
+  /** True when the answer is your API's. False when it is Valet's: a refusal, a limit, an API out
+   *  of reach, or an answer of the API's that Valet replaced. `upstreamMs` says if the API was reached. */
   forwarded: boolean;
   /** Valet's own error code, when the answer's body is Valet's. */
   error?: string;
@@ -126,7 +127,7 @@ export interface CallRecord {
   responseBytes: number;
   /** False when the answer was cut short: the caller hung up, the API stopped, or a limit was reached. */
   complete: boolean;
-  /** The caller's `User-Agent`, cut to 512 characters. */
+  /** The caller's `User-Agent`, cut to 512 characters. Null when the caller's key is in it. */
   userAgent: string | null;
   /** The caller's headers that were sent on to your API, less every one that holds a key or is
    *  named like one: `Authorization`, `Cookie`, `X-API-Key` and whatever your document names. */

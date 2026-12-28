@@ -46,10 +46,11 @@ function placeOf(scheme: unknown): KeyPlace | null {
   // OAuth and OpenID Connect tokens are sent as bearer tokens (RFC 6750). Swagger 2.0 has `basic`.
   if (type === "oauth2" || type === "openIdConnect") return headerPlace("Authorization", "Bearer ");
   if (type === "basic") return headerPlace("Authorization", "Basic ");
-  if (type === "http" && typeof scheme.scheme === "string" && /^[A-Za-z0-9._~+-]+$/.test(scheme.scheme)) {
-    const word = scheme.scheme.toLowerCase();
-    return headerPlace("Authorization", `${word === "bearer" ? "Bearer" : word === "basic" ? "Basic" : scheme.scheme} `);
-  }
+  // Digest, Negotiate and the like answer a challenge from the API, so their first call has no
+  // credential to look for. Only a scheme whose credential is sent up front is.
+  const word = type === "http" && typeof scheme.scheme === "string" ? scheme.scheme.toLowerCase() : "";
+  if (word === "bearer") return headerPlace("Authorization", "Bearer ");
+  if (word === "basic") return headerPlace("Authorization", "Basic ");
   return null;
 }
 

@@ -7,7 +7,7 @@ import { nodeListener } from "../node.js";
 import { setup } from "../testing/harness.js";
 import { guardedUpstreamFetch } from "./upstreamFetch.js";
 
-const KEY = "sk_live_4f9a8b7c6d5e4f3a2b1c";
+const KEY = "petkey_4f9a8b7c6d5e4f3a2b1c";
 
 const servers: Server[] = [];
 afterEach(async () => {

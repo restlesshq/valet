@@ -207,6 +207,8 @@ describe("a mount, a pass-through or a call hook that is wrong is refused when V
     ["bodies asked for with true", { upstream: UPSTREAM, onCall: () => {}, captureBodies: true }, /captureBodies must be an object/],
     ["a fingerprint with no key passed through", { upstream: UPSTREAM, keyFingerprint: () => "x" }, /keyFingerprint is set, but upstream\.passThrough is not/],
     ["a call limit with no key passed through", { upstream: UPSTREAM, limitCall: async () => null }, /limitCall is set, but upstream\.passThrough is not/],
+    ["a fingerprint with no API to forward to", { keyFingerprint: () => "x" }, /keyFingerprint is set, but there is no upstream/],
+    ["a call limit with no API to forward to", { limitCall: async () => null }, /limitCall is set, but there is no upstream/],
   ])("%s", (_name, wrong, message) => {
     expect(broken(wrong)).toThrow(message);
   });

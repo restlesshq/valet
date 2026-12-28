@@ -6,6 +6,8 @@ import type { Call } from "./relay.js";
 // header missing from a log costs little, and a key written into one cannot be taken back out.
 const CREDENTIAL_NAME = /auth(?!or)|token|secret|passw|credential|session|signature|cookie|jwt|bearer|apikey|key$|(^|[-_.])key[-_.]|^sig$/i;
 
+const MAX_USER_AGENT = 512;
+
 /** Shorter than this, a key would turn up by chance in values that have nothing to do with it. */
 const MIN_MATCHED_SECRET = 4;
 
@@ -29,6 +31,12 @@ export function recordedRequestHeaders(ctx: Context, request: Request, call: Cal
     if (!namesKey(call, name) && !holdsKey(call, value)) kept[name] = value;
   });
   return kept;
+}
+
+/** The caller's `User-Agent`, cut short for a log. Null when it has the caller's key in it. */
+export function recordedUserAgent(request: Request, call: Call): string | null {
+  const sent = request.headers.get("user-agent");
+  return sent === null || holdsKey(call, sent) ? null : sent.slice(0, MAX_USER_AGENT);
 }
 
 /** One side of a query parameter as the API will read it. Null when it cannot be read at all. */

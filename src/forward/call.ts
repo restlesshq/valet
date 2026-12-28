@@ -2,7 +2,7 @@ import type { CallRecord, Context } from "../config.js";
 import { errorOf } from "../http.js";
 import { forward } from "./forwarder.js";
 import { passThrough } from "./passThrough.js";
-import { recordedQuery, recordedRequestHeaders, recordedResponseHeaders } from "./record.js";
+import { recordedQuery, recordedRequestHeaders, recordedResponseHeaders, recordedUserAgent } from "./record.js";
 import { Capture, newCall } from "./relay.js";
 
 /** Hand the owner the record of one call. Once, and never in the way of the answer. */
@@ -22,7 +22,6 @@ export async function forwardCall(ctx: Context, request: Request, path: string):
   if (!ctx.onCall) return run(ctx, request, path, call);
 
   const method = request.method.toUpperCase();
-  const userAgent = request.headers.get("user-agent")?.slice(0, 512) ?? null;
   const captured = ctx.captureBytes === null ? null : new Capture(ctx.captureBytes, () => call.secrets);
   let told = false;
   let answered = new Headers();
@@ -36,7 +35,8 @@ export async function forwardCall(ctx: Context, request: Request, path: string):
       query: recordedQuery(request, call),
       ...(call.operation ? { operation: call.operation } : {}),
       status,
-      forwarded: call.upstreamMs !== null,
+      // An answer Valet wrote after the API's own, such as one over the size limit, is Valet's.
+      forwarded: call.upstreamMs !== null && error === undefined,
       ...(error === undefined ? {} : { error }),
       startedAt: new Date(call.startedAt),
       upstreamMs: call.upstreamMs,
@@ -44,7 +44,7 @@ export async function forwardCall(ctx: Context, request: Request, path: string):
       requestBytes: call.requestBytes,
       responseBytes,
       complete,
-      userAgent,
+      userAgent: recordedUserAgent(request, call),
       requestHeaders: recordedRequestHeaders(ctx, request, call),
       responseHeaders: recordedResponseHeaders(answered, call),
       key: call.key,

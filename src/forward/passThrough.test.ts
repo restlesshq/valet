@@ -6,7 +6,7 @@ import type { Storage } from "../storage.js";
 import { ISSUER, body, setup } from "../testing/harness.js";
 
 const UPSTREAM = "https://api.petstore.example/v1";
-const KEY = "sk_live_4f9a8b7c6d5e4f3a2b1c";
+const KEY = "petkey_4f9a8b7c6d5e4f3a2b1c";
 
 const openapi = {
   openapi: "3.1.0",
@@ -22,6 +22,7 @@ const openapi = {
       cookie: { type: "apiKey", in: "cookie", name: "pet_session" },
       app: { type: "apiKey", in: "header", name: "X-App-Id" },
       certificate: { type: "mutualTLS" },
+      digest: { type: "http", scheme: "digest" },
     },
   },
   paths: {
@@ -40,6 +41,7 @@ const openapi = {
     "/both": { get: { security: [{ header: [], app: [] }], responses: {} } },
     "/optional": { get: { security: [{}, { key: [] }], responses: {} } },
     "/by-certificate": { get: { security: [{ certificate: [] }], responses: {} } },
+    "/by-digest": { get: { security: [{ digest: [] }], responses: {} } },
   },
 };
 
@@ -285,6 +287,20 @@ describe("a call that needs a key and brings none", () => {
     expect(t.calls[0]!.headers.authorization).toBeUndefined();
   });
 
+  it("is sent on where the API answers with a challenge the caller needs before it can sign anything", async () => {
+    // Digest has no credential on the first call: the API's own 401 carries the nonce to build one from.
+    const challenge = 'Digest realm="pets", nonce="n-1", qop="auth"';
+    const t = start({}, (seen) => (seen.headers.authorization ? Response.json({ ok: true }) : new Response(null, { status: 401, headers: { "www-authenticate": challenge } })));
+    const first = await t.finished("GET", "/by-digest");
+    expect(first.status).toBe(401);
+    expect(first.headers.get("www-authenticate")).toBe(challenge);
+    const second = await t.finished("GET", "/by-digest", { headers: { authorization: 'Digest username="ada", nonce="n-1", response="6629fae49393a05397450978507c4ef1"' } });
+    expect(second.status).toBe(200);
+    expect(t.calls).toHaveLength(2);
+    expect(t.records.map((record) => [record.status, record.forwarded, record.error])).toEqual([[401, true, undefined], [200, true, undefined]]);
+    expect(t.said()).not.toContain("6629fae4");
+  });
+
   it("is held to what the whole document asks, for a path the document does not list", async () => {
     const t = start();
     await refused(await t.call("GET", "/unlisted/path"));
@@ -520,6 +536,8 @@ describe("limits on a passed-through call", () => {
     const response = await declared.call("GET", "/pets", { key: KEY });
     expect(response.status).toBe(502);
     expect((await body(response)).error).toBe("response_too_large");
+    // The API was reached, and the answer the caller got is Valet's all the same.
+    expect(declared.records[0]).toMatchObject({ status: 502, forwarded: false, error: "response_too_large", upstreamMs: expect.any(Number) });
 
     const pieces = () => new ReadableStream<Uint8Array>({ pull: (controller) => controller.enqueue(new Uint8Array(8)) });
     const endless = start({ upstream: { maxResponseBytes: 16 } }, () => new Response(pieces()));
@@ -666,6 +684,19 @@ describe("the record of a call, handed to the owner", () => {
     expect(t.calls[0]!.headers["x-api-key"]).toBe(KEY);
     expect(t.calls[5]!.headers["x-debug"]).toBe(`sent ${KEY}`);
     expect(t.calls[6]!.url).toContain("access_token=tok-1");
+  });
+
+  it("has no User-Agent when the caller wrote its key into one, for the owner's limit either", async () => {
+    const attempts: CallAttempt[] = [];
+    const t = start({ limitCall: async (attempt) => void attempts.push(attempt) });
+    await t.finished("GET", "/pets", { key: KEY, headers: { "user-agent": `agent/1.0 (key ${KEY})` } });
+    await t.finished("GET", "/pets", { key: KEY, headers: { "user-agent": "agent/1.0" } });
+    expect(t.records.map((record) => [record.userAgent, record.requestHeaders["user-agent"]])).toEqual([[null, undefined], ["agent/1.0", "agent/1.0"]]);
+    expect(attempts.map((attempt) => attempt.userAgent)).toEqual([null, "agent/1.0"]);
+    expect(JSON.stringify(attempts)).not.toContain(KEY);
+    expect(t.said()).not.toContain(KEY);
+    // The API is sent it as the caller wrote it.
+    expect(t.calls[0]!.headers["user-agent"]).toBe(`agent/1.0 (key ${KEY})`);
   });
 
   it("is as clean for a call Valet refused as for one it sent", async () => {
