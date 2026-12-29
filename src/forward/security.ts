@@ -1,5 +1,5 @@
 import type { CallerKey, Context, KeyPlace, OpenApiDocument } from "../config.js";
-import { isKeyName, isUnusableKeyHeader } from "./headers.js";
+import { isKeyName, isOrdinaryRequestHeader, isUnusableKeyHeader } from "./headers.js";
 import { within } from "./within.js";
 
 type Json = Record<string, unknown>;
@@ -64,6 +64,11 @@ function placeOf(scheme: unknown, cookies: Set<string>): KeyPlace | null {
   return null;
 }
 
+/** True for a scheme that puts its key in a header most calls carry anyway, which says nothing. */
+function isPassedOver(scheme: unknown): boolean {
+  return isObject(scheme) && scheme.type === "apiKey" && scheme.in === "header" && typeof scheme.name === "string" && isOrdinaryRequestHeader(scheme.name);
+}
+
 /** The ways one `security` list allows. Null when any of them is nothing, or cannot be looked for:
  *  a call is only turned away for a key when it is certain that one is needed. */
 function waysOf(security: unknown, schemes: Json, cookies: Set<string>): KeyWay[] | null {
@@ -75,10 +80,14 @@ function waysOf(security: unknown, schemes: Json, cookies: Set<string>): KeyWay[
     if (names.length === 0) return null;
     const way: KeyWay = [];
     for (const name of names) {
+      // Left out of what is asked for. A real key listed beside it is still asked for.
+      if (isPassedOver(schemes[name])) continue;
       const place = placeOf(schemes[name], cookies);
       if (!place) return null;
       way.push(place);
     }
+    // Nothing but such headers: any call at all would meet it, so nothing is certain.
+    if (way.length === 0) return null;
     ways.push(way);
   }
   return ways;
@@ -182,6 +191,8 @@ function cleanedBy(old: ApiSecurity, current: ApiSecurity): ApiSecurity {
   return {
     ...current,
     unread: true,
+    // A key header spelled with an underscore is only sent on when it is known to be the key's.
+    headers: new Set([...current.headers, ...old.headers]),
     names: new Set([...current.names, ...old.names]),
     queryNames: new Set([...current.queryNames, ...old.queryNames]),
     requirementFor(method, path) {
@@ -212,7 +223,9 @@ export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
     failed = true;
   }
   const last = lastRead.get(ctx);
-  if (failed && last && Date.now() - last.at <= LAST_READ_MS) return last.security;
+  // An age below nothing means the clock was set back, and then there is no telling how old it is.
+  const age = last ? Date.now() - last.at : -1;
+  if (failed && last && age >= 0 && age <= LAST_READ_MS) return last.security;
   const accepts = ctx.passThrough?.accepts ?? null;
   const keysUrl = ctx.passThrough?.keysUrl ?? null;
   const readings = cache.get(document ?? NO_DOCUMENT) ?? new Map<string, ApiSecurity>();

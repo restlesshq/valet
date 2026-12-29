@@ -280,7 +280,20 @@ upstream: {
 
 A key in a cookie is only ever taken from `accepts`, never from the document. A browser sends every cookie it holds for Valet's address without being asked, and the document may be written by someone other than you: one that could name a cookie could have yours sent to its API. Name a cookie in `accepts` only when nothing of yours sets one of that name for Valet's address.
 
-A name, from either place, is 40 characters at most and one plain word, because a caller with no key is told it: letters, digits, `-` and `_` for a header, and those with `.`, `~`, `[` and `]` for a query parameter or a cookie. A header the host Valet runs on writes, such as `X-Vercel-Oidc-Token`, is never a key's place, and neither is a header of Valet's own. Nor is one most calls carry anyway, such as `User-Agent`, `Accept`, `Content-Type` or `Referer`: found there, a key would be found on every call. In `accepts` it is refused, and in a document it is passed over.
+A name, from either place, is 40 characters at most and one plain word, because a caller with no key is told it: letters, digits, `-` and `_` for a header, and those with `.`, `~`, `[` and `]` for a query parameter or a cookie. A header the host Valet runs on writes, such as `X-Vercel-Oidc-Token`, is never a key's place, and neither is a header of Valet's own.
+
+Nor is a header that most calls carry anyway, or that a browser, a proxy, the host or Valet adds without being asked. Found there, a key would be found on every call. This is the whole list:
+
+- `Accept`, `Accept-Language`, `Cache-Control`, `Content-Type`, `Origin`, `Priority`, `Referer`, `User-Agent`
+- `Via`, `Traceparent`, `Tracestate`, `X-Request-Id`
+- `Sec-GPC`, `Sec-Purpose`, and every name that starts `Sec-Fetch-`, `Sec-CH-` or `Sec-WebSocket-`
+
+**A key sent in one of these headers is not treated as a key, and is written down in the record.** An API that really takes its key in one of them cannot be put behind a pass-through Valet.
+
+- **In `accepts`** one of them is refused when Valet is created.
+- **In a document** it is passed over. A key listed beside it in the same requirement is still asked for. A requirement that lists nothing else asks for nothing, and the call is sent on.
+- **The name counts as it is spelled.** `User_Agent`, `Sec-Token` and `Sec_Key` are headers of an API's own, and may hold its key.
+- **To check a name before a Valet is created,** when a setting is saved say, call `keyHeaderProblem(name)`. It gives the reason as a sentence, and `null` for a name that may be used.
 
 With `accepts`, the document is still what says which calls need no key at all. With neither `accepts` nor a document that names a scheme, Valet cannot tell a call that lacks a key, so it sends every call on and your API answers for itself.
 
@@ -388,6 +401,17 @@ keyFingerprint: (key) => createHmac("sha256", process.env.FINGERPRINT_SECRET).up
 - **Any text is taken** that is not empty, is 256 characters at most, is not the key, and does not have the whole key in it. One that does is refused for a key of eight characters or more: the call is still sent, without a fingerprint, and `onError` is told. A shorter key is not looked for inside the text, since it can turn up in an honest hash by chance.
 - **When it throws, nothing of the error is passed on,** not even its name. It was holding the key.
 
+#### When the API is a customer's, and so is its document
+
+Everything above holds when you run Valet in front of your own API. When you run one for each of your customers, with their address and their document, four things are yours to do:
+
+- **Pass the customer's document as `openapi`, and never build `accepts` from it.** `accepts` is your own word and is trusted: a cookie named there is sent on, and a name there is asked of every caller. A document is read with more care. It can never name a cookie, and an ordinary header in it is passed over. Copy a document's names into `accepts` and that care is gone.
+- **Create each customer's Valet inside a `try` and `catch`.** `createValet` throws on a setting it refuses, and a newer Valet can refuse what an older one took. One customer's setting should stop that customer's proxy, and not the others'.
+- **Have `openapi()` throw when the document cannot be loaded.** Do not return an empty document, or one made up to stand in. A document that arrives is taken at its word, and replaces the last good one at once: no key is asked for, and nothing is cleaned by the old one. When `openapi()` throws, the last good one stands in for five minutes, and goes on cleaning the path after that.
+- **Check the header names you have stored.** The headers listed under "Where the key goes" were taken in `accepts` before, and are refused now. `keyHeaderProblem(name)` says which of yours are among them.
+
+Two more are said above and belong on the same list: limit the size of a document before `openapi` hands it over, and leave `captureBodies` off.
+
 ### A record of every call
 
 Pass `onCall` and Valet tells you about each call to the forwarder once it has ended, whether it was sent on or refused. It is for a log of your own, in either mode:
@@ -429,6 +453,13 @@ onCall: (call) => log.write(call),
 - **A call Valet refused is held to the same,** a `508` for a call that came round again included.
 - **When `openapi` fails, the last document it gave is used,** for five minutes. One failure does not change where the keys are. After that, or when it has never given one, nothing says which calls need a key. Calls are still sent on, with no key asked for unless `accepts` names one, and the record is cut down to what cannot hold a key: `requestHeaders` has only `User-Agent`, `query` is empty, and `requestId` is always a new one. The path is kept, and goes on being cleaned by the last document there was, however old: the segments it names like a credential, and whatever sits in a place it names for a key. With no document ever, the path is as the caller wrote it.
 - **A key Valet cannot recognise can still be written down.** With no `openapi` and no `accepts`, a key sent in a header with an unremarkable name, `X-Acme: ...`, looks like any other header, and so does one written into a path, `/bot<token>/send`. Say where your API takes its key, and name the path parameter for what it is, and it is left out everywhere.
+- **Known limits, left as they are.** In each, the key is still left out of the place it was sent in. What is missed is a second copy of it, written somewhere else in the same call:
+  - A key of 4 to 7 characters, on a call that did not need a key. A key under 4 characters, on any call.
+  - A key header sent 9 times or more. The whole value and its first eight parts are looked for, and the parts after those are not.
+  - A key that is past the 32nd value sitting in places the document names, on a call that did not need a key.
+  - A key its own caller percent-encoded six times over or more.
+  - A key in one of the headers listed under "Where the key goes", which is not taken for a key at all.
+  - And one that is not a key: a document that names a place for a key, and a caller that sends up to eight words there as one header's values, can together have those words taken out of that call's record wherever they appear.
 - **Bodies are not in it unless you ask,** with `captureBodies: { maxBytes: 4096 }`. You then get `requestBody` and `responseBody`, each the first bytes and whether there was more. A body can hold anything: a password, a token, someone's records. With pass-through, the caller's own key is taken out of what you are given, as it is written plainly, inside JSON, and in a form or an address. Nothing else is taken out. A key under 8 characters cannot be told from ordinary text, so a call that came with one has neither body in its record.
 - **Leave `captureBodies` off with pass-through for now.** A body is searched as the bytes it arrived in, and not decoded first. A key written with JSON's `\u` escapes, in base64, in UTF-16, inside a compressed body, or percent-encoded in a way a browser would not write it is not found, and is handed to `onCall` as it stands. A caller chooses how its own body is written, and an API may send a key back in any of these. Until bodies are decoded before they are searched, capture them only without pass-through, or for an API whose bodies you know hold no key.
 - **Valet does not wait for it.** The answer is already on its way. On a host that stops your code when the response ends, keep it alive yourself, the way that host provides.

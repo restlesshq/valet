@@ -7,6 +7,7 @@ import { lambdaHandler } from "./lambda.js";
 import { nodeListener } from "./node.js";
 import type { Platform } from "./storage.js";
 import { ALICE, ISSUER, SCOPES, body, keys, setup, testIdentity } from "./testing/harness.js";
+import { keyHeaderProblem } from "./index.js";
 import { createValet } from "./valet.js";
 
 const signingKey = await generateSigningKey();
@@ -191,6 +192,7 @@ describe("a mount, a pass-through or a call hook that is wrong is refused when V
     ["a key in a header that is not a name", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X Key" }] } } }, /accepts\[0\]\.name must be 40 characters at most, of letters, digits, - and _/],
     ["a key in a header the host itself writes", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "X-Vercel-Oidc-Token" }] } } }, /name is X-Vercel-Oidc-Token, which Valet never sends on/],
     ["a key in a header most calls carry anyway", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "User-Agent" }] } } }, /name is User-Agent, which most calls carry anyway/],
+    ["a key in a header a browser adds to every call", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name: "Sec-Fetch-Mode" }] } } }, /name is Sec-Fetch-Mode, which most calls carry anyway/],
     ["a key in Valet's own cookie", { scopes: [], upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "cookie", name: "__Host-valet_session" }] } } }, /which is Valet's own cookie/],
     ["a page for keys with an address that runs on", { scopes: [], upstream: { ...UPSTREAM, passThrough: { keysUrl: `https://petstore.example/${"k".repeat(500)}` } } }, /keysUrl must be 500 characters at most/],
     ["unlimited given as text", { scopes: [], upstream: { ...UPSTREAM, passThrough: { unlimited: "yes" } } }, /upstream\.passThrough\.unlimited must be true or false/],
@@ -270,6 +272,26 @@ describe("a mount, a pass-through or a call hook that is wrong is refused when V
     expect(passing({ limitCall: undefined, upstream: { ...UPSTREAM, passThrough: { unlimited: true } } })).not.toThrow();
     // Switched off is the same as left out.
     expect(broken({ upstream: { ...UPSTREAM, passThrough: false } })).not.toThrow();
+  });
+
+  it("takes a header spelled with an underscore that only reads like one most calls carry", () => {
+    for (const name of ["USER_AGENT", "Sec_Key", "Sec-Token", "Sec-Api-Key"]) {
+      expect(passing({ upstream: { ...UPSTREAM, passThrough: { accepts: [{ in: "header", name }] } } })).not.toThrow();
+    }
+  });
+
+  it("says the same of one header name when asked, without a Valet being created", () => {
+    expect(keyHeaderProblem("X-Api-Key")).toBeNull();
+    expect(keyHeaderProblem("Authorization")).toBeNull();
+    expect(keyHeaderProblem("USER_AGENT")).toBeNull();
+    expect(keyHeaderProblem("User-Agent")).toBe("The header is User-Agent, which most calls carry anyway. An API's key cannot arrive in it.");
+    expect(keyHeaderProblem("sec-ch-ua")).toMatch(/which most calls carry anyway/);
+    expect(keyHeaderProblem("Host")).toBe("The header is Host, which Valet never sends on. An API's key cannot arrive in it.");
+    expect(keyHeaderProblem("X_Forwarded_For")).toMatch(/which Valet never sends on/);
+    expect(keyHeaderProblem("X Key")).toBe("The header must be 40 characters at most, of letters, digits, - and _.");
+    expect(keyHeaderProblem(undefined as never)).toMatch(/must be 40 characters at most/);
+    // Named for where it was found, as the refusal at creation names it.
+    expect(keyHeaderProblem("Accept", "accepts[0].name")).toMatch(/^accepts\[0\]\.name is Accept, which most calls carry anyway/);
   });
 
   it("leaves a Valet with no upstream exactly as it was", async () => {

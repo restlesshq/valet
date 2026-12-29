@@ -34,19 +34,20 @@ export function isDroppedRequestHeader(name: string): boolean {
   return DROPPED_REQUEST_HEADERS.has(name) || name.startsWith("x-forwarded-");
 }
 
-// Sent with nearly every call for a reason of its own, or written by Valet. None says who is calling.
+// What most calls carry whoever makes them, and what a browser, a proxy, the host or Valet adds
+// unasked. Kept short: a key sent in one of these is not taken for a key, and is written down.
 const ORDINARY_REQUEST_HEADERS = new Set([
-  "accept", "accept-charset", "accept-language", "cache-control", "content-encoding", "content-language",
-  "content-location", "content-type", "date", "dnt", "from", "if-match", "if-modified-since", "if-none-match",
-  "if-range", "if-unmodified-since", "max-forwards", "origin", "pragma", "priority", "range", "referer",
-  "user-agent", "via", "x-request-id", "x-requested-with", "traceparent", "tracestate", "baggage",
+  "accept", "accept-language", "cache-control", "content-type", "origin", "priority", "referer", "user-agent",
+  "via", "traceparent", "tracestate", "x-request-id", "sec-gpc", "sec-purpose",
 ]);
+const ORDINARY_REQUEST_FAMILIES = ["sec-fetch-", "sec-ch-", "sec-websocket-"];
 
 /** True for a name that is never a key's: a header most calls carry anyway. Taken for one, it
  *  would have every call found with a key, and what it holds cleaned out of every record. */
 export function isOrdinaryRequestHeader(name: string): boolean {
+  // As it is spelled. `User_Agent` is a header of the API's own, which no call carries by chance.
   const lower = name.toLowerCase();
-  return ORDINARY_REQUEST_HEADERS.has(lower) || lower.startsWith("sec-");
+  return ORDINARY_REQUEST_HEADERS.has(lower) || ORDINARY_REQUEST_FAMILIES.some((start) => lower.startsWith(start));
 }
 
 /** True for a header that may never be named as the place an API takes its key: one that is
@@ -57,7 +58,7 @@ export function isUnusableKeyHeader(name: string): boolean {
   const spelled = lower.replaceAll("_", "-");
   if (lower === "authorization") return false;
   // A header the host writes is the host's credential, and never a caller's key.
-  return isDroppedRequestHeader(spelled) || isPlatformIdentityHeader(spelled) || isOrdinaryRequestHeader(spelled);
+  return isDroppedRequestHeader(spelled) || isPlatformIdentityHeader(spelled) || isOrdinaryRequestHeader(lower);
 }
 
 /** The lower-cased names a request's `Connection` header lists. Each is for this hop alone
@@ -100,6 +101,15 @@ const MAX_KEY_NAME = 40;
 /** True for a name a key's place may have: a header's, or a query parameter's or cookie's. */
 export function isKeyName(place: "header" | "query" | "cookie", name: string): boolean {
   return name.length <= MAX_KEY_NAME && (place === "header" ? KEY_HEADER_NAME : KEY_NAME).test(name);
+}
+
+/** Why a header may not be named in `passThrough.accepts` as the place of a key, in a sentence
+ *  that starts with `called`. Null when it may. For checking a name before a Valet is created. */
+export function keyHeaderProblem(name: string, called = "The header"): string | null {
+  if (typeof name !== "string" || !isKeyName("header", name)) return `${called} must be 40 characters at most, of letters, digits, - and _.`;
+  if (isOrdinaryRequestHeader(name)) return `${called} is ${name}, which most calls carry anyway. An API's key cannot arrive in it.`;
+  if (isUnusableKeyHeader(name)) return `${called} is ${name}, which Valet never sends on. An API's key cannot arrive in it.`;
+  return null;
 }
 
 /** Set on every call a pass-through Valet sends on. One that arrives with it has already been

@@ -1488,12 +1488,47 @@ describe("a document that names what most calls carry as the place of a key", ()
 
   it("still has a query parameter of such a name left out, and what it holds looked for", async () => {
     const other = "othersecret_0a1b2c3d4e5f6a7b";
-    const document = { ...openapi, components: { securitySchemes: { ...openapi.components.securitySchemes, since: { type: "apiKey", in: "query", name: "from" }, agent: { type: "apiKey", in: "query", name: "User-Agent" } } } };
+    const document = { ...openapi, components: { securitySchemes: { ...openapi.components.securitySchemes, since: { type: "apiKey", in: "query", name: "origin" }, agent: { type: "apiKey", in: "query", name: "User-Agent" } } } };
     const t = start({ openapi: document as never });
-    await t.finished("GET", `/pets/${other}?from=${other}&page=2`, { key: KEY, headers: { "user-agent": "agent/1.0", from: "someone@example.com" } });
-    // "From" is a header most calls may carry. In the query it is whatever this API says it is.
-    expect(t.records[0]).toMatchObject({ path: "/pets/[redacted]", query: "page=2", userAgent: "agent/1.0", requestHeaders: { "user-agent": "agent/1.0", from: "someone@example.com" } });
+    await t.finished("GET", `/pets/${other}?origin=${other}&page=2`, { key: KEY, headers: { "user-agent": "agent/1.0", origin: "https://example.com" } });
+    // "Origin" is a header most calls may carry. In the query it is whatever this API says it is.
+    expect(t.records[0]).toMatchObject({ path: "/pets/[redacted]", query: "page=2", userAgent: "agent/1.0", requestHeaders: { "user-agent": "agent/1.0", origin: "https://example.com" } });
     expect(t.said()).not.toContain(other);
+  });
+
+  it("still has a real key asked for when one of them is listed beside it", async () => {
+    for (const beside of ["Accept", "Content-Type", "X-Request-Id"]) {
+      const attempts: CallAttempt[] = [];
+      const schemes = { ...openapi.components.securitySchemes, beside: { type: "apiKey", in: "header", name: beside } };
+      const document = { ...openapi, security: [{ header: [], beside: [] }], components: { securitySchemes: schemes } };
+      const t = start({ openapi: document as never, limitCall: async (attempt) => void attempts.push(attempt) });
+      const sent = { accept: "application/json", "content-type": "application/json", "x-request-id": "call-1" };
+      const none = await t.call("GET", "/pets", { headers: sent });
+      expect(none.status).toBe(401);
+      // Only the key is asked for. Nobody is told to put one in a header they send anyway.
+      expect((await body(none)).accepts).toEqual([[{ in: "header", name: "X-API-Key" }]]);
+      expect((await t.finished("GET", "/pets", { headers: { ...sent, "x-api-key": KEY } })).status).toBe(200);
+      expect(t.records[1]).toMatchObject({ key: { in: "header", name: "X-API-Key", masked: "...2b1c" }, requestHeaders: sent });
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]!.key).toMatchObject({ name: "X-API-Key" });
+    }
+  });
+
+  it("goes by the name as it is spelled, so a key header that only starts or reads like one is a key's", async () => {
+    for (const name of ["Sec-Token", "Sec-Api-Key", "Sec_Key", "User_Agent"]) {
+      const schemes = { ...openapi.components.securitySchemes, own: { type: "apiKey", in: "header", name } };
+      const t = start({ openapi: { ...openapi, security: [{ own: [] }], components: { securitySchemes: schemes } } as never });
+      expect((await t.finished("GET", "/pets")).status).toBe(401);
+      expect((await t.finished("GET", `/pets/${KEY}`, { headers: { [name.toLowerCase()]: KEY, "x-note": KEY } })).status).toBe(200);
+      expect(t.records[1]).toMatchObject({ key: { in: "header", name }, path: "/pets/[redacted]", requestHeaders: {} });
+      // And it reaches the API, underscore and all.
+      expect(t.calls[0]!.headers[name.toLowerCase()]).toBe(KEY);
+      expect(t.said()).not.toContain(KEY);
+    }
+    const schemes = { ...openapi.components.securitySchemes, own: { type: "apiKey", in: "header", name: "Sec-Fetch-Mode" } };
+    const t = start({ openapi: { ...openapi, security: [{ own: [] }], components: { securitySchemes: schemes } } as never });
+    expect((await t.finished("GET", "/pets", { headers: { "sec-fetch-mode": "cors" } })).status).toBe(200);
+    expect(t.records[0]).toMatchObject({ key: null, requestHeaders: { "sec-fetch-mode": "cors" } });
   });
 
   it("is not taken at its word that a key arrives in one", async () => {
@@ -1583,6 +1618,28 @@ describe("Valet's own answer to a page, for a scheme the owner named", () => {
 describe("the last document that arrived, when the next one does not", () => {
   afterEach(() => void vi.restoreAllMocks());
 
+  it("goes on saying which header is the key's, so one spelled with an underscore still reaches the API", async () => {
+    let fails = false;
+    let ahead = 0;
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+    const schemes = { own: { type: "apiKey", in: "header", name: "X_Api_Key" } };
+    const document = { ...openapi, security: [{ own: [] }], components: { securitySchemes: schemes } };
+    const t = start({
+      openapi: async () => {
+        if (fails) throw new Error("database blip");
+        return document as never;
+      },
+    });
+    for (const minutes of [0, 1, 6]) {
+      fails = minutes > 0;
+      ahead = minutes * 60_000;
+      expect((await t.finished("GET", "/pets", { headers: { x_api_key: KEY } })).status).toBe(200);
+    }
+    expect(t.calls.map((call) => call.headers.x_api_key)).toEqual([KEY, KEY, KEY]);
+    expect(t.said()).not.toContain(KEY);
+  });
+
   it("stands in for five minutes, and after that says only where a key was written", async () => {
     let fails = false;
     let ahead = 0;
@@ -1611,6 +1668,14 @@ describe("the last document that arrived, when the next one does not", () => {
     await t.finished("HEAD", "/bot123456:telegramsecret/getMe");
     expect(t.records.slice(3).map((record) => record.path)).toEqual(["/pets/[redacted]", "/bot{token}/getMe"]);
     expect(t.said()).not.toContain("telegramsecret");
+    fails = false;
+    ahead = 0;
+    expect((await t.finished("GET", "/by-header")).status).toBe(401);
+    fails = true;
+    // The clock set back an hour: there is no telling how old the reading is, so it is too old.
+    ahead = -3_600_000;
+    expect((await t.finished("GET", "/by-header")).status).toBe(200);
+    ahead = 0;
     fails = false;
     // And the next one to arrive is read like any other.
     expect((await t.finished("GET", "/by-header")).status).toBe(401);
