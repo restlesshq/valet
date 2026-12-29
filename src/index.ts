@@ -55,6 +55,7 @@ export { generateSigningKey, localKeys, type LocalKeysOptions } from "./adapters
 export { checkPlatforms, checkProviders } from "./trust.js";
 export { guardedUpstreamFetch } from "./forward/upstreamFetch.js";
 export { maskKey } from "./forward/security.js";
+export { keyHeaderProblem } from "./forward/headers.js";
 export { createKeyCache, type KeyCache } from "./jwt/issuerKeys.js";
 export { hasScope, subjectOf, type AccessTokenClaims, type Principal } from "./token/accessToken.js";
 

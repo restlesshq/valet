@@ -1,5 +1,5 @@
 import type { CallerKey, Context, KeyPlace, OpenApiDocument } from "../config.js";
-import { isKeyName, isUnusableKeyHeader } from "./headers.js";
+import { isKeyName, isOrdinaryRequestHeader, isUnusableKeyHeader } from "./headers.js";
 import { within } from "./within.js";
 
 type Json = Record<string, unknown>;
@@ -25,6 +25,8 @@ export interface ApiSecurity {
   /** Lower-cased names of everything the document or the owner says holds a key, for what is
    *  logged. Wider than what Valet asks for: a name it will not ask for is still kept out of a log. */
   names: Set<string>;
+  /** The same for the query, where no name is one that most calls carry anyway. */
+  queryNames: Set<string>;
   /** True when the owner's document could not be read, and never has been by this Valet. */
   unread?: boolean;
   /** A page about getting a key, when the owner names one. Never taken from the document. */
@@ -62,6 +64,11 @@ function placeOf(scheme: unknown, cookies: Set<string>): KeyPlace | null {
   return null;
 }
 
+/** True for a scheme that puts its key in a header most calls carry anyway, which says nothing. */
+function isPassedOver(scheme: unknown): boolean {
+  return isObject(scheme) && scheme.type === "apiKey" && scheme.in === "header" && typeof scheme.name === "string" && isOrdinaryRequestHeader(scheme.name);
+}
+
 /** The ways one `security` list allows. Null when any of them is nothing, or cannot be looked for:
  *  a call is only turned away for a key when it is certain that one is needed. */
 function waysOf(security: unknown, schemes: Json, cookies: Set<string>): KeyWay[] | null {
@@ -73,10 +80,14 @@ function waysOf(security: unknown, schemes: Json, cookies: Set<string>): KeyWay[
     if (names.length === 0) return null;
     const way: KeyWay = [];
     for (const name of names) {
+      // Left out of what is asked for. A real key listed beside it is still asked for.
+      if (isPassedOver(schemes[name])) continue;
       const place = placeOf(schemes[name], cookies);
       if (!place) return null;
       way.push(place);
     }
+    // Nothing but such headers: any call at all would meet it, so nothing is certain.
+    if (way.length === 0) return null;
     ways.push(way);
   }
   return ways;
@@ -139,11 +150,18 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
   for (const scheme of Object.values(schemes)) {
     if (isObject(scheme) && typeof scheme.name === "string" && scheme.name !== "") names.add(scheme.name.toLowerCase());
   }
+  // In the query every one of them counts. Among headers, never one most calls carry anyway:
+  // a document naming those would empty every record.
+  const queryNames = new Set(names);
+  for (const name of names) {
+    if (isUnusableKeyHeader(name)) names.delete(name);
+  }
 
   return {
     headers,
     cookies,
     names,
+    queryNames,
     // Parsed and written out again, so what a caller is told is an address and nothing else.
     keysUrl: keysUrl === null ? null : new URL(keysUrl).href,
     requirementFor(method, path) {
@@ -167,13 +185,32 @@ function read(document: OpenApiDocument | null, accepts: KeyPlace[] | null, keys
   };
 }
 
+/** A reading too old to say what a call needs. It still says where a key was written, so the
+ *  record goes on being cleaned by it: its names, and the paths it names like a credential. */
+function cleanedBy(old: ApiSecurity, current: ApiSecurity): ApiSecurity {
+  return {
+    ...current,
+    unread: true,
+    // A key header spelled with an underscore is only sent on when it is known to be the key's.
+    headers: new Set([...current.headers, ...old.headers]),
+    names: new Set([...current.names, ...old.names]),
+    queryNames: new Set([...current.queryNames, ...old.queryNames]),
+    requirementFor(method, path) {
+      const { template } = old.requirementFor(method, path);
+      return { ...current.requirementFor(method, path), ...(template ? { template } : {}) };
+    },
+  };
+}
+
 // A document is read once for as long as it is the same object, whichever Valet asks. An owner
 // whose `openapi` function builds a new one for each call pays for the reading each time.
 const cache = new WeakMap<object, Map<string, ApiSecurity>>();
 const NO_DOCUMENT = {};
 // The last reading each Valet made of a document that arrived. A document that fails to arrive
 // once is not a document that has stopped saying where the keys are.
-const lastRead = new WeakMap<Context, ApiSecurity>();
+const lastRead = new WeakMap<Context, { security: ApiSecurity; at: number }>();
+/** How long that reading stands in. After it, it no longer says which calls need a key. */
+const LAST_READ_MS = 5 * 60_000;
 
 /** Where this API takes its keys. A document that cannot be read is reported, and counts as none. */
 export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
@@ -186,7 +223,9 @@ export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
     failed = true;
   }
   const last = lastRead.get(ctx);
-  if (failed && last) return last;
+  // An age below nothing means the clock was set back, and then there is no telling how old it is.
+  const age = last ? Date.now() - last.at : -1;
+  if (failed && last && age >= 0 && age <= LAST_READ_MS) return last.security;
   const accepts = ctx.passThrough?.accepts ?? null;
   const keysUrl = ctx.passThrough?.keysUrl ?? null;
   const readings = cache.get(document ?? NO_DOCUMENT) ?? new Map<string, ApiSecurity>();
@@ -195,9 +234,9 @@ export async function apiSecurity(ctx: Context): Promise<ApiSecurity> {
   const settings = JSON.stringify([accepts, keysUrl]);
   let security = readings.get(settings);
   if (!security) readings.set(settings, (security = read(document, accepts, keysUrl)));
-  // Never read at all: calls are still sent, and the record says as little as it safely can.
-  if (failed) return { ...security, unread: true };
-  lastRead.set(ctx, security);
+  // Never read, or not for too long: calls are still sent, and the record says as little as it safely can.
+  if (failed) return last ? cleanedBy(last.security, security) : { ...security, unread: true };
+  lastRead.set(ctx, { security, at: Date.now() });
   return security;
 }
 

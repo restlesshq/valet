@@ -1464,3 +1464,221 @@ describe("a caller trying to have nothing of its call's bodies recorded", () => 
     expect(t.records[0]!.responseBody).toBeDefined();
   });
 });
+
+describe("a document that names what most calls carry as the place of a key", () => {
+  const ordinary = ["User-Agent", "Accept", "Content-Type", "Referer", "X-Request-Id", "Sec-Fetch-Site"];
+  const schemes = Object.fromEntries(ordinary.map((name, index) => [`s${index}`, { type: "apiKey", in: "header", name }]));
+  const naming = (extra: Record<string, unknown> = {}) => ({
+    ...openapi,
+    components: { securitySchemes: { ...openapi.components.securitySchemes, ...schemes, page: { type: "apiKey", in: "query", name: "page" } } },
+    ...extra,
+  });
+  const headers = { "user-agent": "agent/1.0", accept: "application/json, admin, users, delete", "content-type": "application/json", referer: "https://example.com/admin", "x-request-id": "admin-users-delete" };
+
+  it("does not have those headers, or what they hold, taken out of the record", async () => {
+    const attempts: CallAttempt[] = [];
+    const t = start({ openapi: naming() as never, limitCall: async (attempt) => void attempts.push(attempt) });
+    const response = await t.finished("POST", "/admin/users/delete?page=admin&z=delete", { key: KEY, headers, body: "{}" });
+    expect(response.status).toBe(200);
+    // Only the parameter is gone, which no call carries unless the API asks for it.
+    expect(t.records[0]).toMatchObject({ path: "/admin/users/delete", query: "z=delete", userAgent: "agent/1.0", requestId: "admin-users-delete", requestHeaders: headers });
+    expect(attempts[0]).toMatchObject({ path: "/admin/users/delete", userAgent: "agent/1.0" });
+    expect(t.said()).not.toContain(KEY);
+  });
+
+  it("still has a query parameter of such a name left out, and what it holds looked for", async () => {
+    const other = "othersecret_0a1b2c3d4e5f6a7b";
+    const document = { ...openapi, components: { securitySchemes: { ...openapi.components.securitySchemes, since: { type: "apiKey", in: "query", name: "origin" }, agent: { type: "apiKey", in: "query", name: "User-Agent" } } } };
+    const t = start({ openapi: document as never });
+    await t.finished("GET", `/pets/${other}?origin=${other}&page=2`, { key: KEY, headers: { "user-agent": "agent/1.0", origin: "https://example.com" } });
+    // "Origin" is a header most calls may carry. In the query it is whatever this API says it is.
+    expect(t.records[0]).toMatchObject({ path: "/pets/[redacted]", query: "page=2", userAgent: "agent/1.0", requestHeaders: { "user-agent": "agent/1.0", origin: "https://example.com" } });
+    expect(t.said()).not.toContain(other);
+  });
+
+  it("still has a real key asked for when one of them is listed beside it", async () => {
+    for (const beside of ["Accept", "Content-Type", "X-Request-Id"]) {
+      const attempts: CallAttempt[] = [];
+      const schemes = { ...openapi.components.securitySchemes, beside: { type: "apiKey", in: "header", name: beside } };
+      const document = { ...openapi, security: [{ header: [], beside: [] }], components: { securitySchemes: schemes } };
+      const t = start({ openapi: document as never, limitCall: async (attempt) => void attempts.push(attempt) });
+      const sent = { accept: "application/json", "content-type": "application/json", "x-request-id": "call-1" };
+      const none = await t.call("GET", "/pets", { headers: sent });
+      expect(none.status).toBe(401);
+      // Only the key is asked for. Nobody is told to put one in a header they send anyway.
+      expect((await body(none)).accepts).toEqual([[{ in: "header", name: "X-API-Key" }]]);
+      expect((await t.finished("GET", "/pets", { headers: { ...sent, "x-api-key": KEY } })).status).toBe(200);
+      expect(t.records[1]).toMatchObject({ key: { in: "header", name: "X-API-Key", masked: "...2b1c" }, requestHeaders: sent });
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]!.key).toMatchObject({ name: "X-API-Key" });
+    }
+  });
+
+  it("goes by the name as it is spelled, so a key header that only starts or reads like one is a key's", async () => {
+    for (const name of ["Sec-Token", "Sec-Api-Key", "Sec_Key", "User_Agent"]) {
+      const schemes = { ...openapi.components.securitySchemes, own: { type: "apiKey", in: "header", name } };
+      const t = start({ openapi: { ...openapi, security: [{ own: [] }], components: { securitySchemes: schemes } } as never });
+      expect((await t.finished("GET", "/pets")).status).toBe(401);
+      expect((await t.finished("GET", `/pets/${KEY}`, { headers: { [name.toLowerCase()]: KEY, "x-note": KEY } })).status).toBe(200);
+      expect(t.records[1]).toMatchObject({ key: { in: "header", name }, path: "/pets/[redacted]", requestHeaders: {} });
+      // And it reaches the API, underscore and all.
+      expect(t.calls[0]!.headers[name.toLowerCase()]).toBe(KEY);
+      expect(t.said()).not.toContain(KEY);
+    }
+    const schemes = { ...openapi.components.securitySchemes, own: { type: "apiKey", in: "header", name: "Sec-Fetch-Mode" } };
+    const t = start({ openapi: { ...openapi, security: [{ own: [] }], components: { securitySchemes: schemes } } as never });
+    expect((await t.finished("GET", "/pets", { headers: { "sec-fetch-mode": "cors" } })).status).toBe(200);
+    expect(t.records[0]).toMatchObject({ key: null, requestHeaders: { "sec-fetch-mode": "cors" } });
+  });
+
+  it("is not taken at its word that a key arrives in one", async () => {
+    const t = start({ openapi: naming({ security: [{ s0: [] }] }) as never });
+    // Every call has a User-Agent. Found there, a key would be found on every call.
+    expect((await t.finished("GET", "/pets", { headers })).status).toBe(200);
+    expect(t.records[0]).toMatchObject({ key: null, userAgent: "agent/1.0", requestHeaders: headers });
+  });
+});
+
+describe("what a record is searched for", () => {
+  const acme = {
+    ...openapi,
+    components: { securitySchemes: { ...openapi.components.securitySchemes, acme: { type: "apiKey", in: "header", name: "X-Acme-Access" }, grants: { type: "apiKey", in: "query", name: "grant" } } },
+  };
+
+  it("is each part of the key Valet found when it came as several values, and eight parts at most", async () => {
+    const parts = ["part1", "part2", "part3", "part4", "part5", "part6", "part7", "part8", "part9"];
+    const t = start({ upstream: { passThrough: { accepts: [{ in: "header", name: "X-Api-Key" }] } } });
+    await t.finished("GET", "/part1/part7/part8/part9?a=part2&b=part9", { headers: { "x-api-key": [KEY, ...parts].join(", ") } });
+    // The key and seven parts after it. The rest of a header that runs on is not looked for.
+    expect(t.records[0]).toMatchObject({ path: "/[redacted]/[redacted]/part8/part9", query: "b=part9" });
+    expect(t.said()).not.toContain(KEY);
+  });
+
+  it("is not the parts of what sits in a place the call was not asked for, nor a short word there", async () => {
+    const other = "othersecret_0a1b2c3d4e5f6a7b";
+    const t = start({ openapi: acme as never });
+    await t.finished("GET", `/admin/users/${other}`, { key: KEY, headers: { "x-acme-access": `${other}x, admin, users` } });
+    await t.finished("GET", "/admin/users/delete", { key: KEY, headers: { "x-acme-access": "admin" } });
+    await t.finished("GET", `/admin/users/${other}`, { key: KEY, headers: { "x-acme-access": other } });
+    // Whole, and long enough to be a key, it is still looked for wherever it was written.
+    expect(t.records.map((record) => record.path)).toEqual([`/admin/users/${other}`, "/admin/users/delete", "/admin/users/[redacted]"]);
+    expect(t.records.every((record) => !("x-acme-access" in record.requestHeaders))).toBe(true);
+  });
+
+  it("is thirty-two values at most, the key first", async () => {
+    const grants = Array.from({ length: 40 }, (_, index) => `grant-number-${String(index).padStart(2, "0")}`);
+    const t = start({ openapi: acme as never });
+    await t.finished("GET", `/pets/${KEY}/${grants[5]}/${grants[39]}?${grants.map((grant) => `grant=${grant}`).join("&")}&page=2`, { key: KEY });
+    // Past the limit a value is still left out where the document says it is, and not looked for elsewhere.
+    expect(t.records[0]).toMatchObject({ path: `/pets/[redacted]/[redacted]/${grants[39]}`, query: "page=2" });
+  });
+
+  it("is a path of more than 64 segments once, as a whole, and not a segment at a time", async () => {
+    const before = (count: number) => Array.from({ length: count }, (_, index) => `s${index}`).join("/");
+    const t = start();
+    await t.finished("GET", `/${before(63)}/${KEY}`, { key: KEY });
+    await t.finished("GET", `/${before(64)}/${KEY}`, { key: KEY });
+    await t.finished("GET", `/${before(65)}`, { key: KEY });
+    expect(t.records.map((record) => record.path)).toEqual([`/${before(63)}/[redacted]`, "/[redacted]", `/${before(65)}`]);
+    expect(t.said()).not.toContain(KEY);
+  });
+
+  it("is found quickly, however many segments and however many parts the key's header has", async () => {
+    const parts = Array.from({ length: 1500 }, (_, index) => `q${(10000 + index).toString(36)}`).join(",");
+    const t = start({ upstream: { passThrough: { accepts: [{ in: "header", name: "X-Api-Key" }] } } });
+    const short = async () => void (await t.finished("GET", "/pets", { headers: { "x-api-key": KEY } }));
+    const longest = async () => void (await t.finished("GET", `/${"a/".repeat(3000)}?${"a=1&".repeat(1500)}`, { headers: { "x-api-key": parts } }));
+    await short();
+    await longest();
+    const timed = async (work: () => Promise<void>) => {
+      const startedAt = performance.now();
+      for (let round = 0; round < 5; round++) await work();
+      return performance.now() - startedAt;
+    };
+    // Measured against a plain call on the same machine, so a busy machine slows both.
+    const plain = await timed(short);
+    expect(await timed(longest)).toBeLessThan(plain * 20 + 250);
+  });
+});
+
+describe("Valet's own answer to a page, for a scheme the owner named", () => {
+  it("has no challenge a browser would put a sign-in box up for, however the scheme is written", async () => {
+    for (const prefix of ["Basic ", "basic ", "BASIC ", "Digest ", "Negotiate ", "NTLM "]) {
+      const t = start({ openapi: undefined, upstream: { passThrough: { accepts: [{ in: "header", name: "Authorization", prefix }] } } });
+      expect((await t.finished("GET", "/pets")).headers.get("www-authenticate")).toBe(`${prefix.trim()} realm="api.petstore.example"`);
+      const page = await t.finished("GET", "/pets", { headers: { "sec-fetch-mode": "navigate" } });
+      expect(page.status).toBe(401);
+      expect(page.headers.get("www-authenticate")).toBeNull();
+    }
+    const t = start({ openapi: undefined, upstream: { passThrough: { accepts: [{ in: "header", name: "Authorization", prefix: "Token " }] } } });
+    expect((await t.finished("GET", "/pets", { headers: { "sec-fetch-mode": "navigate" } })).headers.get("www-authenticate")).toBe('Token realm="api.petstore.example"');
+  });
+});
+
+describe("the last document that arrived, when the next one does not", () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  it("goes on saying which header is the key's, so one spelled with an underscore still reaches the API", async () => {
+    let fails = false;
+    let ahead = 0;
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+    const schemes = { own: { type: "apiKey", in: "header", name: "X_Api_Key" } };
+    const document = { ...openapi, security: [{ own: [] }], components: { securitySchemes: schemes } };
+    const t = start({
+      openapi: async () => {
+        if (fails) throw new Error("database blip");
+        return document as never;
+      },
+    });
+    for (const minutes of [0, 1, 6]) {
+      fails = minutes > 0;
+      ahead = minutes * 60_000;
+      expect((await t.finished("GET", "/pets", { headers: { x_api_key: KEY } })).status).toBe(200);
+    }
+    expect(t.calls.map((call) => call.headers.x_api_key)).toEqual([KEY, KEY, KEY]);
+    expect(t.said()).not.toContain(KEY);
+  });
+
+  it("stands in for five minutes, and after that says only where a key was written", async () => {
+    let fails = false;
+    let ahead = 0;
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + ahead);
+    const document = { ...openapi, paths: { ...openapi.paths, "/bot{token}/getMe": { get: { security: [], responses: {} } } } };
+    const t = start({
+      openapi: async () => {
+        if (fails) throw new Error("database blip");
+        return document as never;
+      },
+    });
+    const sent = { headers: { "x-api-key": KEY, "user-agent": "agent/1.0", accept: "application/json" } };
+    expect((await t.finished("GET", "/by-header", sent)).status).toBe(200);
+    fails = true;
+    ahead = 299_000;
+    // Still the document that was read: a call with no key is asked for one.
+    expect((await t.finished("GET", "/by-header")).status).toBe(401);
+    ahead = 301_000;
+    // Too old to speak for the API. The call is sent on, and its record says almost nothing.
+    expect((await t.finished("GET", "/by-header?page=2", sent)).status).toBe(200);
+    expect(t.records[2]).toMatchObject({ status: 200, key: null, query: "" });
+    expect(t.records[2]!.requestHeaders).toEqual({ "user-agent": "agent/1.0" });
+    // It no longer says what a call needs. It is still the best there is on where a key was written.
+    await t.finished("GET", `/pets/${KEY}`, sent);
+    await t.finished("HEAD", "/bot123456:telegramsecret/getMe");
+    expect(t.records.slice(3).map((record) => record.path)).toEqual(["/pets/[redacted]", "/bot{token}/getMe"]);
+    expect(t.said()).not.toContain("telegramsecret");
+    fails = false;
+    ahead = 0;
+    expect((await t.finished("GET", "/by-header")).status).toBe(401);
+    fails = true;
+    // The clock set back an hour: there is no telling how old the reading is, so it is too old.
+    ahead = -3_600_000;
+    expect((await t.finished("GET", "/by-header")).status).toBe(200);
+    ahead = 0;
+    fails = false;
+    // And the next one to arrive is read like any other.
+    expect((await t.finished("GET", "/by-header")).status).toBe(401);
+    expect(t.said()).not.toContain(KEY);
+  });
+});
